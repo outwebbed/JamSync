@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { AudioWaveform, Music, Trash2 } from "lucide-react";
 import { totalLoopBeats, type Clip } from "@jamsync/shared";
 import { useLocalStore } from "../store/useLocalStore";
@@ -31,9 +32,82 @@ function noteToNormalizedY(note: string): number {
   const idx = MIDI_PITCH_ORDER.indexOf(match[1] ?? "C");
   const octave = Number(match[2] ?? 4);
   const midiNum = (octave + 1) * 12 + Math.max(0, idx);
-  // Map C3 (48) .. C6 (84) -> 1 .. 0 (higher notes nearer top)
   const clamped = Math.min(84, Math.max(48, midiNum));
   return 1 - (clamped - 48) / 36;
+}
+
+function WaveformCanvas({
+  peaks,
+  color,
+}: {
+  peaks: number[];
+  color: string;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const draw = () => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const width = Math.floor(rect.width);
+      const height = Math.floor(rect.height);
+
+      if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+      }
+
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, width, height);
+
+      const midY = height / 2;
+
+      // Subtle center axis line
+      ctx.strokeStyle = `${color}44`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, midY);
+      ctx.lineTo(width, midY);
+      ctx.stroke();
+
+      if (peaks.length === 0) {
+        ctx.restore();
+        return;
+      }
+
+      const barCount = peaks.length;
+      const step = width / barCount;
+      const barWidth = Math.max(1.2, step * 0.68);
+
+      ctx.fillStyle = color;
+      ctx.globalAlpha = 0.9;
+
+      for (let i = 0; i < barCount; i++) {
+        const amp = Math.min(1, Math.max(0.04, peaks[i] ?? 0));
+        const barHalfHeight = Math.max(1.5, amp * (height * 0.44));
+        const x = i * step + (step - barWidth) / 2;
+        ctx.fillRect(x, midY - barHalfHeight, barWidth, barHalfHeight * 2);
+      }
+
+      ctx.restore();
+    };
+
+    draw();
+    const observer = new ResizeObserver(draw);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [peaks, color]);
+
+  return <canvas ref={canvasRef} className="w-full h-full block" />;
 }
 
 export function ClipBlock({
@@ -104,12 +178,17 @@ export function ClipBlock({
         </div>
       </div>
 
-      {/* Body: MIDI piano-roll notes preview */}
+      {/* Body: HTML5 Canvas Waveform or MIDI piano-roll notes */}
       <div className="relative w-full h-[calc(100%-20px)]">
+        {clip.type === "audio" && (
+          <WaveformCanvas peaks={clip.peaks ?? []} color={color} />
+        )}
+
         {clip.type === "midi" && clip.midiNotes && clip.midiNotes.length > 0 && (
           <div className="absolute inset-1">
             {clip.midiNotes.map((n, idx) => {
-              const xPct = (n.timeBeat / Math.max(0.25, clip.durationBeats)) * 100;
+              const xPct =
+                (n.timeBeat / Math.max(0.25, clip.durationBeats)) * 100;
               const wPct = Math.max(
                 2,
                 (n.durationBeats / Math.max(0.25, clip.durationBeats)) * 100

@@ -7,12 +7,17 @@ import {
   beatsToSeconds,
   clampBpm,
   loopDurationSeconds,
+  secondsToBeats,
+  totalLoopBeats,
   type Clip,
   type ContributorTrack,
   type Subtrack,
 } from "@jamsync/shared";
+import { AlertCircle, X } from "lucide-react";
 import { audioEngine } from "./audio/engine";
+import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
+import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
 import { JoinModal } from "./components/JoinModal";
 import { ParentTrack } from "./components/ParentTrack";
 import { TimelineGrid } from "./components/TimelineGrid";
@@ -54,11 +59,13 @@ export default function App() {
   const localMixerOverrides = useLocalStore((s) => s.localMixerOverrides);
   const setPendingNextLoop = useLocalStore((s) => s.setPendingNextLoop);
   const setRecordingInputLevel = useLocalStore((s) => s.setRecordingInputLevel);
+  const statusMessage = useLocalStore((s) => s.statusMessage);
+  const setStatusMessage = useLocalStore((s) => s.setStatusMessage);
 
   const recordTimerRef = useRef<number | null>(null);
   const countInCancelRef = useRef(false);
+  const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
 
-  // Wire pendingNextLoop notifications from AudioEngine -> Zustand
   useEffect(() => {
     audioEngine.setPendingChangeListener((clipId, pending) => {
       setPendingNextLoop(clipId, pending);
@@ -66,19 +73,20 @@ export default function App() {
     return () => audioEngine.setPendingChangeListener(null);
   }, [setPendingNextLoop]);
 
-  // Attach computer keyboard + Web MIDI input once joined
   useEffect(() => {
     if (!joined) return;
     const detach = synthManager.attachKeyboardListeners();
     void synthManager.initWebMidi();
     synthManager.setInputLevelCallback((lvl) => setRecordingInputLevel(lvl));
+    audioRecorder.setInputLevelCallback((lvl) => setRecordingInputLevel(lvl));
     return () => {
       detach();
       synthManager.setInputLevelCallback(null);
+      audioRecorder.setInputLevelCallback(null);
+      audioRecorder.cancel();
     };
   }, [joined, setRecordingInputLevel]);
 
-  // Sync tracks/mixer & clips into AudioEngine explicitly (no Tone objects in React state)
   useEffect(() => {
     audioEngine.syncMixer(tracks, localMixerOverrides);
   }, [tracks, localMixerOverrides]);
@@ -97,8 +105,8 @@ export default function App() {
       url.searchParams.set("room", room);
       window.history.replaceState({}, "", url.toString());
 
-      const midiSubId = createId("sub");
       const audioSubId = createId("sub");
+      const midiSubId = createId("sub");
 
       setTracks([
         {
@@ -152,6 +160,8 @@ export default function App() {
       window.clearTimeout(recordTimerRef.current);
       recordTimerRef.current = null;
     }
+    audioRecorder.cancel();
+    activeRecordingTypeRef.current = null;
     setCountInBeat(null);
     setIsRecording(false);
     audioEngine.stop();
@@ -186,8 +196,7 @@ export default function App() {
       const newSub: Subtrack = {
         id: subId,
         parentId: trackId,
-        name:
-          type === "midi" ? `Synth ${count + 1}` : `Audio ${count + 1}`,
+        name: type === "midi" ? `Synth ${count + 1}` : `Audio ${count + 1}`,
         type,
         clipIds: [],
       };
@@ -217,9 +226,13 @@ export default function App() {
         recordTimerRef.current = null;
       }
       const recorded = synthManager.stopCapture(loopBars);
+      activeRecordingTypeRef.current = null;
       setIsRecording(false);
 
-      if (recorded.midiNotes.length === 0) return;
+      if (recorded.midiNotes.length === 0) {
+        setStatusMessage("No MIDI notes recorded during that pass.");
+        return;
+      }
 
       const clipId = createId("clip");
       const newClip: Clip = {
@@ -234,7 +247,57 @@ export default function App() {
       };
       setClips((prev) => [...prev, newClip]);
     },
-    [loopBars, setIsRecording, userId]
+    [loopBars, setIsRecording, setStatusMessage, userId]
+  );
+
+  const finishAudioRecording = useCallback(
+    async (subtrackId: string) => {
+      if (recordTimerRef.current !== null) {
+        window.clearTimeout(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      activeRecordingTypeRef.current = null;
+      setIsRecording(false);
+
+      try {
+        const take = await audioRecorder.stopRecording();
+        if (!take) {
+          setStatusMessage("Empty audio capture — microphone returned no data.");
+          return;
+        }
+
+        const clipId = createId("clip");
+        const [audioBuffer, uploadRes] = await Promise.all([
+          decodeAudioBlob(take.blob),
+          uploadAudioBlob(clipId, take.blob),
+        ]);
+
+        const peaks = extractWaveformPeaks(audioBuffer, 128);
+        const loopLen = totalLoopBeats(loopBars);
+        const rawBeats = secondsToBeats(audioBuffer.duration || take.durationSec, bpm);
+        const durationBeats = Number(
+          Math.min(loopLen, Math.max(1, Math.round(rawBeats * 2) / 2)).toFixed(2)
+        );
+
+        const newClip: Clip = {
+          id: clipId,
+          subtrackId,
+          ownerId: userId,
+          name: `Audio Take`,
+          startBeat: 0,
+          durationBeats,
+          type: "audio",
+          audioUrl: uploadRes.url,
+          peaks,
+        };
+        setClips((prev) => [...prev, newClip]);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Failed to save recorded audio";
+        setStatusMessage(message);
+      }
+    },
+    [bpm, loopBars, setIsRecording, setStatusMessage, userId]
   );
 
   const handleToggleRecord = useCallback(async () => {
@@ -243,56 +306,92 @@ export default function App() {
     );
     if (!armedSub) return;
 
-    // Cancel active count-in or stop active MIDI recording
+    setStatusMessage(null);
+
+    // Cancel active count-in
     if (countInBeat !== null) {
       countInCancelRef.current = true;
+      audioRecorder.cancel();
       setCountInBeat(null);
       return;
     }
+
+    // Stop active recording early
     if (isRecording) {
-      if (armedSub.type === "midi") {
+      if (activeRecordingTypeRef.current === "midi") {
         finishMidiRecording(armedSub.id);
+      } else if (activeRecordingTypeRef.current === "audio") {
+        await finishAudioRecording(armedSub.id);
       }
       return;
     }
 
-    if (armedSub.type !== "midi") {
-      return; // Audio recording wired in Milestone 4
-    }
-
     await audioEngine.ensureStarted();
     setAudioUnlocked(true);
-    setShowSynthKeyboard(true);
 
-    // Pause transport cleanly during 1-bar count-in, then start at Beat 0
+    // Acquire mic permission BEFORE the count-in so count-in timing stays rock-solid
+    if (armedSub.type === "audio") {
+      try {
+        await audioRecorder.acquireStream();
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Microphone permission was denied.";
+        setStatusMessage(message);
+        return;
+      }
+    } else {
+      setShowSynthKeyboard(true);
+    }
+
     audioEngine.stop();
     setIsPlaying(false);
     countInCancelRef.current = false;
 
     const beatMs = beatsToSeconds(1, bpm) * 1000;
     for (let i = 1; i <= BEATS_PER_BAR; i++) {
-      if (countInCancelRef.current) return;
+      if (countInCancelRef.current) {
+        audioRecorder.cancel();
+        return;
+      }
       setCountInBeat(i);
       audioEngine.playCountInClick(i === 1);
       await new Promise((resolve) => window.setTimeout(resolve, beatMs));
     }
 
-    if (countInCancelRef.current) return;
+    if (countInCancelRef.current) {
+      audioRecorder.cancel();
+      return;
+    }
+
     setCountInBeat(null);
     setIsRecording(true);
-    synthManager.startCapture(0);
+    activeRecordingTypeRef.current = armedSub.type;
+
+    if (armedSub.type === "midi") {
+      synthManager.startCapture(0);
+    } else {
+      audioRecorder.startRecording();
+    }
+
     await audioEngine.play();
     setIsPlaying(true);
 
-    // Automatically stop at the loop boundary so recorded loop plays back on next cycle
+    // Auto-stop cleanly at the loop boundary
     const loopMs = loopDurationSeconds(loopBars, bpm) * 1000;
     recordTimerRef.current = window.setTimeout(() => {
-      finishMidiRecording(armedSub.id);
-    }, Math.max(250, loopMs - 40));
+      if (armedSub.type === "midi") {
+        finishMidiRecording(armedSub.id);
+      } else {
+        void finishAudioRecording(armedSub.id);
+      }
+    }, Math.max(250, loopMs - 30));
   }, [
     armedSubtrackId,
     bpm,
     countInBeat,
+    finishAudioRecording,
     finishMidiRecording,
     isRecording,
     loopBars,
@@ -301,6 +400,7 @@ export default function App() {
     setIsPlaying,
     setIsRecording,
     setShowSynthKeyboard,
+    setStatusMessage,
     subtracks,
     userId,
   ]);
@@ -342,6 +442,22 @@ export default function App() {
         onToggleRecord={handleToggleRecord}
         canRecord={Boolean(armedSubtrack)}
       />
+
+      {statusMessage && (
+        <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 flex items-center justify-between text-xs text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-400" />
+            <span>{statusMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            className="p-0.5 rounded hover:bg-amber-500/20 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       <TimelineGrid loopBars={loopBars}>
         {tracks.map((track) => (
