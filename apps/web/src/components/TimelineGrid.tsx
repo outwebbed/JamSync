@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { BEATS_PER_BAR, totalLoopBeats } from "@jamsync/shared";
 import { audioEngine } from "../audio/engine";
+import { useLocalStore } from "../store/useLocalStore";
 
 export const TRACK_HEADER_WIDTH_PX = 264;
 
@@ -18,6 +19,7 @@ export function TimelineGrid({
   const totalBeats = totalLoopBeats(loopBars);
   const playheadRef = useRef<HTMLDivElement | null>(null);
   const rulerRef = useRef<HTMLDivElement | null>(null);
+  const armedStartBeat = useLocalStore((s) => s.armedStartBeat);
 
   // Smooth 60fps requestAnimationFrame playhead sweep (zero React re-renders!)
   useEffect(() => {
@@ -110,6 +112,20 @@ export function TimelineGrid({
               <div className=" -ml-[5px] -mt-0.5 h-2.5 w-3 bg-sky-400 [clip-path:polygon(0_0,100%_0,50%_100%)]" />
             </div>
           </div>
+
+          {/* Continuous recording: the bar line recording will start on */}
+          {armedStartBeat !== null && (
+            <div
+              style={{ left: TRACK_HEADER_WIDTH_PX }}
+              className="pointer-events-none absolute top-0 right-0 bottom-0 z-20 overflow-hidden"
+            >
+              <div
+                data-testid="armed-marker"
+                style={{ left: `${(armedStartBeat / totalBeats) * 100}%` }}
+                className="absolute top-0 bottom-0 w-0 border-l-2 border-dashed border-rose-400 animate-pulse"
+              />
+            </div>
+          )}
 
           {/* Track Rows */}
           <div className="flex-1 divide-y divide-zinc-800/80">

@@ -58,6 +58,7 @@ export interface Clip {
   name?: string;
   startBeat: number;    // 0 to (loopBars * 4)
   durationBeats: number;
+  muted?: boolean;      // Skipped by playback (older passes of a continuous recording)
   type: SubtrackType;
   audioUrl?: string;    // Optional server copy: "/api/audio/<clipId>" (legacy / server mode)
   audioHash?: string;   // SHA-256 hex of the take's bytes; peers fetch it by hash (P2P)

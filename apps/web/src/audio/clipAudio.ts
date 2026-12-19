@@ -55,7 +55,9 @@ class ClipAudioManager {
   /** Store a freshly recorded take and return its hash. */
   async addLocal(blob: Blob): Promise<string> {
     const hash = await sha256Hex(blob);
-    await putBlob(hash, blob);
+    // Identical takes (e.g. two silent passes) share a hash: don't rewrite a
+    // file that a blob: URL may be reading.
+    if (!(await getBlob(hash))) await putBlob(hash, blob);
     return hash;
   }
 

@@ -12,9 +12,11 @@ import {
 import { AlertCircle, X } from "lucide-react";
 import { audioEngine } from "./audio/engine";
 import { clipAudio } from "./audio/clipAudio";
+import { continuousRecorder, type ContinuousTake } from "./audio/continuousRecord";
 import { HAS_SERVER } from "./config";
 import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
+import { encodeWavMono } from "./audio/wav";
 import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
 import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
@@ -66,6 +68,7 @@ export default function App() {
     toggleTrackExpanded,
     addSubtrack,
     addClip,
+    setClipMuted,
     moveClip,
     deleteClip,
     updateAwareness,
@@ -84,6 +87,8 @@ export default function App() {
   const setIsRecording = useLocalStore((s) => s.setIsRecording);
   const countInBeat = useLocalStore((s) => s.countInBeat);
   const setCountInBeat = useLocalStore((s) => s.setCountInBeat);
+  const recordMode = useLocalStore((s) => s.recordMode);
+  const setArmedStartBeat = useLocalStore((s) => s.setArmedStartBeat);
   const armedSubtrackId = useLocalStore((s) => s.armedSubtrackId);
   const setArmedSubtrackId = useLocalStore((s) => s.setArmedSubtrackId);
   const showSynthKeyboard = useLocalStore((s) => s.showSynthKeyboard);
@@ -148,6 +153,7 @@ export default function App() {
       synthManager.setInputLevelCallback(null);
       audioRecorder.setInputLevelCallback(null);
       audioRecorder.cancel();
+      continuousRecorder.abort();
     };
   }, [joined, setRecordingInputLevel, updateAwareness]);
 
@@ -187,6 +193,7 @@ export default function App() {
 
   const handleTogglePlay = useCallback(async () => {
     if (isPlaying) {
+      void continuousRecorder.stop(); // pausing ends a continuous recording
       audioEngine.pause();
       setIsPlaying(false);
     } else {
@@ -203,6 +210,8 @@ export default function App() {
       recordTimerRef.current = null;
     }
     audioRecorder.cancel();
+    // Closes the partial pass synchronously, before the transport resets.
+    void continuousRecorder.stop();
     activeRecordingTypeRef.current = null;
     setCountInBeat(null);
     setIsRecording(false);
@@ -356,6 +365,104 @@ export default function App() {
     [addClip, meta.bpm, meta.loopBars, setIsRecording, setStatusMessage, userId]
   );
 
+  /** Continuous mode: the transport keeps looping; one take per loop pass. */
+  const handleContinuousRecord = useCallback(
+    async (subtrackId: string, kind: "audio" | "midi") => {
+      if (continuousRecorder.phase !== "idle") {
+        await continuousRecorder.stop();
+        return;
+      }
+      if (kind === "midi") setShowSynthKeyboard(true);
+      setAudioUnlocked(true);
+
+      const takeIds: string[] = [];
+      const saveTake = async (take: ContinuousTake) => {
+        const clipId = createId("clip");
+        const n = takeIds.length + 1;
+        let clip: Clip;
+        if (take.kind === "midi") {
+          clip = {
+            id: clipId,
+            subtrackId,
+            ownerId: userId,
+            name: `Synth Take ${n} (${take.midiNotes.length} notes)`,
+            startBeat: take.startBeat,
+            durationBeats: take.durationBeats,
+            type: "midi",
+            midiNotes: take.midiNotes,
+          };
+        } else {
+          const blob = encodeWavMono(take.pcm, take.sampleRate);
+          const buffer = new AudioBuffer({
+            length: take.pcm.length,
+            sampleRate: take.sampleRate,
+          });
+          buffer.copyToChannel(take.pcm, 0);
+          const uploadPromise = HAS_SERVER
+            ? uploadAudioBlob(clipId, blob).then(
+                (res) => res.url,
+                () => null
+              )
+            : Promise.resolve(null);
+          const [audioHash, uploadedUrl] = await Promise.all([
+            clipAudio.addLocal(blob),
+            uploadPromise,
+          ]);
+          clip = {
+            id: clipId,
+            subtrackId,
+            ownerId: userId,
+            name: `Take ${n}`,
+            startBeat: take.startBeat,
+            durationBeats: take.durationBeats,
+            type: "audio",
+            ...(uploadedUrl ? { audioUrl: uploadedUrl } : {}),
+            audioHash,
+            peaks: extractWaveformPeaks(buffer, 128),
+          };
+        }
+        // Newest pass is active; earlier passes of this recording are muted.
+        addClip(clip, takeIds);
+        takeIds.push(clipId);
+      };
+
+      await continuousRecorder.start(kind, {
+        onArmed: (startBeat) => {
+          setArmedStartBeat(startBeat);
+          setIsPlaying(true);
+        },
+        onStarted: () => {
+          setArmedStartBeat(null);
+          setIsRecording(true);
+        },
+        onTake: async (take) => {
+          try {
+            await saveTake(take);
+          } catch (err) {
+            setStatusMessage(
+              err instanceof Error ? err.message : "Failed to save take"
+            );
+          }
+        },
+        onFinished: () => {
+          setArmedStartBeat(null);
+          setIsRecording(false);
+        },
+        onError: setStatusMessage,
+      });
+    },
+    [
+      addClip,
+      setArmedStartBeat,
+      setAudioUnlocked,
+      setIsPlaying,
+      setIsRecording,
+      setShowSynthKeyboard,
+      setStatusMessage,
+      userId,
+    ]
+  );
+
   const handleToggleRecord = useCallback(async () => {
     const armedSub = subtracks.find(
       (s) => s.id === armedSubtrackId && s.parentId === userId
@@ -363,6 +470,11 @@ export default function App() {
     if (!armedSub) return;
 
     setStatusMessage(null);
+
+    if (recordMode === "continuous") {
+      await handleContinuousRecord(armedSub.id, armedSub.type);
+      return;
+    }
 
     if (countInBeat !== null) {
       countInCancelRef.current = true;
@@ -444,9 +556,11 @@ export default function App() {
     countInBeat,
     finishAudioRecording,
     finishMidiRecording,
+    handleContinuousRecord,
     isRecording,
     meta.bpm,
     meta.loopBars,
+    recordMode,
     setAudioUnlocked,
     setCountInBeat,
     setIsPlaying,
@@ -553,6 +667,7 @@ export default function App() {
               onDragPreview={handleDragPreview}
               onCommitMoveClip={moveClip}
               onDeleteClip={deleteClip}
+              onToggleMuteClip={setClipMuted}
               onAddSampleMidiClip={handleAddSampleMidiClip}
             />
           );

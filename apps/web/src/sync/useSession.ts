@@ -265,10 +265,17 @@ export function useSession({
     [userId]
   );
 
-  const addClip = useCallback((clip: Clip) => {
+  /** Add a clip; `muteClipIds` (own clips) are muted in the same transaction. */
+  const addClip = useCallback((clip: Clip, muteClipIds: string[] = []) => {
     const client = clientRef.current;
     if (!client) return;
     client.doc.transact(() => {
+      for (const id of muteClipIds) {
+        const prev = client.clipsMap.get(id);
+        if (prev && prev.ownerId === clip.ownerId) {
+          client.clipsMap.set(id, { ...prev, muted: true });
+        }
+      }
       client.clipsMap.set(clip.id, clip);
       const sub = client.subtracksMap.get(clip.subtrackId);
       if (sub && !sub.clipIds.includes(clip.id)) {
@@ -279,6 +286,18 @@ export function useSession({
       }
     });
   }, []);
+
+  const setClipMuted = useCallback(
+    (clipId: string, muted: boolean) => {
+      const client = clientRef.current;
+      const existing = client?.clipsMap.get(clipId);
+      if (!client || !existing || existing.ownerId !== userId) return;
+      client.doc.transact(() => {
+        client.clipsMap.set(clipId, { ...existing, muted });
+      });
+    },
+    [userId]
+  );
 
   const moveClip = useCallback(
     (clipId: string, newStartBeat: number) => {
@@ -345,6 +364,7 @@ export function useSession({
     toggleTrackExpanded,
     addSubtrack,
     addClip,
+    setClipMuted,
     moveClip,
     deleteClip,
     updateAwareness,

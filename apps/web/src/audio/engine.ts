@@ -236,6 +236,47 @@ class AudioEngine {
     this.flushPendingSwapsImmediately();
   }
 
+  /**
+   * Start the transport from beat 0 `leadSec` from now (used when recording is
+   * armed while stopped, so events scheduled at beat 0 are not missed).
+   */
+  async startFromBeginning(leadSec: number): Promise<void> {
+    await this.ensureStarted();
+    const transport = Tone.getTransport();
+    transport.seconds = 0;
+    transport.start(`+${leadSec}`);
+  }
+
+  /**
+   * Next bar line (beat within the loop, wrapping to 0) at least `minLeadSec`
+   * ahead of the playhead, so scheduling it is never late.
+   */
+  getNextBarBeat(minLeadSec = 0.12): number {
+    const loopLen = totalLoopBeats(this.loopBars);
+    const beat = this.getCurrentBeat();
+    let next = Math.ceil(beat / BEATS_PER_BAR) * BEATS_PER_BAR;
+    if (beatsToSeconds(next - beat, this.bpm) < minLeadSec) next += BEATS_PER_BAR;
+    return next % loopLen;
+  }
+
+  /** Run `cb(time)` once when the transport reaches `beat`; returns an id for `clearEvent`. */
+  scheduleOnceAtBeat(beat: number, cb: (time: number) => void): number {
+    return Tone.getTransport().scheduleOnce(cb, beatsToToneTime(beat));
+  }
+
+  clearEvent(id: number): void {
+    Tone.getTransport().clear(id);
+  }
+
+  /** Subscribe to every loop wrap; `time` is the AudioContext time of beat 0. Returns an unsubscribe. */
+  onLoopStart(cb: (time: number) => void): () => void {
+    const transport = Tone.getTransport();
+    transport.on("loopStart", cb);
+    return () => {
+      transport.off("loopStart", cb);
+    };
+  }
+
   seekToBeat(beat: number): void {
     const loopLen = totalLoopBeats(this.loopBars);
     const wrapped = ((beat % loopLen) + loopLen) % loopLen;
@@ -299,7 +340,9 @@ class AudioEngine {
    * Synchronize committed clips from Y.Doc into Tone.Transport with
    * Boundary-Safe Rescheduling (Invariant 3).
    */
-  syncClips(clips: Clip[]): void {
+  syncClips(allClips: Clip[]): void {
+    // Muted clips (older passes of a continuous recording) are simply not scheduled.
+    const clips = allClips.filter((c) => !c.muted);
     const incomingMap = new Map<string, Clip>();
     for (const clip of clips) {
       incomingMap.set(clip.id, clip);

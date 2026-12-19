@@ -195,6 +195,41 @@ class SynthManager {
     };
   }
 
+  /**
+   * Close the current capture pass after `durationBeats`. Notes still held are
+   * cut at the end and, if `nextStartBeat` is given, re-opened at the start of
+   * the next pass (capture keeps running); otherwise capture stops.
+   */
+  rollCapture(
+    durationBeats: number,
+    nextStartBeat: number | null
+  ): RecordedMidiResult {
+    const startBeat = this.captureStartBeat;
+    for (const active of this.activeCaptureNotes.values()) {
+      this.capturedNotes.push({
+        note: active.note,
+        timeBeat: Number(active.startBeat.toFixed(4)),
+        durationBeats: Number(
+          Math.max(0.125, durationBeats - active.startBeat).toFixed(4)
+        ),
+        velocity: Number(active.velocity.toFixed(2)),
+      });
+      if (nextStartBeat !== null) active.startBeat = 0;
+    }
+    if (nextStartBeat === null) {
+      this.activeCaptureNotes.clear();
+      this.capturing = false;
+      this.onLevelChange?.(0);
+    } else {
+      this.captureStartBeat = nextStartBeat;
+    }
+    const midiNotes = this.capturedNotes
+      .filter((n) => n.timeBeat < durationBeats)
+      .sort((a, b) => a.timeBeat - b.timeBeat);
+    this.capturedNotes = [];
+    return { startBeat, durationBeats, midiNotes };
+  }
+
   private handleKeyDown = (e: KeyboardEvent): void => {
     if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
     const target = e.target as HTMLElement | null;

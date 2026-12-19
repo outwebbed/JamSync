@@ -14,6 +14,7 @@
   - [Prerequisites](#prerequisites)
   - [Install & Run (Single Command)](#install--run-single-command)
   - [Testing Real-Time Multiplayer Locally](#testing-real-time-multiplayer-locally)
+- [Recording](#recording)
 - [Sync (peer-to-peer)](#sync-peer-to-peer)
 - [Useful Scripts](#useful-scripts)
 - [Deploy](#deploy)
@@ -85,6 +86,17 @@ This starts both services concurrently:
 6. Drag a clip horizontally during active playback:
    - Window 2 sees the dashed ghost outline and live moving clip in real time via `Awareness`.
    - On drop (`pointerup`), audio updates cleanly without clicks — immediately if ahead of the playhead, or on the next loop pass (`Next loop` shimmer) if behind.
+
+## Recording
+
+Pick a mode with the toggle next to **Record** (remembered per browser):
+
+- **Continuous** (default): the loop never stops. Record arms and starts exactly on the next bar line (the Record button counts the beats down and a dashed marker shows the bar on the timeline). If the transport is stopped it starts from bar 1. Recording keeps going across loop wraps and each loop pass becomes its own take (a pass that starts mid-loop is placed where it started; a partial last pass is rounded to the beat grid; takes under one beat are dropped). The newest take is active and earlier passes of the same recording are muted (click the speaker icon on a clip to toggle). Press Record again (or Stop / Pause) to end. Pressing Record while armed cancels. Works for audio and for MIDI (keyboard / Web MIDI).
+- **Count-in**: the original behaviour: restart the loop, 1-bar count-in, record one pass.
+
+Continuous audio takes are cut from a single mic stream and stored as 16-bit mono WAV (larger than the Opus takes of Count-in mode, but sample-aligned and gap-free across passes). Wear headphones: the mic will otherwise hear the loop.
+
+**Latency.** Takes are shifted earlier by `baseLatency + outputLatency` (reported by the browser) plus a per-browser offset. Use the gauge button in the transport bar to nudge the offset in ms (0-300) or press **Calibrate latency**: it plays clicks through the speakers, records them with the mic and sets the offset from the measured round trip. Calibration needs audible speakers and a quiet room.
 
 ## Sync (peer-to-peer)
 

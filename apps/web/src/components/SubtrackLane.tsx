@@ -16,6 +16,7 @@ interface SubtrackLaneProps {
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
   onCommitMoveClip?: (clipId: string, newStartBeat: number) => void;
   onDeleteClip?: (clipId: string) => void;
+  onToggleMuteClip?: (clipId: string, muted: boolean) => void;
   onAddSampleMidiClip?: (subtrackId: string) => void;
 }
 
@@ -30,6 +31,7 @@ export function SubtrackLane({
   onDragPreview,
   onCommitMoveClip,
   onDeleteClip,
+  onToggleMuteClip,
   onAddSampleMidiClip,
 }: SubtrackLaneProps) {
   const laneRef = useRef<HTMLDivElement | null>(null);
@@ -146,9 +148,19 @@ export function SubtrackLane({
         </div>
 
         {/* Clips */}
-        {clips.map((clip) => (
+        {clips.map((clip, i) => (
           <ClipBlock
             key={clip.id}
+            muteSlot={
+              clip.muted
+                ? clips.slice(0, i).filter(
+                    (o) =>
+                      o.muted &&
+                      o.startBeat < clip.startBeat + clip.durationBeats &&
+                      clip.startBeat < o.startBeat + o.durationBeats
+                  ).length % 3
+                : 0
+            }
             clip={clip}
             color={color}
             loopBars={loopBars}
@@ -158,6 +170,7 @@ export function SubtrackLane({
             onDragPreview={onDragPreview}
             onCommitMove={onCommitMoveClip}
             onDelete={onDeleteClip}
+            onToggleMute={onToggleMuteClip}
           />
         ))}
       </div>

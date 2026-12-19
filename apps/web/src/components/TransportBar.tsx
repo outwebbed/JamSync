@@ -4,6 +4,7 @@ import {
   MAX_BPM,
   MIN_BPM,
   formatBarBeat,
+  totalLoopBeats,
 } from "@jamsync/shared";
 import {
   Check,
@@ -20,6 +21,7 @@ import { audioEngine } from "../audio/engine";
 import { getRoomKey } from "../config";
 import type { SyncStatus } from "../sync/yjsClient";
 import { useLocalStore } from "../store/useLocalStore";
+import { LatencyPopover } from "./LatencyPopover";
 
 interface TransportBarProps {
   roomId: string;
@@ -69,6 +71,9 @@ export function TransportBar({
   const isPlaying = useLocalStore((s) => s.isPlaying);
   const isRecording = useLocalStore((s) => s.isRecording);
   const countInBeat = useLocalStore((s) => s.countInBeat);
+  const recordMode = useLocalStore((s) => s.recordMode);
+  const setRecordMode = useLocalStore((s) => s.setRecordMode);
+  const armedStartBeat = useLocalStore((s) => s.armedStartBeat);
   const metronomeEnabled = useLocalStore((s) => s.metronomeEnabled);
   const setMetronomeEnabled = useLocalStore((s) => s.setMetronomeEnabled);
   const snapBeats = useLocalStore((s) => s.snapBeats);
@@ -78,6 +83,23 @@ export function TransportBar({
 
   const [barBeatDisplay, setBarBeatDisplay] = useState("1.1");
   const [copiedLink, setCopiedLink] = useState(false);
+  const [armedLeft, setArmedLeft] = useState(0);
+  const recordBusy = isRecording || countInBeat !== null || armedStartBeat !== null;
+
+  // Armed countdown: whole beats left until the bar line recording starts on.
+  useEffect(() => {
+    if (armedStartBeat === null) return;
+    const loopLen = totalLoopBeats(loopBars);
+    let frameId = 0;
+    const tick = () => {
+      const left =
+        (armedStartBeat - audioEngine.getCurrentBeat() + loopLen) % loopLen;
+      setArmedLeft(Math.max(1, Math.ceil(left)));
+      frameId = requestAnimationFrame(tick);
+    };
+    frameId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frameId);
+  }, [armedStartBeat, loopBars]);
 
   // Smooth rAF readout for Bar.Beat display
   useEffect(() => {
@@ -212,14 +234,16 @@ export function TransportBar({
           <button
             type="button"
             onClick={onToggleRecord}
-            disabled={!canRecord && !isRecording && countInBeat === null}
+            disabled={!canRecord && !recordBusy}
             title={
-              canRecord
-                ? "Record into armed subtrack (1-bar count-in)"
-                : "Arm one of your subtracks to record"
+              !canRecord
+                ? "Arm one of your subtracks to record"
+                : recordMode === "continuous"
+                  ? "Record into armed subtrack: starts on the next bar, one take per loop pass"
+                  : "Record into armed subtrack (1-bar count-in)"
             }
             className={`h-9 px-3.5 rounded-lg font-medium text-sm flex items-center gap-2 transition ${
-              isRecording || countInBeat !== null
+              recordBusy
                 ? "bg-rose-600 hover:bg-rose-500 text-white animate-pulse cursor-pointer shadow-md shadow-rose-600/30"
                 : canRecord
                   ? "border border-rose-500/50 bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 cursor-pointer"
@@ -230,12 +254,37 @@ export function TransportBar({
             <span>
               {countInBeat !== null
                 ? `Count ${countInBeat}/4`
-                : isRecording
+                : armedStartBeat !== null
+                  ? `Armed ${armedLeft}`
+                  : isRecording
                   ? "Stop Rec"
                   : "Record"}
             </span>
           </button>
         )}
+
+        {/* Record mode: continuous (default) vs 1-bar count-in */}
+        <div
+          className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 h-9"
+          title="Continuous: keep looping, start on the next bar, one take per pass. Count-in: restart loop with a 1-bar count-in, record one pass."
+        >
+          {(["continuous", "countin"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              data-testid={`mode-${mode}`}
+              disabled={recordBusy}
+              onClick={() => setRecordMode(mode)}
+              className={`px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer disabled:cursor-not-allowed ${
+                recordMode === mode
+                  ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {mode === "continuous" ? "Continuous" : "Count-in"}
+            </button>
+          ))}
+        </div>
 
         {/* Bar.Beat Readout */}
         <div className="ml-1 px-3 h-9 rounded-lg border border-zinc-800 bg-zinc-900 flex items-center gap-2 font-mono">
@@ -297,6 +346,8 @@ export function TransportBar({
             </button>
           ))}
         </div>
+
+        <LatencyPopover />
 
         {/* Snap Grid */}
         <button
