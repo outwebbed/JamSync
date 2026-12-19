@@ -3,6 +3,9 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
+  // Relative asset URLs so the build works under any subpath
+  // (GitHub Pages site root and /pr-preview/pr-<N>/).
+  base: "./",
   plugins: [react(), tailwindcss()],
   server: {
     port: 5173,
