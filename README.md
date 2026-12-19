@@ -4,6 +4,18 @@
 
 <img src="./jamsync-logo-v1.jpeg" alt="JamSync Logo" width="280" />
 
+## Table of Contents
+
+- [How JamSync Differs from NINJAM](#how-jamsync-differs-from-ninjam)
+  - [Why That Distinction Matters](#why-that-distinction-matters)
+- [Core Architectural Invariants](#core-architectural-invariants)
+- [Tech Stack & Monorepo Layout](#tech-stack--monorepo-layout)
+- [Quick Start](#quick-start)
+  - [Prerequisites](#prerequisites)
+  - [Install & Run (Single Command)](#install--run-single-command)
+  - [Testing Real-Time Multiplayer Locally](#testing-real-time-multiplayer-locally)
+- [Useful Scripts](#useful-scripts)
+
 ## How JamSync Differs from NINJAM
 
 The core difference is **ephemeral live improv vs. persistent collaborative building**.
