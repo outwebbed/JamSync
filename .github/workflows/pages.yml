@@ -1,0 +1,40 @@
+name: Deploy to GitHub Pages
+
+# Builds main and publishes it to the root of the gh-pages branch, served at
+# https://outwebbed.github.io/JamSync/.
+# clean-exclude keeps the PR previews (pr-preview/, managed by pr-preview.yml)
+# alive across main deploys.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gh-pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      VITE_SERVER_URL: ${{ vars.JAMSYNC_SERVER_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/build
+
+      - name: Deploy to gh-pages
+        uses: JamesIves/github-pages-deploy-action@v4
+        with:
+          folder: dist
+          branch: gh-pages
+          clean: true
+          # Never force-push: a plain push fails rather than wiping a preview
+          # published concurrently by pr-preview.yml.
+          force: false
+          clean-exclude: |
+            pr-preview

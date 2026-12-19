@@ -1,4 +1,5 @@
 import * as Tone from "tone";
+import { resolveAudioUrl } from "../config";
 import {
   BEATS_PER_BAR,
   DEFAULT_BPM,
@@ -459,7 +460,7 @@ class AudioEngine {
     // Audio clip scheduling
     if (clip.type === "audio" && clip.audioUrl) {
       const player = new Tone.Player({
-        url: clip.audioUrl,
+        url: resolveAudioUrl(clip.audioUrl),
         autostart: false,
         fadeIn: 0.008,
         fadeOut: 0.01,

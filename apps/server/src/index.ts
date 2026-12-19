@@ -9,12 +9,19 @@ import { createYjsWebSocketServer } from "./yjs.js";
 const PORT = Number(process.env.PORT ?? 4000);
 const HOST = process.env.HOST ?? "0.0.0.0";
 
+const corsOrigins = (process.env.JAMSYNC_CORS_ORIGIN ?? "*")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+const corsOrigin = corsOrigins.includes("*") ? "*" : corsOrigins;
+
 const app = new Hono();
 
 app.use(
-  "*",
+  "/api/*",
   cors({
-    origin: "*",
+    // Comma-separated list via JAMSYNC_CORS_ORIGIN; defaults to any origin.
+    origin: corsOrigin,
     allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allowHeaders: ["Content-Type", "Authorization"],
   })

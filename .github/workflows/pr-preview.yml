@@ -1,0 +1,59 @@
+name: PR preview
+
+# Deploys a live preview of every PR to
+# https://outwebbed.github.io/JamSync/pr-preview/pr-<N>/ and removes it when
+# the PR closes. Previews live on the gh-pages branch under pr-preview/, next
+# to the main deploy at the root (pages.yml).
+# A preview is on the same origin as the main deploy, so browser storage
+# (localStorage, e.g. the saved name and color) is shared with it.
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - closed
+
+concurrency:
+  group: pr-preview-${{ github.event.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  deploy:
+    # Fork PRs get a read-only token, so they get no preview.
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      VITE_SERVER_URL: ${{ vars.JAMSYNC_SERVER_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/build
+
+      - name: Deploy preview
+        uses: rossjrw/pr-preview-action@v1.8.1
+        with:
+          source-dir: dist
+          preview-branch: gh-pages
+          umbrella-dir: pr-preview
+          pages-base-url: outwebbed.github.io/JamSync
+          action: deploy
+
+  cleanup:
+    # Fork PRs get a read-only token, so they get no preview.
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Remove preview
+        uses: rossjrw/pr-preview-action@v1.8.1
+        with:
+          preview-branch: gh-pages
+          umbrella-dir: pr-preview
+          action: remove

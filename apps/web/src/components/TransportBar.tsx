@@ -142,11 +142,18 @@ export function TransportBar({
         <button
           type="button"
           onClick={handleCopyRoomLink}
-          title="Copy shareable room link"
+          title={
+            connectionStatus === "local"
+              ? "No server configured: running as a local solo session"
+              : "Copy shareable room link"
+          }
           className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-2.5 py-1 text-xs text-zinc-300 transition cursor-pointer"
         >
           <span className={`h-2 w-2 rounded-full ${statusColor}`} />
           <span className="font-mono text-zinc-200">{roomId}</span>
+          {connectionStatus === "local" && (
+            <span className="text-zinc-500">Offline — solo mode</span>
+          )}
           {copiedLink ? (
             <Check className="h-3.5 w-3.5 text-emerald-400" />
           ) : (

@@ -1,0 +1,33 @@
+name: Build the JamSync site
+description: Install, typecheck, and build the static web app into dist/. The build works at any URL path.
+
+# Callers set VITE_SERVER_URL (from the JAMSYNC_SERVER_URL repo variable) in the
+# step env. Unset, the site builds as a local-only "solo" session.
+
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: pnpm
+
+    - name: Install dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile
+
+    - name: Typecheck
+      shell: bash
+      run: pnpm typecheck
+
+    - name: Build
+      shell: bash
+      run: pnpm build
+
+    - name: Stage site
+      shell: bash
+      run: |
+        cp -r apps/web/dist ./dist
+        touch dist/.nojekyll

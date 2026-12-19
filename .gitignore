@@ -21,3 +21,6 @@ data/
 Thumbs.db
 .vscode/*
 !.vscode/extensions.json
+
+# The CI build action lives here; keep it despite the build/ rule above.
+!/.github/actions/build/
