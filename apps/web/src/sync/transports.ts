@@ -1,3 +1,5 @@
+import { PREVIEW_PREFIX } from "../config";
+
 /**
  * Minimal peer transport used by the P2P Yjs provider and audio sync.
  * Two implementations: Trystero (Nostr signaling + WebRTC) and
@@ -120,7 +122,12 @@ export async function createTrysteroTransport(
 ): Promise<Transport> {
   const { joinRoom } = await import("trystero");
   const room = joinRoom(
-    { appId: "jamsync", ...(password ? { password } : {}) },
+    // Previews get their own peer namespace so preview code never syncs with
+    // rooms on the main site (whose doc/schema it might not match).
+    {
+      appId: PREVIEW_PREFIX ? `jamsync-${PREVIEW_PREFIX}` : "jamsync",
+      ...(password ? { password } : {}),
+    },
     roomId
   );
   // One binary action; the message type travels as metadata.
