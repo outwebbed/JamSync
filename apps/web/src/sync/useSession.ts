@@ -1,0 +1,337 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  DEFAULT_BPM,
+  DEFAULT_LOOP_BARS,
+  clampBpm,
+  type Clip,
+  type ContributorTrack,
+  type SessionMeta,
+  type Subtrack,
+  type UserAwareness,
+} from "@jamsync/shared";
+import { audioEngine } from "../audio/engine";
+import { JamSyncYjsClient, type ConnectionStatus } from "./yjsClient";
+
+interface UseSessionOptions {
+  roomId: string;
+  userId: string;
+  userName: string;
+  userColor: string;
+  enabled: boolean;
+}
+
+function createId(prefix: string): string {
+  return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+}
+
+export function useSession({
+  roomId,
+  userId,
+  userName,
+  userColor,
+  enabled,
+}: UseSessionOptions) {
+  const clientRef = useRef<JamSyncYjsClient | null>(null);
+
+  const [connectionStatus, setConnectionStatus] =
+    useState<ConnectionStatus>("disconnected");
+  const [meta, setMeta] = useState<SessionMeta>({
+    id: roomId,
+    bpm: DEFAULT_BPM,
+    loopBars: DEFAULT_LOOP_BARS,
+  });
+  const [tracks, setTracks] = useState<ContributorTrack[]>([]);
+  const [subtracks, setSubtracks] = useState<Subtrack[]>([]);
+  const [awarenessUsers, setAwarenessUsers] = useState<UserAwareness[]>([]);
+  const [clips, setClips] = useState<Clip[]>([]);
+
+  const ensureContributorTrackOnClient = useCallback(
+    (client: JamSyncYjsClient) => {
+      client.doc.transact(() => {
+        if (!client.metaMap.has("bpm")) {
+          client.metaMap.set("bpm", DEFAULT_BPM);
+        }
+        if (!client.metaMap.has("loopBars")) {
+          client.metaMap.set("loopBars", DEFAULT_LOOP_BARS);
+        }
+
+        const existingTrack = client.tracksMap.get(userId);
+        if (!existingTrack) {
+          const midiSubId = createId("sub");
+          const audioSubId = createId("sub");
+
+          const newTrack: ContributorTrack = {
+            id: userId,
+            name: userName,
+            color: userColor,
+            volume: 0.9,
+            muted: false,
+            solo: false,
+            isExpanded: true,
+            subtrackIds: [midiSubId, audioSubId],
+          };
+
+          const midiSub: Subtrack = {
+            id: midiSubId,
+            parentId: userId,
+            name: "PolySynth",
+            type: "midi",
+            clipIds: [],
+          };
+          const audioSub: Subtrack = {
+            id: audioSubId,
+            parentId: userId,
+            name: "Mic / Instrument",
+            type: "audio",
+            clipIds: [],
+          };
+
+          client.tracksMap.set(userId, newTrack);
+          if (!client.trackOrder.toArray().includes(userId)) {
+            client.trackOrder.push([userId]);
+          }
+          client.subtracksMap.set(midiSubId, midiSub);
+          client.subtracksMap.set(audioSubId, audioSub);
+        } else if (
+          existingTrack.name !== userName ||
+          existingTrack.color !== userColor
+        ) {
+          client.tracksMap.set(userId, {
+            ...existingTrack,
+            name: userName,
+            color: userColor,
+          });
+        }
+      });
+    },
+    [userColor, userId, userName]
+  );
+
+  useEffect(() => {
+    if (!enabled) return;
+
+    setConnectionStatus("connecting");
+    const client = new JamSyncYjsClient(roomId, {
+      userId,
+      name: userName,
+      color: userColor,
+      isRecording: false,
+      armedSubtrackId: null,
+      inputLevel: 0,
+      draggingClip: null,
+    });
+    clientRef.current = client;
+
+    const refreshStateFromDoc = () => {
+      const nextMeta = client.getMeta();
+      const nextTracks = client.getTracks();
+      const nextSubtracks = client.getSubtracks();
+      const nextClips = client.getClips();
+
+      setMeta(nextMeta);
+      setTracks(nextTracks);
+      setSubtracks(nextSubtracks);
+      setClips(nextClips);
+
+      audioEngine.setBpm(nextMeta.bpm);
+      audioEngine.setLoopBars(nextMeta.loopBars);
+      audioEngine.syncClips(nextClips);
+    };
+
+    const refreshAwareness = () => {
+      setAwarenessUsers(client.getAllAwarenessUsers());
+    };
+
+    const handleStatus = (event: { status: ConnectionStatus }) => {
+      setConnectionStatus(event.status);
+    };
+
+    let ensured = false;
+    const handleSync = (isSynced: boolean) => {
+      if (isSynced && !ensured) {
+        ensured = true;
+        ensureContributorTrackOnClient(client);
+      }
+      refreshStateFromDoc();
+      refreshAwareness();
+    };
+
+    // Fallback in case server is temporarily unreachable on initial open:
+    // initialize local track after 800ms so user can still jam locally while reconnecting.
+    const fallbackTimer = window.setTimeout(() => {
+      if (!ensured) {
+        ensured = true;
+        ensureContributorTrackOnClient(client);
+        refreshStateFromDoc();
+      }
+    }, 800);
+
+    client.provider.on("status", handleStatus);
+    client.provider.on("sync", handleSync);
+    client.doc.on("update", refreshStateFromDoc);
+    client.provider.awareness.on("change", refreshAwareness);
+
+    refreshStateFromDoc();
+    refreshAwareness();
+
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      client.provider.off("status", handleStatus);
+      client.provider.off("sync", handleSync);
+      client.doc.off("update", refreshStateFromDoc);
+      client.provider.awareness.off("change", refreshAwareness);
+      client.destroy();
+      clientRef.current = null;
+      setConnectionStatus("disconnected");
+    };
+  }, [enabled, ensureContributorTrackOnClient, roomId, userColor, userId, userName]);
+
+  const setBpm = useCallback((nextBpm: number) => {
+    const safe = clampBpm(nextBpm);
+    audioEngine.setBpm(safe);
+    const client = clientRef.current;
+    if (!client) return;
+    client.doc.transact(() => {
+      client.metaMap.set("bpm", safe);
+    });
+  }, []);
+
+  const setLoopBars = useCallback((bars: number) => {
+    audioEngine.setLoopBars(bars);
+    const client = clientRef.current;
+    if (!client) return;
+    client.doc.transact(() => {
+      client.metaMap.set("loopBars", bars);
+    });
+  }, []);
+
+  const toggleTrackExpanded = useCallback((trackId: string) => {
+    const client = clientRef.current;
+    if (!client) return;
+    const current = client.tracksMap.get(trackId);
+    if (!current) return;
+    client.doc.transact(() => {
+      client.tracksMap.set(trackId, {
+        ...current,
+        isExpanded: !current.isExpanded,
+      });
+    });
+  }, []);
+
+  const addSubtrack = useCallback(
+    (trackId: string, type: "audio" | "midi"): string | null => {
+      const client = clientRef.current;
+      if (!client || trackId !== userId) return null;
+      const track = client.tracksMap.get(trackId);
+      if (!track) return null;
+
+      const subId = createId("sub");
+      const existingCount = client
+        .getSubtracks()
+        .filter((s) => s.parentId === trackId && s.type === type).length;
+
+      const newSub: Subtrack = {
+        id: subId,
+        parentId: trackId,
+        name:
+          type === "midi"
+            ? `Synth ${existingCount + 1}`
+            : `Audio ${existingCount + 1}`,
+        type,
+        clipIds: [],
+      };
+
+      client.doc.transact(() => {
+        client.subtracksMap.set(subId, newSub);
+        client.tracksMap.set(trackId, {
+          ...track,
+          isExpanded: true,
+          subtrackIds: [...track.subtrackIds, subId],
+        });
+      });
+
+      return subId;
+    },
+    [userId]
+  );
+
+  const addClip = useCallback((clip: Clip) => {
+    const client = clientRef.current;
+    if (!client) return;
+    client.doc.transact(() => {
+      client.clipsMap.set(clip.id, clip);
+      const sub = client.subtracksMap.get(clip.subtrackId);
+      if (sub && !sub.clipIds.includes(clip.id)) {
+        client.subtracksMap.set(sub.id, {
+          ...sub,
+          clipIds: [...sub.clipIds, clip.id],
+        });
+      }
+    });
+  }, []);
+
+  const moveClip = useCallback(
+    (clipId: string, newStartBeat: number) => {
+      const client = clientRef.current;
+      if (!client) return;
+      const existing = client.clipsMap.get(clipId);
+      if (!existing || existing.ownerId !== userId) return;
+      client.doc.transact(() => {
+        client.clipsMap.set(clipId, {
+          ...existing,
+          startBeat: newStartBeat,
+        });
+      });
+    },
+    [userId]
+  );
+
+  const deleteClip = useCallback(
+    (clipId: string) => {
+      const client = clientRef.current;
+      if (!client) return;
+      const existing = client.clipsMap.get(clipId);
+      if (!existing || existing.ownerId !== userId) return;
+
+      client.doc.transact(() => {
+        client.clipsMap.delete(clipId);
+        const sub = client.subtracksMap.get(existing.subtrackId);
+        if (sub) {
+          client.subtracksMap.set(sub.id, {
+            ...sub,
+            clipIds: sub.clipIds.filter((id) => id !== clipId),
+          });
+        }
+      });
+
+      // Best-effort server blob cleanup for audio clips
+      if (existing.type === "audio" && existing.audioUrl) {
+        void fetch(existing.audioUrl, { method: "DELETE" }).catch(
+          () => undefined
+        );
+      }
+    },
+    [userId]
+  );
+
+  const updateAwareness = useCallback((patch: Partial<UserAwareness>) => {
+    clientRef.current?.updateAwareness(patch);
+  }, []);
+
+  return {
+    connectionStatus,
+    meta,
+    tracks,
+    subtracks,
+    clips,
+    awarenessUsers,
+    setBpm,
+    setLoopBars,
+    toggleTrackExpanded,
+    addSubtrack,
+    addClip,
+    moveClip,
+    deleteClip,
+    updateAwareness,
+  };
+}

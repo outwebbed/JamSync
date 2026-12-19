@@ -1,0 +1,61 @@
+# JamSync (v0.1.0)
+
+**JamSync** is a web-based, collaborative loop DAW that neutralizes internet latency by syncing musicians around a shared loop boundary rather than trying to stream live audio in lockstep.
+
+![JamSync Logo](./jamsync-logo-v1.jpeg)
+
+## Core Architectural Invariants
+
+1. **Local-First Audio Transport:** Every client runs its own independent `Tone.Transport` locally. Play, pause, mute, solo, and volume overrides never hijack other connected musicians' playback.
+2. **Decoupled Visual vs. Audio Layers:** Live UI interactions (clip dragging, recording status, input meters) broadcast at 30–60 fps via ephemeral Yjs `Awareness`. The local audio engine ignores live drags and only reschedules audio on commit (`pointerup` / recording finish).
+3. **Boundary-Safe Audio Scheduling:** Moving or adding a clip behind the current local playhead never glitches or jumps mid-clip. The clip displays a pulsing **"Next loop"** amber shimmer (`pendingNextLoop`) and swaps cleanly right before the next loop cycle.
+4. **Contributor Ownership Hierarchy:** Tracks are organized as collapsible **Parent Contributor Tracks** containing Audio and MIDI **Subtracks/Lanes**. Users only arm, record, drag, and delete clips inside their own parent track.
+
+## Tech Stack & Monorepo Layout
+
+```text
+jamsync/
+├── package.json              # pnpm workspaces + concurrently dev script
+├── pnpm-workspace.yaml
+├── packages/shared/          # Shared TypeScript types & beat/timing utilities
+├── apps/server/              # Node.js + Hono REST (/api/audio/:clipId) + y-websocket on port 4000
+├── apps/web/                 # Vite + React 19 + Tailwind CSS + Zustand + Tone.js + Yjs
+└── data/uploads/             # Gitignored local WebM/Opus audio blob storage
+```
+
+## Quick Start
+
+### Prerequisites
+- Node.js 20+ (tested on Node 24)
+- `pnpm` 10+
+
+### Install & Run (Single Command)
+
+```bash
+pnpm install
+pnpm dev
+```
+
+This starts both services concurrently:
+- **Frontend (`apps/web`):** `http://localhost:5173` (proxies `/api` and `/yjs` to the server)
+- **Backend (`apps/server`):** `http://localhost:4000` (REST audio blob storage + Yjs WebSocket sync)
+
+### Testing Real-Time Multiplayer Locally
+
+1. Open `http://localhost:5173/?room=friday-jam` in **Browser Window 1** and join as **Mike**.
+2. Open `http://localhost:5173/?room=friday-jam` in **Browser Window 2** (same or different browser) and join as **Pablo**.
+   *(Each tab maintains its own `sessionStorage` contributor ID so side-by-side tabs behave as separate musicians.)*
+3. Press **Play** (or **Spacebar**) on Window 1 to unlock Web Audio and start your local loop clock.
+4. Click **Riff** on a MIDI lane (or arm the MIDI lane, hit **Record**, and play notes using keys `A W S E D F T G Y H U J K` or a Web MIDI controller).
+5. Arm an **Audio** subtrack and click **Record** to record via microphone (1-bar audible & visual count-in, auto-stop at the loop boundary, instant canvas waveform rendering).
+6. Drag a clip horizontally during active playback:
+   - Window 2 sees the dashed ghost outline and live moving clip in real time via `Awareness`.
+   - On drop (`pointerup`), audio updates cleanly without clicks — immediately if ahead of the playhead, or on the next loop pass (`Next loop` shimmer) if behind.
+
+## Useful Scripts
+
+```bash
+pnpm dev        # Run server + web concurrently
+pnpm typecheck  # Strict TypeScript check across all packages
+pnpm build      # Build shared, server, and web production bundles
+```

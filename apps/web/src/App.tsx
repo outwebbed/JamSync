@@ -2,28 +2,27 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BEATS_PER_BAR,
   CONTRIBUTOR_COLORS,
-  DEFAULT_BPM,
-  DEFAULT_LOOP_BARS,
   beatsToSeconds,
-  clampBpm,
   loopDurationSeconds,
   secondsToBeats,
   totalLoopBeats,
   type Clip,
-  type ContributorTrack,
-  type Subtrack,
+  type UserAwareness,
 } from "@jamsync/shared";
 import { AlertCircle, X } from "lucide-react";
 import { audioEngine } from "./audio/engine";
 import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
 import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
+import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
 import { ParentTrack } from "./components/ParentTrack";
+import { PresenceOverlay } from "./components/PresenceOverlay";
 import { TimelineGrid } from "./components/TimelineGrid";
 import { TransportBar } from "./components/TransportBar";
 import { VirtualKeyboard } from "./components/VirtualKeyboard";
 import { useLocalStore } from "./store/useLocalStore";
+import { useSession } from "./sync/useSession";
 
 function createId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
@@ -34,16 +33,47 @@ function getInitialRoom(): string {
   return params.get("room")?.trim() || "friday-jam";
 }
 
+function getOrCreateTabUserId(): string {
+  const existing = sessionStorage.getItem("jamsync_tab_user_id");
+  if (existing) return existing;
+  const fresh = createId("user");
+  sessionStorage.setItem("jamsync_tab_user_id", fresh);
+  return fresh;
+}
+
 export default function App() {
   const [joined, setJoined] = useState(false);
   const [roomId, setRoomId] = useState(getInitialRoom);
-  const [userId] = useState(() => createId("user"));
-  const [bpm, setBpm] = useState(DEFAULT_BPM);
-  const [loopBars, setLoopBars] = useState<number>(DEFAULT_LOOP_BARS);
+  const [userId] = useState(getOrCreateTabUserId);
+  const [userName, setUserName] = useState(
+    () => localStorage.getItem("jamsync_name") ?? ""
+  );
+  const [userColor, setUserColor] = useState(
+    () => localStorage.getItem("jamsync_color") ?? CONTRIBUTOR_COLORS[0]
+  );
 
-  const [tracks, setTracks] = useState<ContributorTrack[]>([]);
-  const [subtracks, setSubtracks] = useState<Subtrack[]>([]);
-  const [clips, setClips] = useState<Clip[]>([]);
+  const {
+    connectionStatus,
+    meta,
+    tracks,
+    subtracks,
+    clips,
+    awarenessUsers,
+    setBpm,
+    setLoopBars,
+    toggleTrackExpanded,
+    addSubtrack,
+    addClip,
+    moveClip,
+    deleteClip,
+    updateAwareness,
+  } = useSession({
+    roomId,
+    userId,
+    userName: userName || "Musician",
+    userColor,
+    enabled: joined,
+  });
 
   const isPlaying = useLocalStore((s) => s.isPlaying);
   const setIsPlaying = useLocalStore((s) => s.setIsPlaying);
@@ -65,7 +95,9 @@ export default function App() {
   const recordTimerRef = useRef<number | null>(null);
   const countInCancelRef = useRef(false);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
+  const autoArmedRef = useRef(false);
 
+  // Wire pendingNextLoop notifications from AudioEngine -> Zustand
   useEffect(() => {
     audioEngine.setPendingChangeListener((clipId, pending) => {
       setPendingNextLoop(clipId, pending);
@@ -73,74 +105,72 @@ export default function App() {
     return () => audioEngine.setPendingChangeListener(null);
   }, [setPendingNextLoop]);
 
+  // Auto-arm user's first subtrack once synced into the room
+  useEffect(() => {
+    if (!joined || autoArmedRef.current) return;
+    const myFirstSub = subtracks.find((s) => s.parentId === userId);
+    if (myFirstSub) {
+      autoArmedRef.current = true;
+      setArmedSubtrackId(myFirstSub.id);
+    }
+  }, [joined, setArmedSubtrackId, subtracks, userId]);
+
+  // Attach computer keyboard, Web MIDI, and live level broadcasts once joined
   useEffect(() => {
     if (!joined) return;
     const detach = synthManager.attachKeyboardListeners();
     void synthManager.initWebMidi();
-    synthManager.setInputLevelCallback((lvl) => setRecordingInputLevel(lvl));
-    audioRecorder.setInputLevelCallback((lvl) => setRecordingInputLevel(lvl));
+
+    const handleLevel = (lvl: number) => {
+      setRecordingInputLevel(lvl);
+      if (useLocalStore.getState().isRecording) {
+        updateAwareness({ inputLevel: lvl });
+      }
+    };
+
+    synthManager.setInputLevelCallback(handleLevel);
+    audioRecorder.setInputLevelCallback(handleLevel);
+
     return () => {
       detach();
       synthManager.setInputLevelCallback(null);
       audioRecorder.setInputLevelCallback(null);
       audioRecorder.cancel();
     };
-  }, [joined, setRecordingInputLevel]);
+  }, [joined, setRecordingInputLevel, updateAwareness]);
 
+  // Sync recording & armed status into Awareness (ephemeral presence)
+  useEffect(() => {
+    if (!joined) return;
+    updateAwareness({
+      isRecording: isRecording || countInBeat !== null,
+      armedSubtrackId,
+      inputLevel: isRecording ? useLocalStore.getState().recordingInputLevel : 0,
+    });
+  }, [armedSubtrackId, countInBeat, isRecording, joined, updateAwareness]);
+
+  // Sync local-first mixer state (Mute/Solo/Volume) to AudioEngine channels
   useEffect(() => {
     audioEngine.syncMixer(tracks, localMixerOverrides);
   }, [tracks, localMixerOverrides]);
-
-  useEffect(() => {
-    audioEngine.syncClips(clips);
-  }, [clips]);
 
   const handleJoin = useCallback(
     ({ name, color, room }: { name: string; color: string; room: string }) => {
       localStorage.setItem("jamsync_name", name);
       localStorage.setItem("jamsync_color", color);
+      setUserName(name);
+      setUserColor(color);
       setRoomId(room);
 
       const url = new URL(window.location.href);
       url.searchParams.set("room", room);
       window.history.replaceState({}, "", url.toString());
 
-      const audioSubId = createId("sub");
-      const midiSubId = createId("sub");
-
-      setTracks([
-        {
-          id: userId,
-          name,
-          color,
-          volume: 0.9,
-          muted: false,
-          solo: false,
-          isExpanded: true,
-          subtrackIds: [midiSubId, audioSubId],
-        },
-      ]);
-      setSubtracks([
-        {
-          id: midiSubId,
-          parentId: userId,
-          name: "PolySynth",
-          type: "midi",
-          clipIds: [],
-        },
-        {
-          id: audioSubId,
-          parentId: userId,
-          name: "Mic / Instrument",
-          type: "audio",
-          clipIds: [],
-        },
-      ]);
-      setArmedSubtrackId(midiSubId);
+      autoArmedRef.current = false;
       setShowSynthKeyboard(true);
       setJoined(true);
     },
-    [setArmedSubtrackId, setShowSynthKeyboard, userId]
+    [setShowSynthKeyboard]
   );
 
   const handleTogglePlay = useCallback(async () => {
@@ -168,68 +198,24 @@ export default function App() {
     setIsPlaying(false);
   }, [setCountInBeat, setIsPlaying, setIsRecording]);
 
-  const handleChangeBpm = useCallback((next: number) => {
-    const safe = clampBpm(next);
-    setBpm(safe);
-    audioEngine.setBpm(safe);
-  }, []);
-
-  const handleChangeLoopBars = useCallback((bars: number) => {
-    setLoopBars(bars);
-    audioEngine.setLoopBars(bars);
-  }, []);
-
-  const handleToggleExpand = useCallback((trackId: string) => {
-    setTracks((prev) =>
-      prev.map((t) =>
-        t.id === trackId ? { ...t, isExpanded: !t.isExpanded } : t
-      )
-    );
-  }, []);
-
   const handleAddSubtrack = useCallback(
     (trackId: string, type: "audio" | "midi") => {
-      const subId = createId("sub");
-      const count = subtracks.filter(
-        (s) => s.parentId === trackId && s.type === type
-      ).length;
-      const newSub: Subtrack = {
-        id: subId,
-        parentId: trackId,
-        name: type === "midi" ? `Synth ${count + 1}` : `Audio ${count + 1}`,
-        type,
-        clipIds: [],
-      };
-      setSubtracks((prev) => [...prev, newSub]);
-      setTracks((prev) =>
-        prev.map((t) =>
-          t.id === trackId
-            ? { ...t, isExpanded: true, subtrackIds: [...t.subtrackIds, subId] }
-            : t
-        )
-      );
-      if (trackId === userId) {
-        setArmedSubtrackId(subId);
+      const createdId = addSubtrack(trackId, type);
+      if (createdId && trackId === userId) {
+        setArmedSubtrackId(createdId);
       }
     },
-    [setArmedSubtrackId, subtracks, userId]
+    [addSubtrack, setArmedSubtrackId, userId]
   );
 
-  const handleDeleteClip = useCallback((clipId: string) => {
-    setClips((prev) => prev.filter((c) => c.id !== clipId));
-  }, []);
-
-  const handleCommitMoveClip = useCallback(
-    (clipId: string, newStartBeat: number) => {
-      setClips((prev) =>
-        prev.map((c) =>
-          c.id === clipId && c.ownerId === userId
-            ? { ...c, startBeat: newStartBeat }
-            : c
-        )
-      );
+  const handleDragPreview = useCallback(
+    (clipId: string, previewStartBeat: number | null) => {
+      updateAwareness({
+        draggingClip:
+          previewStartBeat !== null ? { clipId, previewStartBeat } : null,
+      });
     },
-    [userId]
+    [updateAwareness]
   );
 
   const handleAddSampleMidiClip = useCallback(
@@ -244,21 +230,18 @@ export default function App() {
         { note: "G4", timeBeat: 5, durationBeats: 0.75, velocity: 0.8 },
         { note: "E4", timeBeat: 6, durationBeats: 1.5, velocity: 0.82 },
       ];
-      setClips((prev) => [
-        ...prev,
-        {
-          id: clipId,
-          subtrackId,
-          ownerId: userId,
-          name: "Sample Synth Riff",
-          startBeat: 0,
-          durationBeats: Math.min(8, totalLoopBeats(loopBars)),
-          type: "midi",
-          midiNotes: sampleNotes,
-        },
-      ]);
+      addClip({
+        id: clipId,
+        subtrackId,
+        ownerId: userId,
+        name: "Sample Synth Riff",
+        startBeat: 0,
+        durationBeats: Math.min(8, totalLoopBeats(meta.loopBars)),
+        type: "midi",
+        midiNotes: sampleNotes,
+      });
     },
-    [loopBars, userId]
+    [addClip, meta.loopBars, userId]
   );
 
   const finishMidiRecording = useCallback(
@@ -267,7 +250,7 @@ export default function App() {
         window.clearTimeout(recordTimerRef.current);
         recordTimerRef.current = null;
       }
-      const recorded = synthManager.stopCapture(loopBars);
+      const recorded = synthManager.stopCapture(meta.loopBars);
       activeRecordingTypeRef.current = null;
       setIsRecording(false);
 
@@ -287,9 +270,9 @@ export default function App() {
         type: "midi",
         midiNotes: recorded.midiNotes,
       };
-      setClips((prev) => [...prev, newClip]);
+      addClip(newClip);
     },
-    [loopBars, setIsRecording, setStatusMessage, userId]
+    [addClip, meta.loopBars, setIsRecording, setStatusMessage, userId]
   );
 
   const finishAudioRecording = useCallback(
@@ -315,31 +298,36 @@ export default function App() {
         ]);
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
-        const loopLen = totalLoopBeats(loopBars);
-        const rawBeats = secondsToBeats(audioBuffer.duration || take.durationSec, bpm);
+        const loopLen = totalLoopBeats(meta.loopBars);
+        const rawBeats = secondsToBeats(
+          audioBuffer.duration || take.durationSec,
+          meta.bpm
+        );
         const durationBeats = Number(
-          Math.min(loopLen, Math.max(1, Math.round(rawBeats * 2) / 2)).toFixed(2)
+          Math.min(loopLen, Math.max(1, Math.round(rawBeats * 2) / 2)).toFixed(
+            2
+          )
         );
 
         const newClip: Clip = {
           id: clipId,
           subtrackId,
           ownerId: userId,
-          name: `Audio Take`,
+          name: "Audio Take",
           startBeat: 0,
           durationBeats,
           type: "audio",
           audioUrl: uploadRes.url,
           peaks,
         };
-        setClips((prev) => [...prev, newClip]);
+        addClip(newClip);
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to save recorded audio";
         setStatusMessage(message);
       }
     },
-    [bpm, loopBars, setIsRecording, setStatusMessage, userId]
+    [addClip, meta.bpm, meta.loopBars, setIsRecording, setStatusMessage, userId]
   );
 
   const handleToggleRecord = useCallback(async () => {
@@ -350,7 +338,6 @@ export default function App() {
 
     setStatusMessage(null);
 
-    // Cancel active count-in
     if (countInBeat !== null) {
       countInCancelRef.current = true;
       audioRecorder.cancel();
@@ -358,7 +345,6 @@ export default function App() {
       return;
     }
 
-    // Stop active recording early
     if (isRecording) {
       if (activeRecordingTypeRef.current === "midi") {
         finishMidiRecording(armedSub.id);
@@ -371,7 +357,6 @@ export default function App() {
     await audioEngine.ensureStarted();
     setAudioUnlocked(true);
 
-    // Acquire mic permission BEFORE the count-in so count-in timing stays rock-solid
     if (armedSub.type === "audio") {
       try {
         await audioRecorder.acquireStream();
@@ -391,7 +376,7 @@ export default function App() {
     setIsPlaying(false);
     countInCancelRef.current = false;
 
-    const beatMs = beatsToSeconds(1, bpm) * 1000;
+    const beatMs = beatsToSeconds(1, meta.bpm) * 1000;
     for (let i = 1; i <= BEATS_PER_BAR; i++) {
       if (countInCancelRef.current) {
         audioRecorder.cancel();
@@ -420,8 +405,7 @@ export default function App() {
     await audioEngine.play();
     setIsPlaying(true);
 
-    // Auto-stop cleanly at the loop boundary
-    const loopMs = loopDurationSeconds(loopBars, bpm) * 1000;
+    const loopMs = loopDurationSeconds(meta.loopBars, meta.bpm) * 1000;
     recordTimerRef.current = window.setTimeout(() => {
       if (armedSub.type === "midi") {
         finishMidiRecording(armedSub.id);
@@ -431,12 +415,12 @@ export default function App() {
     }, Math.max(250, loopMs - 30));
   }, [
     armedSubtrackId,
-    bpm,
     countInBeat,
     finishAudioRecording,
     finishMidiRecording,
     isRecording,
-    loopBars,
+    meta.bpm,
+    meta.loopBars,
     setAudioUnlocked,
     setCountInBeat,
     setIsPlaying,
@@ -456,6 +440,25 @@ export default function App() {
     return map;
   }, [clips]);
 
+  // Index remote users' awareness by userId and active draggingClip by clipId
+  const { remoteAwarenessByUserId, remoteDragsByClipId } = useMemo(() => {
+    const byUser: Record<string, UserAwareness> = {};
+    const byClip: Record<string, RemoteDragInfo> = {};
+
+    for (const u of awarenessUsers) {
+      if (u.userId === userId) continue;
+      byUser[u.userId] = u;
+      if (u.draggingClip) {
+        byClip[u.draggingClip.clipId] = {
+          previewStartBeat: u.draggingClip.previewStartBeat,
+          userName: u.name,
+          color: u.color,
+        };
+      }
+    }
+    return { remoteAwarenessByUserId: byUser, remoteDragsByClipId: byClip };
+  }, [awarenessUsers, userId]);
+
   const armedSubtrack = subtracks.find(
     (s) => s.id === armedSubtrackId && s.parentId === userId
   );
@@ -465,25 +468,28 @@ export default function App() {
       {!joined && (
         <JoinModal
           initialRoom={roomId}
-          initialName={localStorage.getItem("jamsync_name") ?? ""}
-          initialColor={
-            localStorage.getItem("jamsync_color") ?? CONTRIBUTOR_COLORS[0]
-          }
+          initialName={userName}
+          initialColor={userColor}
           onJoin={handleJoin}
         />
       )}
 
       <TransportBar
         roomId={roomId}
-        bpm={bpm}
-        loopBars={loopBars}
-        onChangeBpm={handleChangeBpm}
-        onChangeLoopBars={handleChangeLoopBars}
+        bpm={meta.bpm}
+        loopBars={meta.loopBars}
+        connectionStatus={connectionStatus}
+        onChangeBpm={setBpm}
+        onChangeLoopBars={setLoopBars}
         onTogglePlay={handleTogglePlay}
         onStop={handleStop}
         onToggleRecord={handleToggleRecord}
         canRecord={Boolean(armedSubtrack)}
       />
+
+      {joined && (
+        <PresenceOverlay users={awarenessUsers} currentUserId={userId} />
+      )}
 
       {statusMessage && (
         <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 flex items-center justify-between text-xs text-amber-200">
@@ -501,22 +507,30 @@ export default function App() {
         </div>
       )}
 
-      <TimelineGrid loopBars={loopBars}>
-        {tracks.map((track) => (
-          <ParentTrack
-            key={track.id}
-            track={track}
-            subtracks={subtracks.filter((s) => s.parentId === track.id)}
-            clipsBySubtrack={clipsBySubtrack}
-            loopBars={loopBars}
-            isOwner={track.id === userId}
-            onToggleExpand={handleToggleExpand}
-            onAddSubtrack={handleAddSubtrack}
-            onCommitMoveClip={handleCommitMoveClip}
-            onDeleteClip={handleDeleteClip}
-            onAddSampleMidiClip={handleAddSampleMidiClip}
-          />
-        ))}
+      <TimelineGrid loopBars={meta.loopBars}>
+        {tracks.map((track) => {
+          const remoteState = remoteAwarenessByUserId[track.id];
+          return (
+            <ParentTrack
+              key={track.id}
+              track={track}
+              subtracks={subtracks.filter((s) => s.parentId === track.id)}
+              clipsBySubtrack={clipsBySubtrack}
+              loopBars={meta.loopBars}
+              isOwner={track.id === userId}
+              isRecordingRemote={Boolean(remoteState?.isRecording)}
+              remoteArmedSubtrackId={remoteState?.armedSubtrackId ?? null}
+              remoteInputLevel={remoteState?.inputLevel ?? 0}
+              remoteDragsByClipId={remoteDragsByClipId}
+              onToggleExpand={toggleTrackExpanded}
+              onAddSubtrack={handleAddSubtrack}
+              onDragPreview={handleDragPreview}
+              onCommitMoveClip={moveClip}
+              onDeleteClip={deleteClip}
+              onAddSampleMidiClip={handleAddSampleMidiClip}
+            />
+          );
+        })}
       </TimelineGrid>
 
       {showSynthKeyboard && <VirtualKeyboard />}
