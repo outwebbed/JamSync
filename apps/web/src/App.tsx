@@ -97,6 +97,31 @@ export default function App() {
   const countInCancelRef = useRef(false);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
+  // blob: URLs this app created for local-only takes, keyed by clip id.
+  const objectUrlsRef = useRef(new Map<string, string>());
+
+  // Revoke a take's blob: URL once its clip is gone. The engine disposes the
+  // Tone player synchronously when the clip leaves the Yjs doc, before this
+  // effect runs.
+  useEffect(() => {
+    const urls = objectUrlsRef.current;
+    const live = new Set(clips.map((c) => c.id));
+    for (const [clipId, url] of Array.from(urls)) {
+      if (!live.has(clipId)) {
+        URL.revokeObjectURL(url);
+        urls.delete(clipId);
+      }
+    }
+  }, [clips]);
+
+  // Session teardown: revoke whatever is left.
+  useEffect(() => {
+    const urls = objectUrlsRef.current;
+    return () => {
+      for (const url of urls.values()) URL.revokeObjectURL(url);
+      urls.clear();
+    };
+  }, []);
 
   // Wire pendingNextLoop notifications from AudioEngine -> Zustand
   useEffect(() => {
@@ -293,24 +318,25 @@ export default function App() {
         }
 
         const clipId = createId("clip");
-        // Upload is best-effort: with no server (or a failed upload) the take
-        // stays playable locally through a blob: URL, it just isn't shared.
+        // With a server, the take must upload: a blob: URL in the synced doc
+        // would be unplayable for peers, so a failed upload adds no clip.
+        // With no server nothing syncs, so the take uses a local blob: URL.
         const uploadPromise = HAS_SERVER
           ? uploadAudioBlob(clipId, take.blob).then(
               (res) => res.url,
-              () => {
-                setStatusMessage(
-                  "Upload failed — take kept locally and won't be shared."
-                );
-                return null;
-              }
+              () => null
             )
           : Promise.resolve(null);
         const [audioBuffer, uploadedUrl] = await Promise.all([
           decodeAudioBlob(take.blob),
           uploadPromise,
         ]);
+        if (HAS_SERVER && !uploadedUrl) {
+          setStatusMessage("Upload failed — take discarded, nothing was shared.");
+          return;
+        }
         const audioUrl = uploadedUrl ?? URL.createObjectURL(take.blob);
+        if (!uploadedUrl) objectUrlsRef.current.set(clipId, audioUrl);
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
         const loopLen = totalLoopBeats(meta.loopBars);

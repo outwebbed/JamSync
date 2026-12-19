@@ -33,5 +33,8 @@ jobs:
           folder: dist
           branch: gh-pages
           clean: true
+          # Never force-push: a plain push fails rather than wiping a preview
+          # published concurrently by pr-preview.yml.
+          force: false
           clean-exclude: |
             pr-preview

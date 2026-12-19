@@ -25,7 +25,8 @@ permissions:
 
 jobs:
   deploy:
-    if: github.event.action != 'closed'
+    # Fork PRs get a read-only token, so they get no preview.
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     env:
       VITE_SERVER_URL: ${{ vars.JAMSYNC_SERVER_URL }}
@@ -44,7 +45,8 @@ jobs:
           action: deploy
 
   cleanup:
-    if: github.event.action == 'closed'
+    # Fork PRs get a read-only token, so they get no preview.
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
