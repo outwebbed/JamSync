@@ -1,0 +1,107 @@
+import type { Clip } from "@jamsync/shared";
+import { HAS_SERVER } from "../config";
+import { getBlob, putBlob, sha256Hex } from "./blobStore";
+
+export type ClipAudioStatus = "none" | "ready" | "fetching";
+
+/**
+ * Resolves content-addressed takes (`clip.audioHash`) to playable blob: URLs:
+ * local store (OPFS) first, otherwise ask peers and retry when bytes arrive.
+ * Owns the blob: URLs it creates and revokes them in `retain` / `clear`.
+ */
+class ClipAudioManager {
+  private urls = new Map<string, string>();
+  private pending = new Set<string>();
+  private listeners = new Set<() => void>();
+  private wantFn: ((hash: string) => void) | null = null;
+
+  setWantHandler(fn: ((hash: string) => void) | null): void {
+    this.wantFn = fn;
+  }
+
+  subscribe = (cb: () => void): (() => void) => {
+    this.listeners.add(cb);
+    return () => this.listeners.delete(cb);
+  };
+
+  private emit(): void {
+    this.listeners.forEach((cb) => cb());
+  }
+
+  /** True when the clip should play from the local store rather than a server URL. */
+  private usesHash(clip: Clip): clip is Clip & { audioHash: string } {
+    return Boolean(clip.audioHash) && (!clip.audioUrl || !HAS_SERVER);
+  }
+
+  status(clip: Clip): ClipAudioStatus {
+    if (clip.type !== "audio" || !this.usesHash(clip)) return "none";
+    return this.urls.has(clip.audioHash) ? "ready" : "fetching";
+  }
+
+  hashesWanted(): string[] {
+    return Array.from(this.pending);
+  }
+
+  /** Clips as the audio engine should see them: hash clips get their blob URL once ready. */
+  playable(clips: Clip[]): Clip[] {
+    return clips.map((clip) => {
+      if (clip.type !== "audio" || !this.usesHash(clip)) return clip;
+      this.ensure(clip.audioHash);
+      const url = this.urls.get(clip.audioHash);
+      return { ...clip, audioUrl: url };
+    });
+  }
+
+  /** Store a freshly recorded take and return its hash. */
+  async addLocal(blob: Blob): Promise<string> {
+    const hash = await sha256Hex(blob);
+    await putBlob(hash, blob);
+    return hash;
+  }
+
+  private ensure(hash: string): void {
+    if (this.urls.has(hash) || this.pending.has(hash)) return;
+    this.pending.add(hash);
+    void getBlob(hash).then((blob) => {
+      if (blob) this.setReady(hash, blob);
+      else this.wantFn?.(hash);
+    });
+  }
+
+  private setReady(hash: string, blob: Blob): void {
+    this.pending.delete(hash);
+    if (!this.urls.has(hash)) this.urls.set(hash, URL.createObjectURL(blob));
+    this.emit();
+  }
+
+  /** Bytes from a peer: accepted only if requested and the SHA-256 matches. */
+  async receive(hash: string, bytes: Uint8Array): Promise<void> {
+    if (!this.pending.has(hash)) return;
+    if ((await sha256Hex(bytes)) !== hash) {
+      console.warn("JamSync: dropped audio from peer, hash mismatch");
+      return;
+    }
+    const blob = new Blob([bytes as BlobPart], { type: "audio/webm" });
+    await putBlob(hash, blob);
+    this.setReady(hash, blob);
+  }
+
+  /** Revoke blob: URLs of takes that no longer appear in the doc. */
+  retain(live: Set<string>): void {
+    for (const [hash, url] of Array.from(this.urls)) {
+      if (!live.has(hash)) {
+        URL.revokeObjectURL(url);
+        this.urls.delete(hash);
+      }
+    }
+    for (const hash of Array.from(this.pending)) {
+      if (!live.has(hash)) this.pending.delete(hash);
+    }
+  }
+
+  clear(): void {
+    this.retain(new Set());
+  }
+}
+
+export const clipAudio = new ClipAudioManager();

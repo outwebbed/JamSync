@@ -10,8 +10,10 @@ import {
   type UserAwareness,
 } from "@jamsync/shared";
 import { audioEngine } from "../audio/engine";
+import { clipAudio } from "../audio/clipAudio";
+import { requestPersistentStorage } from "../audio/blobStore";
 import { HAS_SERVER, resolveAudioUrl } from "../config";
-import { JamSyncYjsClient, type ConnectionStatus } from "./yjsClient";
+import { JamSyncYjsClient, type SyncStatus } from "./yjsClient";
 
 interface UseSessionOptions {
   roomId: string;
@@ -34,8 +36,11 @@ export function useSession({
 }: UseSessionOptions) {
   const clientRef = useRef<JamSyncYjsClient | null>(null);
 
-  const [connectionStatus, setConnectionStatus] =
-    useState<ConnectionStatus>("disconnected");
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>({
+    transport: "loading",
+    peers: 0,
+    server: HAS_SERVER ? "connecting" : "off",
+  });
   const [meta, setMeta] = useState<SessionMeta>({
     id: roomId,
     bpm: DEFAULT_BPM,
@@ -111,7 +116,7 @@ export function useSession({
   useEffect(() => {
     if (!enabled) return;
 
-    setConnectionStatus(HAS_SERVER ? "connecting" : "local");
+    requestPersistentStorage();
     const client = new JamSyncYjsClient(roomId, {
       userId,
       name: userName,
@@ -136,58 +141,58 @@ export function useSession({
 
       audioEngine.setBpm(nextMeta.bpm);
       audioEngine.setLoopBars(nextMeta.loopBars);
-      audioEngine.syncClips(nextClips);
+      // Hash-addressed takes get their blob: URL once local/peer bytes exist.
+      audioEngine.syncClips(clipAudio.playable(nextClips));
     };
 
     const refreshAwareness = () => {
       setAwarenessUsers(client.getAllAwarenessUsers());
     };
 
-    const handleStatus = (event: { status: ConnectionStatus }) => {
-      setConnectionStatus(event.status);
-    };
-
     let ensured = false;
-    const handleSync = (isSynced: boolean) => {
-      if (isSynced && !ensured) {
-        ensured = true;
-        ensureContributorTrackOnClient(client);
-      }
+    let cancelled = false;
+    const ensure = () => {
+      if (ensured || cancelled) return;
+      ensured = true;
+      ensureContributorTrackOnClient(client);
       refreshStateFromDoc();
       refreshAwareness();
     };
 
-    // Fallback in case server is temporarily unreachable on initial open:
-    // initialize local track after 800ms so user can still jam locally while reconnecting.
-    // With no server at all there is nothing to wait for: start immediately.
-    const fallbackTimer = window.setTimeout(
-      () => {
-        if (!ensured) {
-          ensured = true;
-          ensureContributorTrackOnClient(client);
-          refreshStateFromDoc();
-        }
-      },
-      HAS_SERVER ? 800 : 0
-    );
-
-    client.provider.on("status", handleStatus);
-    client.provider.on("sync", handleSync);
+    setSyncStatus(client.getStatus());
+    const offStatus = client.onStatus(setSyncStatus);
+    const offAudio = clipAudio.subscribe(refreshStateFromDoc);
     client.doc.on("update", refreshStateFromDoc);
-    client.provider.awareness.on("change", refreshAwareness);
+    client.awareness.on("change", refreshAwareness);
+
+    // Wait for IndexedDB. A returning member already has meta and can start at
+    // once; a brand-new doc waits briefly for a peer/server so our defaults
+    // don't race (and overwrite) the room's real BPM/loop length.
+    let fallbackTimer = window.setTimeout(ensure, 2500); // IndexedDB never answered
+    void client.ready.then(() => {
+      if (cancelled) return;
+      window.clearTimeout(fallbackTimer);
+      refreshStateFromDoc();
+      if (client.metaMap.has("bpm")) {
+        ensure();
+      } else {
+        void client.whenRemoteSynced.then(ensure);
+        fallbackTimer = window.setTimeout(ensure, 1000);
+      }
+    });
 
     refreshStateFromDoc();
     refreshAwareness();
 
     return () => {
+      cancelled = true;
       window.clearTimeout(fallbackTimer);
-      client.provider.off("status", handleStatus);
-      client.provider.off("sync", handleSync);
+      offStatus();
+      offAudio();
       client.doc.off("update", refreshStateFromDoc);
-      client.provider.awareness.off("change", refreshAwareness);
+      client.awareness.off("change", refreshAwareness);
       client.destroy();
       clientRef.current = null;
-      setConnectionStatus(HAS_SERVER ? "disconnected" : "local");
     };
   }, [enabled, ensureContributorTrackOnClient, roomId, userColor, userId, userName]);
 
@@ -329,7 +334,7 @@ export function useSession({
   }, []);
 
   return {
-    connectionStatus,
+    syncStatus,
     meta,
     tracks,
     subtracks,

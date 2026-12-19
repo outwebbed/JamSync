@@ -11,6 +11,7 @@ import {
 } from "@jamsync/shared";
 import { AlertCircle, X } from "lucide-react";
 import { audioEngine } from "./audio/engine";
+import { clipAudio } from "./audio/clipAudio";
 import { HAS_SERVER } from "./config";
 import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
@@ -54,7 +55,7 @@ export default function App() {
   );
 
   const {
-    connectionStatus,
+    syncStatus,
     meta,
     tracks,
     subtracks,
@@ -97,31 +98,16 @@ export default function App() {
   const countInCancelRef = useRef(false);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
-  // blob: URLs this app created for local-only takes, keyed by clip id.
-  const objectUrlsRef = useRef(new Map<string, string>());
-
-  // Revoke a take's blob: URL once its clip is gone. The engine disposes the
-  // Tone player synchronously when the clip leaves the Yjs doc, before this
-  // effect runs.
+  // Revoke blob: URLs of takes that left the Yjs doc. The engine disposes the
+  // Tone player synchronously when the clip leaves the doc, before this runs.
   useEffect(() => {
-    const urls = objectUrlsRef.current;
-    const live = new Set(clips.map((c) => c.id));
-    for (const [clipId, url] of Array.from(urls)) {
-      if (!live.has(clipId)) {
-        URL.revokeObjectURL(url);
-        urls.delete(clipId);
-      }
-    }
+    clipAudio.retain(
+      new Set(clips.flatMap((c) => (c.audioHash ? [c.audioHash] : [])))
+    );
   }, [clips]);
 
   // Session teardown: revoke whatever is left.
-  useEffect(() => {
-    const urls = objectUrlsRef.current;
-    return () => {
-      for (const url of urls.values()) URL.revokeObjectURL(url);
-      urls.clear();
-    };
-  }, []);
+  useEffect(() => () => clipAudio.clear(), []);
 
   // Wire pendingNextLoop notifications from AudioEngine -> Zustand
   useEffect(() => {
@@ -318,25 +304,23 @@ export default function App() {
         }
 
         const clipId = createId("clip");
-        // With a server, the take must upload: a blob: URL in the synced doc
-        // would be unplayable for peers, so a failed upload adds no clip.
-        // With no server nothing syncs, so the take uses a local blob: URL.
+        // Content-address the take: stored locally (OPFS) and fetched by hash
+        // by peers. With a server configured it is ALSO uploaded as before;
+        // a failed upload only means peers get it P2P instead.
         const uploadPromise = HAS_SERVER
           ? uploadAudioBlob(clipId, take.blob).then(
               (res) => res.url,
               () => null
             )
           : Promise.resolve(null);
-        const [audioBuffer, uploadedUrl] = await Promise.all([
+        const [audioBuffer, audioHash, uploadedUrl] = await Promise.all([
           decodeAudioBlob(take.blob),
+          clipAudio.addLocal(take.blob),
           uploadPromise,
         ]);
         if (HAS_SERVER && !uploadedUrl) {
-          setStatusMessage("Upload failed — take discarded, nothing was shared.");
-          return;
+          setStatusMessage("Server upload failed — take is shared peer-to-peer only.");
         }
-        const audioUrl = uploadedUrl ?? URL.createObjectURL(take.blob);
-        if (!uploadedUrl) objectUrlsRef.current.set(clipId, audioUrl);
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
         const loopLen = totalLoopBeats(meta.loopBars);
@@ -358,7 +342,8 @@ export default function App() {
           startBeat: 0,
           durationBeats,
           type: "audio",
-          audioUrl,
+          ...(uploadedUrl ? { audioUrl: uploadedUrl } : {}),
+          audioHash,
           peaks,
         };
         addClip(newClip);
@@ -519,7 +504,7 @@ export default function App() {
         roomId={roomId}
         bpm={meta.bpm}
         loopBars={meta.loopBars}
-        connectionStatus={connectionStatus}
+        syncStatus={syncStatus}
         onChangeBpm={setBpm}
         onChangeLoopBars={setLoopBars}
         onTogglePlay={handleTogglePlay}

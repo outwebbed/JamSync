@@ -14,6 +14,7 @@
   - [Prerequisites](#prerequisites)
   - [Install & Run (Single Command)](#install--run-single-command)
   - [Testing Real-Time Multiplayer Locally](#testing-real-time-multiplayer-locally)
+- [Sync (peer-to-peer)](#sync-peer-to-peer)
 - [Useful Scripts](#useful-scripts)
 - [Deploy](#deploy)
 
@@ -85,6 +86,19 @@ This starts both services concurrently:
    - Window 2 sees the dashed ghost outline and live moving clip in real time via `Awareness`.
    - On drop (`pointerup`), audio updates cleanly without clicks — immediately if ahead of the playhead, or on the next loop pass (`Next loop` shimmer) if behind.
 
+## Sync (peer-to-peer)
+
+No server is required; every member keeps a full copy of what the room has made.
+
+- **Data model:** a Yjs `Y.Doc` per room, saved in the browser with `y-indexeddb` (loads offline; keyed by room, and by PR number on PR previews).
+- **Peers:** [Trystero](https://github.com/dmotz/trystero) finds peers through public Nostr relays, then Yjs updates and presence (Awareness) flow over end-to-end encrypted WebRTC. On join, peers swap state vectors and send each other whatever is missing.
+- **Audio:** takes are content-addressed. The SHA-256 of the recorded blob is stored in OPFS (`audio/<hash>`) and referenced from the clip as `audioHash`. Missing takes are requested from peers by hash and verified before they are stored; the clip shows "fetching…" meanwhile.
+- **Optional server:** if `VITE_SERVER_URL` is set, `y-websocket` and audio upload run in addition to P2P.
+- **Dev/tests:** `?transport=bc` syncs tabs of one browser over `BroadcastChannel` (default in `pnpm dev`; use `?transport=nostr` there for real P2P). It is also the fallback if Trystero fails to load.
+- **Private rooms:** add `#key=<secret>` to the URL (never sent to a server); it becomes the Trystero room password and the copy-link button keeps it. Without a key, anyone who knows the room name can join.
+
+Limitations: peers must be online at the same time to exchange takes (nobody is hosting), and peers behind strict NATs need a TURN relay (not configured).
+
 ## Useful Scripts
 
 ```bash
@@ -99,5 +113,5 @@ The web app is a static build deployed with GitHub Pages from the `gh-pages` bra
 
 - **Main site:** every push to `main` publishes to the root of `gh-pages` (`.github/workflows/pages.yml`) at `https://outwebbed.github.io/JamSync/`.
 - **PR previews:** every pull request gets a live preview at `https://outwebbed.github.io/JamSync/pr-preview/pr-<N>/`, removed when the PR closes (`.github/workflows/pr-preview.yml`). Previews share the site's origin, so browser storage is shared with the main site.
-- **Server:** GitHub Pages can't run the Hono/Yjs server. Once it is hosted somewhere, set the repository variable `JAMSYNC_SERVER_URL` (Settings → Secrets and variables → Actions → Variables) to its base URL, e.g. `https://jamsync.example.com`; it is passed to the build as `VITE_SERVER_URL`. Until then the Pages build runs solo/offline ("Offline — solo mode"): you can record and play locally, but nothing is shared. Set `JAMSYNC_CORS_ORIGIN` on the server to restrict allowed origins (default `*`).
+- **Server:** GitHub Pages can't run the Hono/Yjs server. Once it is hosted somewhere, set the repository variable `JAMSYNC_SERVER_URL` (Settings → Secrets and variables → Actions → Variables) to its base URL, e.g. `https://jamsync.example.com`; it is passed to the build as `VITE_SERVER_URL`. Without it the Pages build is serverless: rooms sync peer-to-peer (see [Sync](#sync-peer-to-peer)). Set `JAMSYNC_CORS_ORIGIN` on the server to restrict allowed origins (default `*`).
 - In local dev, leave `VITE_SERVER_URL` unset and the Vite proxy is used.

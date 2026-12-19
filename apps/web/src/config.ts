@@ -36,3 +36,21 @@ export function serverWsUrl(): string {
 export function resolveAudioUrl(url: string): string {
   return url.startsWith("/api/") ? serverHttpUrl(url) : url;
 }
+
+/**
+ * `pr-N` when the page is served from a PR preview (`/pr-preview/pr-N/`).
+ * Previews share the main site's origin, so browser storage and same-origin
+ * BroadcastChannels are namespaced with this.
+ */
+export const PREVIEW_PREFIX: string =
+  window.location.pathname.match(/\/pr-preview\/(pr-\d+)\//)?.[1] ?? "";
+
+/** Optional room secret from the URL fragment (`#key=...`); never sent to a server. */
+export function getRoomKey(): string {
+  return new URLSearchParams(window.location.hash.replace(/^#/, "")).get("key") ?? "";
+}
+
+/** Local-only namespace for a room: preview prefix + room id. */
+export function localRoomKey(roomId: string): string {
+  return PREVIEW_PREFIX ? `${PREVIEW_PREFIX}:${roomId}` : roomId;
+}
