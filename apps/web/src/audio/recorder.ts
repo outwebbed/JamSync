@@ -1,4 +1,5 @@
 import * as Tone from "tone";
+import { serverHttpUrl } from "../config";
 import type { AudioUploadResponse } from "@jamsync/shared";
 
 export interface RecordedAudioTake {
@@ -241,7 +242,7 @@ export async function uploadAudioBlob(
   clipId: string,
   blob: Blob
 ): Promise<AudioUploadResponse> {
-  const res = await fetch(`/api/audio/${encodeURIComponent(clipId)}`, {
+  const res = await fetch(serverHttpUrl(`/api/audio/${encodeURIComponent(clipId)}`), {
     method: "POST",
     headers: {
       "Content-Type": blob.type || "audio/webm;codecs=opus",

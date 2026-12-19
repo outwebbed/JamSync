@@ -10,6 +10,7 @@ import {
   type UserAwareness,
 } from "@jamsync/shared";
 import { audioEngine } from "../audio/engine";
+import { HAS_SERVER, resolveAudioUrl } from "../config";
 import { JamSyncYjsClient, type ConnectionStatus } from "./yjsClient";
 
 interface UseSessionOptions {
@@ -110,7 +111,7 @@ export function useSession({
   useEffect(() => {
     if (!enabled) return;
 
-    setConnectionStatus("connecting");
+    setConnectionStatus(HAS_SERVER ? "connecting" : "local");
     const client = new JamSyncYjsClient(roomId, {
       userId,
       name: userName,
@@ -158,13 +159,17 @@ export function useSession({
 
     // Fallback in case server is temporarily unreachable on initial open:
     // initialize local track after 800ms so user can still jam locally while reconnecting.
-    const fallbackTimer = window.setTimeout(() => {
-      if (!ensured) {
-        ensured = true;
-        ensureContributorTrackOnClient(client);
-        refreshStateFromDoc();
-      }
-    }, 800);
+    // With no server at all there is nothing to wait for: start immediately.
+    const fallbackTimer = window.setTimeout(
+      () => {
+        if (!ensured) {
+          ensured = true;
+          ensureContributorTrackOnClient(client);
+          refreshStateFromDoc();
+        }
+      },
+      HAS_SERVER ? 800 : 0
+    );
 
     client.provider.on("status", handleStatus);
     client.provider.on("sync", handleSync);
@@ -182,7 +187,7 @@ export function useSession({
       client.provider.awareness.off("change", refreshAwareness);
       client.destroy();
       clientRef.current = null;
-      setConnectionStatus("disconnected");
+      setConnectionStatus(HAS_SERVER ? "disconnected" : "local");
     };
   }, [enabled, ensureContributorTrackOnClient, roomId, userColor, userId, userName]);
 
@@ -305,8 +310,13 @@ export function useSession({
       });
 
       // Best-effort server blob cleanup for audio clips
-      if (existing.type === "audio" && existing.audioUrl) {
-        void fetch(existing.audioUrl, { method: "DELETE" }).catch(
+      if (
+        HAS_SERVER &&
+        existing.type === "audio" &&
+        existing.audioUrl &&
+        !existing.audioUrl.startsWith("blob:")
+      ) {
+        void fetch(resolveAudioUrl(existing.audioUrl), { method: "DELETE" }).catch(
           () => undefined
         );
       }

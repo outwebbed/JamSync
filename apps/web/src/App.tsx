@@ -11,6 +11,7 @@ import {
 } from "@jamsync/shared";
 import { AlertCircle, X } from "lucide-react";
 import { audioEngine } from "./audio/engine";
+import { HAS_SERVER } from "./config";
 import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
 import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
@@ -292,10 +293,24 @@ export default function App() {
         }
 
         const clipId = createId("clip");
-        const [audioBuffer, uploadRes] = await Promise.all([
+        // Upload is best-effort: with no server (or a failed upload) the take
+        // stays playable locally through a blob: URL, it just isn't shared.
+        const uploadPromise = HAS_SERVER
+          ? uploadAudioBlob(clipId, take.blob).then(
+              (res) => res.url,
+              () => {
+                setStatusMessage(
+                  "Upload failed — take kept locally and won't be shared."
+                );
+                return null;
+              }
+            )
+          : Promise.resolve(null);
+        const [audioBuffer, uploadedUrl] = await Promise.all([
           decodeAudioBlob(take.blob),
-          uploadAudioBlob(clipId, take.blob),
+          uploadPromise,
         ]);
+        const audioUrl = uploadedUrl ?? URL.createObjectURL(take.blob);
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
         const loopLen = totalLoopBeats(meta.loopBars);
@@ -317,7 +332,7 @@ export default function App() {
           startBeat: 0,
           durationBeats,
           type: "audio",
-          audioUrl: uploadRes.url,
+          audioUrl,
           peaks,
         };
         addClip(newClip);

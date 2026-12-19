@@ -1,5 +1,6 @@
 import * as Y from "yjs";
 import { WebsocketProvider } from "y-websocket";
+import { HAS_SERVER, serverWsUrl } from "../config";
 import {
   DEFAULT_BPM,
   DEFAULT_LOOP_BARS,
@@ -10,16 +11,12 @@ import {
   type UserAwareness,
 } from "@jamsync/shared";
 
-export type ConnectionStatus = "connecting" | "connected" | "disconnected";
-
-function resolveWebSocketBaseUrl(): string {
-  const envUrl = import.meta.env.VITE_WS_URL as string | undefined;
-  if (envUrl && envUrl.trim().length > 0) {
-    return envUrl.replace(/\/+$/, "");
-  }
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}/yjs`;
-}
+/** "local" = no server configured; the session is solo and never syncs. */
+export type ConnectionStatus =
+  | "connecting"
+  | "connected"
+  | "disconnected"
+  | "local";
 
 export class JamSyncYjsClient {
   readonly doc: Y.Doc;
@@ -46,9 +43,10 @@ export class JamSyncYjsClient {
     this.subtracksMap = this.doc.getMap<Subtrack>("subtracks");
     this.clipsMap = this.doc.getMap<Clip>("clips");
 
-    const wsUrl = resolveWebSocketBaseUrl();
-    this.provider = new WebsocketProvider(wsUrl, roomId, this.doc, {
-      connect: true,
+    // Without a server the provider is created but never connects, so the
+    // Y.Doc and awareness keep working as a purely local session.
+    this.provider = new WebsocketProvider(serverWsUrl(), roomId, this.doc, {
+      connect: HAS_SERVER,
     });
 
     this.provider.awareness.setLocalState(this.localAwarenessState);
