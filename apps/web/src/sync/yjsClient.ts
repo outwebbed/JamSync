@@ -1,6 +1,20 @@
 import * as Y from "yjs";
 import { WebsocketProvider } from "y-websocket";
-import { HAS_SERVER, serverWsUrl } from "../config";
+import { IndexeddbPersistence } from "y-indexeddb";
+import { Awareness } from "y-protocols/awareness";
+import {
+  HAS_SERVER,
+  getRoomKey,
+  localRoomKey,
+  serverWsUrl,
+} from "../config";
+import { attachAudioSync } from "./audioSync";
+import { P2PProvider } from "./p2pProvider";
+import {
+  createBroadcastTransport,
+  createTrysteroTransport,
+  type Transport,
+} from "./transports";
 import {
   DEFAULT_BPM,
   DEFAULT_LOOP_BARS,
@@ -11,23 +25,42 @@ import {
   type UserAwareness,
 } from "@jamsync/shared";
 
-/** "local" = no server configured; the session is solo and never syncs. */
-export type ConnectionStatus =
-  | "connecting"
-  | "connected"
-  | "disconnected"
-  | "local";
+export type ServerState = "off" | "connecting" | "connected" | "disconnected";
+
+export interface SyncStatus {
+  /** "loading" until the transport is chosen; "none" = no way to reach peers. */
+  transport: "loading" | "trystero" | "bc" | "none";
+  peers: number;
+  server: ServerState;
+}
 
 export class JamSyncYjsClient {
   readonly doc: Y.Doc;
-  readonly provider: WebsocketProvider;
+  readonly awareness: Awareness;
   readonly roomId: string;
+  /** Resolves once the doc has been loaded from IndexedDB. */
+  readonly ready: Promise<void>;
+  /** Resolves when a peer or the server first delivers state. */
+  readonly whenRemoteSynced: Promise<void>;
 
   readonly metaMap: Y.Map<unknown>;
   readonly tracksMap: Y.Map<ContributorTrack>;
   readonly trackOrder: Y.Array<string>;
   readonly subtracksMap: Y.Map<Subtrack>;
   readonly clipsMap: Y.Map<Clip>;
+
+  private readonly persistence: IndexeddbPersistence | null = null;
+  private readonly ws: WebsocketProvider | null = null;
+  private p2p: P2PProvider | null = null;
+  private detachAudioSync: (() => void) | null = null;
+  private destroyed = false;
+  private status: SyncStatus = {
+    transport: "loading",
+    peers: 0,
+    server: HAS_SERVER ? "connecting" : "off",
+  };
+  private statusListeners = new Set<(s: SyncStatus) => void>();
+  private markRemoteSynced: () => void = () => undefined;
 
   private localAwarenessState: UserAwareness;
   private lastLevelBroadcastMs = 0;
@@ -43,13 +76,90 @@ export class JamSyncYjsClient {
     this.subtracksMap = this.doc.getMap<Subtrack>("subtracks");
     this.clipsMap = this.doc.getMap<Clip>("clips");
 
-    // Without a server the provider is created but never connects, so the
-    // Y.Doc and awareness keep working as a purely local session.
-    this.provider = new WebsocketProvider(serverWsUrl(), roomId, this.doc, {
-      connect: HAS_SERVER,
+    this.awareness = new Awareness(this.doc);
+    this.awareness.setLocalState(this.localAwarenessState);
+
+    this.whenRemoteSynced = new Promise((resolve) => {
+      this.markRemoteSynced = resolve;
     });
 
-    this.provider.awareness.setLocalState(this.localAwarenessState);
+    // Every member keeps a full local copy of the doc, per room (and per PR
+    // preview, which shares this origin with the main site).
+    try {
+      this.persistence = new IndexeddbPersistence(
+        `jamsync:${localRoomKey(roomId)}`,
+        this.doc
+      );
+      this.ready = this.persistence.whenSynced.then(() => undefined);
+    } catch {
+      this.ready = Promise.resolve(); // IndexedDB unavailable: memory only
+    }
+
+    // Optional server: just one more Yjs provider next to P2P.
+    if (HAS_SERVER) {
+      this.ws = new WebsocketProvider(serverWsUrl(), roomId, this.doc, {
+        awareness: this.awareness,
+      });
+      this.ws.on("status", (e: { status: string }) =>
+        this.setStatus({ server: e.status as ServerState })
+      );
+      this.ws.on("sync", (isSynced: boolean) => {
+        if (isSynced) this.markRemoteSynced();
+      });
+    }
+
+    void this.startTransport();
+  }
+
+  /**
+   * Trystero (Nostr signaling + WebRTC) by default; BroadcastChannel (same
+   * browser tabs) with `?transport=bc`, in dev (`?transport=nostr` overrides),
+   * or when Trystero fails to load.
+   */
+  private async startTransport(): Promise<void> {
+    const param = new URLSearchParams(window.location.search).get("transport");
+    const useBc = param === "bc" || (import.meta.env.DEV && param !== "nostr");
+
+    let transport: Transport | null = null;
+    if (!useBc) {
+      try {
+        transport = await createTrysteroTransport(this.roomId, getRoomKey());
+      } catch (err) {
+        console.warn("JamSync: Trystero unavailable, using local tabs only", err);
+      }
+    }
+    if (!transport && typeof BroadcastChannel !== "undefined") {
+      transport = createBroadcastTransport(localRoomKey(this.roomId));
+    }
+    if (this.destroyed) {
+      transport?.leave();
+      return;
+    }
+    if (!transport) {
+      this.setStatus({ transport: "none" });
+      return;
+    }
+
+    const p2p = new P2PProvider(this.doc, this.awareness, transport);
+    p2p.onPeersChange = () => this.setStatus({ peers: p2p.peers.size });
+    p2p.onSynced = () => this.markRemoteSynced();
+    this.p2p = p2p;
+    this.detachAudioSync = attachAudioSync(transport);
+    this.setStatus({ transport: transport.kind });
+  }
+
+  private setStatus(patch: Partial<SyncStatus>): void {
+    this.status = { ...this.status, ...patch };
+    this.statusListeners.forEach((cb) => cb(this.status));
+  }
+
+  getStatus(): SyncStatus {
+    return this.status;
+  }
+
+  onStatus(cb: (s: SyncStatus) => void): () => void {
+    this.statusListeners.add(cb);
+    return () => this.statusListeners.delete(cb);
   }
 
   getMeta(): SessionMeta {
@@ -102,7 +212,7 @@ export class JamSyncYjsClient {
 
   getAllAwarenessUsers(): UserAwareness[] {
     const users: UserAwareness[] = [];
-    this.provider.awareness.getStates().forEach((state) => {
+    this.awareness.getStates().forEach((state) => {
       const candidate = state as Partial<UserAwareness> | null;
       if (candidate && typeof candidate.userId === "string") {
         users.push({
@@ -140,14 +250,19 @@ export class JamSyncYjsClient {
       ...this.localAwarenessState,
       ...patch,
     };
-    this.provider.awareness.setLocalState(this.localAwarenessState);
+    this.awareness.setLocalState(this.localAwarenessState);
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.statusListeners.clear();
     try {
-      this.provider.awareness.setLocalState(null);
-      this.provider.disconnect();
-      this.provider.destroy();
+      this.awareness.setLocalState(null); // lets peers drop our presence
+      this.detachAudioSync?.();
+      this.p2p?.destroy();
+      this.ws?.destroy();
+      void this.persistence?.destroy();
+      this.awareness.destroy();
       this.doc.destroy();
     } catch {
       // Ignore teardown errors

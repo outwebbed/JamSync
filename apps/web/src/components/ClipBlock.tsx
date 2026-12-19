@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useSyncExternalStore,
   useRef,
   useState,
   type PointerEvent,
@@ -12,6 +13,7 @@ import {
   totalLoopBeats,
   type Clip,
 } from "@jamsync/shared";
+import { clipAudio } from "../audio/clipAudio";
 import { useLocalStore } from "../store/useLocalStore";
 
 export interface RemoteDragInfo {
@@ -148,6 +150,9 @@ export function ClipBlock({
     (s) => Boolean(s.pendingNextLoopIds[clip.id])
   );
   const snapBeats = useLocalStore((s) => s.snapBeats);
+  const audioStatus = useSyncExternalStore(clipAudio.subscribe, () =>
+    clipAudio.status(clip)
+  );
 
   const [localDragStartBeat, setLocalDragStartBeat] = useState<number | null>(
     null
@@ -265,6 +270,9 @@ export function ClipBlock({
         onPointerMove={handlePointerMove}
         onPointerUp={(e) => finishDrag(e, true)}
         onPointerCancel={(e) => finishDrag(e, false)}
+        data-clip-id={clip.id}
+        data-audio={audioStatus}
+        data-audio-hash={clip.audioHash}
         style={{
           left: `${displayLeftPct}%`,
           width: `${Math.min(100 - displayLeftPct, widthPct)}%`,
@@ -311,6 +319,11 @@ export function ClipBlock({
             {localDragStartBeat === null && remoteDrag && (
               <span className="px-1 rounded bg-zinc-950/80 text-zinc-100 font-mono text-[9px]">
                 {remoteDrag.userName} → {formatBarBeat(remoteDrag.previewStartBeat)}
+              </span>
+            )}
+            {audioStatus === "fetching" && (
+              <span className="px-1 rounded bg-zinc-950/80 text-zinc-300 text-[9px] animate-pulse">
+                fetching…
               </span>
             )}
             {isPendingNextLoop && !isBeingDragged && (

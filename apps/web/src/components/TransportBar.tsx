@@ -17,13 +17,15 @@ import {
   VolumeX,
 } from "lucide-react";
 import { audioEngine } from "../audio/engine";
+import { getRoomKey } from "../config";
+import type { SyncStatus } from "../sync/yjsClient";
 import { useLocalStore } from "../store/useLocalStore";
 
 interface TransportBarProps {
   roomId: string;
   bpm: number;
   loopBars: number;
-  connectionStatus?: "connected" | "connecting" | "disconnected" | "local";
+  syncStatus: SyncStatus;
   onChangeBpm: (bpm: number) => void;
   onChangeLoopBars: (bars: number) => void;
   onTogglePlay: () => void;
@@ -32,11 +34,31 @@ interface TransportBarProps {
   canRecord?: boolean;
 }
 
+function describeStatus(s: SyncStatus): { label: string; color: string } {
+  const serverUp = s.server === "connected";
+  const suffix = serverUp ? " + server" : "";
+  if (s.transport === "loading") {
+    return { label: `P2P · connecting${suffix}`, color: "bg-amber-400 animate-pulse" };
+  }
+  if (s.transport === "none") {
+    return serverUp
+      ? { label: "Server only", color: "bg-sky-400" }
+      : { label: "Offline", color: "bg-rose-500" };
+  }
+  if (s.peers > 0) {
+    return {
+      label: `P2P · ${s.peers} peer${s.peers === 1 ? "" : "s"}${suffix}`,
+      color: "bg-emerald-400",
+    };
+  }
+  return { label: `P2P · waiting for peers${suffix}`, color: "bg-sky-400" };
+}
+
 export function TransportBar({
   roomId,
   bpm,
   loopBars,
-  connectionStatus = "local",
+  syncStatus,
   onChangeBpm,
   onChangeLoopBars,
   onTogglePlay,
@@ -103,6 +125,9 @@ export function TransportBar({
   const handleCopyRoomLink = async () => {
     const url = new URL(window.location.href);
     url.searchParams.set("room", roomId);
+    // The optional room key lives in the fragment, so it never reaches a server.
+    const key = getRoomKey();
+    url.hash = key ? `key=${encodeURIComponent(key)}` : "";
     try {
       await navigator.clipboard.writeText(url.toString());
       setCopiedLink(true);
@@ -112,14 +137,7 @@ export function TransportBar({
     }
   };
 
-  const statusColor =
-    connectionStatus === "connected"
-      ? "bg-emerald-400"
-      : connectionStatus === "connecting"
-        ? "bg-amber-400 animate-pulse"
-        : connectionStatus === "local"
-          ? "bg-sky-400"
-          : "bg-rose-500";
+  const { label, color: statusColor } = describeStatus(syncStatus);
 
   return (
     <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
@@ -142,18 +160,12 @@ export function TransportBar({
         <button
           type="button"
           onClick={handleCopyRoomLink}
-          title={
-            connectionStatus === "local"
-              ? "No server configured: running as a local solo session"
-              : "Copy shareable room link"
-          }
+          title="Copy shareable room link (includes #key if set)"
           className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-2.5 py-1 text-xs text-zinc-300 transition cursor-pointer"
         >
           <span className={`h-2 w-2 rounded-full ${statusColor}`} />
           <span className="font-mono text-zinc-200">{roomId}</span>
-          {connectionStatus === "local" && (
-            <span className="text-zinc-500">Offline — solo mode</span>
-          )}
+          <span className="text-zinc-500">{label}</span>
           {copiedLink ? (
             <Check className="h-3.5 w-3.5 text-emerald-400" />
           ) : (
