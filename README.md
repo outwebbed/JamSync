@@ -4,6 +4,26 @@
 
 ![JamSync Logo](./jamsync-logo-v1.jpeg)
 
+## How JamSync Differs from NINJAM
+
+The core difference is **ephemeral live improv vs. persistent collaborative building**.
+
+**NINJAM** is a live improvisational relay: you play along to what everyone else played one interval ago, and once that interval passes, it's gone—you have to keep playing to keep the sound going. **JamSync** is a persistent, visual loop DAW: you record a take, it locks onto your track as a waveform or MIDI clip, and it keeps looping and stacking until you mute, edit, or replace it.
+
+| Dimension | NINJAM (by Justin Frankel / Cockos) | JamSync |
+|---|---|---|
+| **Core Loop Model** | **Continuous relay:** You hear everyone's previous interval while you play the current one. If you stop playing, your channel goes silent on the next pass. | **Persistent overdubbing:** You arm a track, record a part, and it automatically loops on subsequent passes while you sit back, listen, or layer another part. |
+| **Editing & Timeline** | **None live.** It's an audio-stream mixer (volume, pan, mute, solo). To edit or arrange takes, you have to export/import the session into Reaper afterward. | **Live DAW timeline.** Contributors can shift clips around the timeline, punch in on specific measures, and visually see waveforms stacked across tracks. |
+| **Track Structure** | **Flat mixer channels**—one or more live audio streams per connected user. | **Hierarchical tracks:** Named parent tracks per contributor (e.g., Mike, Pablo, Raph) with collapsible subtracks/lanes for multiple takes or instruments. |
+| **MIDI & Instruments** | **Audio-only streams.** If you want VSTs or MIDI, you have to run them locally inside your own DAW and route the audio into the NINJAM plugin. | **Native Audio + MIDI.** MIDI data can be recorded, edited, and wired directly to built-in/online instruments inside the app. |
+| **Setup Friction** | **High.** Requires installing a standalone client or DAW plugin (like ReaNINJAM), configuring audio routing, and connecting to a server. | **Low (Web-first).** Share a link, open in a browser, arm a track, and start layering. |
+
+### Why That Distinction Matters
+
+NINJAM is great for free-flowing, stream-of-consciousness jamming (blues, jazz, ambient), but musicians frequently note that it's tough to use for actual songwriting or structured arrangements—and the technical setup scares off casual bandmates.
+
+JamSync borrows the smartest part of NINJAM's math (using a shared measure/loop boundary to neutralize internet latency) and applies it to a modern, Figma-like collaborative DAW. Instead of forcing everyone to play continuously in a one-cycle delay, contributors can build a real arrangement together—layering drums, bass, chords, and leads at their own pace while still feeling like they're in the same room.
+
 ## Core Architectural Invariants
 
 1. **Local-First Audio Transport:** Every client runs its own independent `Tone.Transport` locally. Play, pause, mute, solo, and volume overrides never hijack other connected musicians' playback.
