@@ -225,6 +225,7 @@ class AudioEngine {
     if (transport.state === "started") {
       transport.pause();
     }
+    this.stopActivePlayback();
     this.flushPendingSwapsImmediately();
   }
 
@@ -233,13 +234,39 @@ class AudioEngine {
     transport.stop();
     transport.seconds = 0;
     this.metronomeBeatCounter = 0;
+    this.stopActivePlayback();
     this.flushPendingSwapsImmediately();
   }
 
   seekToBeat(beat: number): void {
     const loopLen = totalLoopBeats(this.loopBars);
     const wrapped = ((beat % loopLen) + loopLen) % loopLen;
+    this.stopActivePlayback();
     Tone.getTransport().seconds = beatsToSeconds(wrapped, this.bpm);
+  }
+
+  /**
+   * Immediately silence all currently playing audio players and sustaining MIDI
+   * voices so Stop/Pause/Seek never leave unsynced audio clips ringing out.
+   */
+  private stopActivePlayback(): void {
+    const now = Tone.now();
+    for (const entry of this.scheduledClips.values()) {
+      if (entry.player) {
+        try {
+          entry.player.stop(now);
+        } catch {
+          // Ignore already-stopped or unloaded player
+        }
+      }
+      if (entry.synth) {
+        try {
+          entry.synth.releaseAll(now);
+        } catch {
+          // Ignore already-released synth
+        }
+      }
+    }
   }
 
   isPlaying(): boolean {
@@ -479,7 +506,7 @@ class AudioEngine {
       );
 
       const transportEventId = Tone.getTransport().schedule((time) => {
-        if (player.loaded) {
+        if (player.loaded && Tone.getTransport().state === "started") {
           try {
             player.start(time, 0, maxDurationSec);
           } catch {
