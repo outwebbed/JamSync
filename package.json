@@ -1,0 +1,22 @@
+{
+  "name": "jamsync",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Collaborative loop-based web DAW that neutralizes internet latency by syncing musicians around a shared loop boundary.",
+  "packageManager": "pnpm@10.11.0",
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,magenta \"pnpm --filter @jamsync/server dev\" \"pnpm --filter @jamsync/web dev\"",
+    "build": "pnpm --filter @jamsync/shared build && pnpm --filter @jamsync/server build && pnpm --filter @jamsync/web build",
+    "typecheck": "pnpm -r typecheck",
+    "clean": "pnpm -r clean"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}
