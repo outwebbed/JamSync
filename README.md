@@ -15,6 +15,7 @@
   - [Install & Run (Single Command)](#install--run-single-command)
   - [Testing Real-Time Multiplayer Locally](#testing-real-time-multiplayer-locally)
 - [Useful Scripts](#useful-scripts)
+- [Deploy](#deploy)
 
 ## How JamSync Differs from NINJAM
 
@@ -64,7 +65,7 @@ jamsync/
 ### Install & Run (Single Command)
 
 ```bash
-pnpm install
+pnpm install   # also builds packages/shared (postinstall)
 pnpm dev
 ```
 
@@ -91,3 +92,12 @@ pnpm dev        # Run server + web concurrently
 pnpm typecheck  # Strict TypeScript check across all packages
 pnpm build      # Build shared, server, and web production bundles
 ```
+
+## Deploy
+
+The web app is a static build deployed with GitHub Pages from the `gh-pages` branch:
+
+- **Main site:** every push to `main` publishes to the root of `gh-pages` (`.github/workflows/pages.yml`) at `https://outwebbed.github.io/JamSync/`.
+- **PR previews:** every pull request gets a live preview at `https://outwebbed.github.io/JamSync/pr-preview/pr-<N>/`, removed when the PR closes (`.github/workflows/pr-preview.yml`). Previews share the site's origin, so browser storage is shared with the main site.
+- **Server:** GitHub Pages can't run the Hono/Yjs server. Once it is hosted somewhere, set the repository variable `JAMSYNC_SERVER_URL` (Settings → Secrets and variables → Actions → Variables) to its base URL, e.g. `https://jamsync.example.com`; it is passed to the build as `VITE_SERVER_URL`. Until then the Pages build runs solo/offline ("Offline — solo mode"): you can record and play locally, but nothing is shared. Set `JAMSYNC_CORS_ORIGIN` on the server to restrict allowed origins (default `*`).
+- In local dev, leave `VITE_SERVER_URL` unset and the Vite proxy is used.
