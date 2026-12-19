@@ -1,7 +1,8 @@
+import { useRef } from "react";
 import { BEATS_PER_BAR, type Clip, type Subtrack } from "@jamsync/shared";
-import { CircleDot, Mic, Piano } from "lucide-react";
+import { CircleDot, Mic, Piano, Sparkles } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
-import { ClipBlock } from "./ClipBlock";
+import { ClipBlock, type RemoteDragInfo } from "./ClipBlock";
 import { TRACK_HEADER_WIDTH_PX } from "./TimelineGrid";
 
 interface SubtrackLaneProps {
@@ -11,7 +12,11 @@ interface SubtrackLaneProps {
   loopBars: number;
   isOwner: boolean;
   isRemoteRecordingOnLane?: boolean;
+  remoteDragsByClipId?: Record<string, RemoteDragInfo>;
+  onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
+  onCommitMoveClip?: (clipId: string, newStartBeat: number) => void;
   onDeleteClip?: (clipId: string) => void;
+  onAddSampleMidiClip?: (subtrackId: string) => void;
 }
 
 export function SubtrackLane({
@@ -21,8 +26,13 @@ export function SubtrackLane({
   loopBars,
   isOwner,
   isRemoteRecordingOnLane = false,
+  remoteDragsByClipId = {},
+  onDragPreview,
+  onCommitMoveClip,
   onDeleteClip,
+  onAddSampleMidiClip,
 }: SubtrackLaneProps) {
+  const laneRef = useRef<HTMLDivElement | null>(null);
   const armedSubtrackId = useLocalStore((s) => s.armedSubtrackId);
   const setArmedSubtrackId = useLocalStore((s) => s.setArmedSubtrackId);
   const isRecording = useLocalStore((s) => s.isRecording);
@@ -69,7 +79,21 @@ export function SubtrackLane({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
+          {isOwner &&
+            subtrack.type === "midi" &&
+            clips.length === 0 &&
+            onAddSampleMidiClip && (
+              <button
+                type="button"
+                onClick={() => onAddSampleMidiClip(subtrack.id)}
+                title="Drop a 2-bar sample synth loop to test playback & dragging"
+                className="px-1.5 py-1 rounded border border-violet-500/40 bg-violet-500/15 hover:bg-violet-500/25 text-violet-300 text-[10px] font-medium flex items-center gap-0.5 cursor-pointer"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                <span>Riff</span>
+              </button>
+            )}
           {isActivelyRecording && (
             <span className="h-2 w-2 rounded-full bg-rose-500 animate-ping" />
           )}
@@ -97,6 +121,7 @@ export function SubtrackLane({
 
       {/* Subtrack Timeline Lane */}
       <div
+        ref={laneRef}
         className={`relative flex-1 overflow-hidden ${
           isActivelyRecording ? "bg-rose-950/20" : ""
         }`}
@@ -128,6 +153,10 @@ export function SubtrackLane({
             color={color}
             loopBars={loopBars}
             isOwner={isOwner}
+            laneRef={laneRef}
+            remoteDrag={remoteDragsByClipId[clip.id] ?? null}
+            onDragPreview={onDragPreview}
+            onCommitMove={onCommitMoveClip}
             onDelete={onDeleteClip}
           />
         ))}

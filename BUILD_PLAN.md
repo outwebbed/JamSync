@@ -13,7 +13,7 @@ This document tracks the v0.1.0 MVP implementation of **JamSync** based on the V
 - [x] **M2:** Transport Bar, Metronome & Timeline Grid (`Tone.Transport`, Play/Pause, BPM 60–180, Loop 2/4/8 bars, `Tone.MembraneSynth`, rAF playhead)
 - [x] **M3:** Hierarchical Tracks & Built-In MIDI Synth (`ParentTrack`, `SubtrackLane`, Mute/Solo/Volume, `Tone.PolySynth`, keyboard + Web MIDI recording)
 - [x] **M4:** Live Audio Recording & Waveform Rendering (`MediaRecorder`, 1-bar count-in, auto-stop at loop end, peak extraction, HTML5 `<canvas>` waveform)
-- [ ] **M5:** Drag-and-Drop Timeline & Safe Rescheduling (beat-snapping horizontal drag, ghost outline, boundary-safe rescheduling + `pendingNextLoop` shimmer)
+- [x] **M5:** Drag-and-Drop Timeline & Safe Rescheduling (beat-snapping horizontal drag, ghost outline, boundary-safe rescheduling + `pendingNextLoop` shimmer)
 - [ ] **M6:** Real-Time Multiplayer & Live Presence (`Y.Doc` + `Awareness`, `/?room=` URL routing, live drag ghosts & recording meters)
 
 ## Agent Operating Guidelines

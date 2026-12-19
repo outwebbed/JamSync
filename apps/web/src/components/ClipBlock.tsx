@@ -1,13 +1,34 @@
-import { useEffect, useRef } from "react";
-import { AudioWaveform, Music, Trash2 } from "lucide-react";
-import { totalLoopBeats, type Clip } from "@jamsync/shared";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent,
+  type RefObject,
+} from "react";
+import { AudioWaveform, GripVertical, Music, Trash2 } from "lucide-react";
+import {
+  clampClipStartBeat,
+  formatBarBeat,
+  totalLoopBeats,
+  type Clip,
+} from "@jamsync/shared";
 import { useLocalStore } from "../store/useLocalStore";
+
+export interface RemoteDragInfo {
+  previewStartBeat: number;
+  userName: string;
+  color: string;
+}
 
 interface ClipBlockProps {
   clip: Clip;
   color: string;
   loopBars: number;
   isOwner: boolean;
+  laneRef: RefObject<HTMLDivElement | null>;
+  remoteDrag?: RemoteDragInfo | null;
+  onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
+  onCommitMove?: (clipId: string, newStartBeat: number) => void;
   onDelete?: (clipId: string) => void;
 }
 
@@ -57,7 +78,10 @@ function WaveformCanvas({
       const width = Math.floor(rect.width);
       const height = Math.floor(rect.height);
 
-      if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
+      if (
+        canvas.width !== Math.floor(width * dpr) ||
+        canvas.height !== Math.floor(height * dpr)
+      ) {
         canvas.width = Math.floor(width * dpr);
         canvas.height = Math.floor(height * dpr);
       }
@@ -71,7 +95,6 @@ function WaveformCanvas({
 
       const midY = height / 2;
 
-      // Subtle center axis line
       ctx.strokeStyle = `${color}44`;
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -115,101 +138,237 @@ export function ClipBlock({
   color,
   loopBars,
   isOwner,
+  laneRef,
+  remoteDrag = null,
+  onDragPreview,
+  onCommitMove,
   onDelete,
 }: ClipBlockProps) {
   const isPendingNextLoop = useLocalStore(
     (s) => Boolean(s.pendingNextLoopIds[clip.id])
   );
+  const snapBeats = useLocalStore((s) => s.snapBeats);
+
+  const [localDragStartBeat, setLocalDragStartBeat] = useState<number | null>(
+    null
+  );
+
+  const dragOriginRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    initialStartBeat: number;
+    laneWidth: number;
+    lastPreview: number;
+  } | null>(null);
 
   const totalBeats = totalLoopBeats(loopBars);
-  const leftPct = (clip.startBeat / totalBeats) * 100;
   const widthPct = Math.min(
-    100 - leftPct,
+    100,
     Math.max(2, (clip.durationBeats / totalBeats) * 100)
   );
 
-  return (
-    <div
-      style={{
-        left: `${leftPct}%`,
-        width: `${widthPct}%`,
-        borderColor: color,
-        backgroundColor: `${color}22`,
-      }}
-      className={`group absolute top-1 bottom-1 rounded-md border overflow-hidden select-none transition-shadow ${
-        isPendingNextLoop ? "animate-pending-loop border-amber-400" : ""
-      }`}
-    >
-      {/* Top header strip */}
-      <div
-        style={{ backgroundColor: `${color}38` }}
-        className="h-5 px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100"
-      >
-        <span className="inline-flex items-center gap-1 truncate">
-          {clip.type === "midi" ? (
-            <Music className="h-2.5 w-2.5 shrink-0" />
-          ) : (
-            <AudioWaveform className="h-2.5 w-2.5 shrink-0" />
-          )}
-          <span className="truncate">
-            {clip.name ?? (clip.type === "midi" ? "MIDI Take" : "Audio Take")}
-          </span>
-        </span>
+  const activePreviewBeat =
+    localDragStartBeat !== null
+      ? localDragStartBeat
+      : remoteDrag !== null
+        ? remoteDrag.previewStartBeat
+        : null;
 
-        <div className="flex items-center gap-1 shrink-0">
-          {isPendingNextLoop && (
-            <span className="px-1 rounded bg-amber-400/90 text-zinc-950 font-bold text-[9px] uppercase tracking-tight">
-              Next loop
+  const isBeingDragged = activePreviewBeat !== null;
+  const displayStartBeat = activePreviewBeat ?? clip.startBeat;
+
+  const committedLeftPct = (clip.startBeat / totalBeats) * 100;
+  const displayLeftPct = (displayStartBeat / totalBeats) * 100;
+
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (!isOwner || e.button !== 0) return;
+    // Ignore clicks on action buttons inside the clip header
+    if ((e.target as HTMLElement).closest("button")) return;
+
+    const laneEl = laneRef.current;
+    if (!laneEl) return;
+    const laneRect = laneEl.getBoundingClientRect();
+    if (laneRect.width <= 0) return;
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragOriginRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      initialStartBeat: clip.startBeat,
+      laneWidth: laneRect.width,
+      lastPreview: clip.startBeat,
+    };
+    setLocalDragStartBeat(clip.startBeat);
+    onDragPreview?.(clip.id, clip.startBeat);
+  };
+
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    const origin = dragOriginRef.current;
+    if (!origin || origin.pointerId !== e.pointerId) return;
+
+    const dx = e.clientX - origin.startClientX;
+    const deltaBeats = (dx / origin.laneWidth) * totalBeats;
+    const candidate = clampClipStartBeat(
+      origin.initialStartBeat + deltaBeats,
+      clip.durationBeats,
+      loopBars,
+      snapBeats
+    );
+
+    if (candidate !== origin.lastPreview) {
+      origin.lastPreview = candidate;
+      setLocalDragStartBeat(candidate);
+      onDragPreview?.(clip.id, candidate);
+    }
+  };
+
+  const finishDrag = (e: PointerEvent<HTMLDivElement>, commit: boolean) => {
+    const origin = dragOriginRef.current;
+    if (!origin || origin.pointerId !== e.pointerId) return;
+
+    dragOriginRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+
+    const finalBeat = origin.lastPreview;
+    setLocalDragStartBeat(null);
+    onDragPreview?.(clip.id, null);
+
+    // Invariant 2: only commit to Y.Doc & reschedule audio on pointerup!
+    if (commit && finalBeat !== clip.startBeat) {
+      onCommitMove?.(clip.id, finalBeat);
+    }
+  };
+
+  return (
+    <>
+      {/* Dashed ghost outline at the old committed position while dragging */}
+      {isBeingDragged && (
+        <div
+          style={{
+            left: `${committedLeftPct}%`,
+            width: `${Math.min(100 - committedLeftPct, widthPct)}%`,
+            borderColor: `${color}aa`,
+          }}
+          className="pointer-events-none absolute top-1 bottom-1 rounded-md border-2 border-dashed bg-zinc-900/40 flex items-center justify-center z-0"
+        >
+          <span className="text-[10px] font-mono text-zinc-400 bg-zinc-950/80 px-1.5 py-0.5 rounded">
+            Playing @ {formatBarBeat(clip.startBeat)}
+          </span>
+        </div>
+      )}
+
+      {/* Active (or previewed) Clip Block */}
+      <div
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={(e) => finishDrag(e, true)}
+        onPointerCancel={(e) => finishDrag(e, false)}
+        style={{
+          left: `${displayLeftPct}%`,
+          width: `${Math.min(100 - displayLeftPct, widthPct)}%`,
+          borderColor: color,
+          backgroundColor: `${color}22`,
+        }}
+        className={`group absolute top-1 bottom-1 rounded-md border overflow-hidden select-none transition-shadow ${
+          isOwner ? "cursor-grab active:cursor-grabbing" : "cursor-default"
+        } ${
+          isBeingDragged
+            ? "z-20 shadow-xl ring-2 ring-white/40 opacity-95"
+            : "z-10"
+        } ${
+          isPendingNextLoop && !isBeingDragged
+            ? "animate-pending-loop border-amber-400"
+            : ""
+        }`}
+      >
+        {/* Top header strip */}
+        <div
+          style={{ backgroundColor: `${color}38` }}
+          className="h-5 px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100"
+        >
+          <span className="inline-flex items-center gap-1 truncate">
+            {isOwner && (
+              <GripVertical className="h-2.5 w-2.5 opacity-60 shrink-0" />
+            )}
+            {clip.type === "midi" ? (
+              <Music className="h-2.5 w-2.5 shrink-0" />
+            ) : (
+              <AudioWaveform className="h-2.5 w-2.5 shrink-0" />
+            )}
+            <span className="truncate">
+              {clip.name ?? (clip.type === "midi" ? "MIDI Take" : "Audio Take")}
             </span>
+          </span>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {localDragStartBeat !== null && (
+              <span className="px-1 rounded bg-sky-400 text-zinc-950 font-mono font-bold text-[9px]">
+                → {formatBarBeat(localDragStartBeat)}
+              </span>
+            )}
+            {localDragStartBeat === null && remoteDrag && (
+              <span className="px-1 rounded bg-zinc-950/80 text-zinc-100 font-mono text-[9px]">
+                {remoteDrag.userName} → {formatBarBeat(remoteDrag.previewStartBeat)}
+              </span>
+            )}
+            {isPendingNextLoop && !isBeingDragged && (
+              <span className="px-1 rounded bg-amber-400/90 text-zinc-950 font-bold text-[9px] uppercase tracking-tight">
+                Next loop
+              </span>
+            )}
+            {isOwner && onDelete && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete(clip.id);
+                }}
+                title="Delete clip"
+                className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-black/40 text-zinc-200 hover:text-rose-300 transition cursor-pointer"
+              >
+                <Trash2 className="h-2.5 w-2.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Body: HTML5 Canvas Waveform or MIDI piano-roll notes */}
+        <div className="relative w-full h-[calc(100%-20px)]">
+          {clip.type === "audio" && (
+            <WaveformCanvas peaks={clip.peaks ?? []} color={color} />
           )}
-          {isOwner && onDelete && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDelete(clip.id);
-              }}
-              title="Delete clip"
-              className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-black/40 text-zinc-200 hover:text-rose-300 transition cursor-pointer"
-            >
-              <Trash2 className="h-2.5 w-2.5" />
-            </button>
-          )}
+
+          {clip.type === "midi" &&
+            clip.midiNotes &&
+            clip.midiNotes.length > 0 && (
+              <div className="absolute inset-1">
+                {clip.midiNotes.map((n, idx) => {
+                  const xPct =
+                    (n.timeBeat / Math.max(0.25, clip.durationBeats)) * 100;
+                  const wPct = Math.max(
+                    2,
+                    (n.durationBeats / Math.max(0.25, clip.durationBeats)) * 100
+                  );
+                  const yPct = noteToNormalizedY(n.note) * 84;
+                  return (
+                    <div
+                      key={`${n.note}-${idx}`}
+                      style={{
+                        left: `${Math.min(98, xPct)}%`,
+                        width: `${Math.min(100 - xPct, wPct)}%`,
+                        top: `${yPct}%`,
+                        backgroundColor: color,
+                      }}
+                      className="absolute h-1.5 rounded-xs opacity-90"
+                    />
+                  );
+                })}
+              </div>
+            )}
         </div>
       </div>
-
-      {/* Body: HTML5 Canvas Waveform or MIDI piano-roll notes */}
-      <div className="relative w-full h-[calc(100%-20px)]">
-        {clip.type === "audio" && (
-          <WaveformCanvas peaks={clip.peaks ?? []} color={color} />
-        )}
-
-        {clip.type === "midi" && clip.midiNotes && clip.midiNotes.length > 0 && (
-          <div className="absolute inset-1">
-            {clip.midiNotes.map((n, idx) => {
-              const xPct =
-                (n.timeBeat / Math.max(0.25, clip.durationBeats)) * 100;
-              const wPct = Math.max(
-                2,
-                (n.durationBeats / Math.max(0.25, clip.durationBeats)) * 100
-              );
-              const yPct = noteToNormalizedY(n.note) * 84;
-              return (
-                <div
-                  key={`${n.note}-${idx}`}
-                  style={{
-                    left: `${Math.min(98, xPct)}%`,
-                    width: `${Math.min(100 - xPct, wPct)}%`,
-                    top: `${yPct}%`,
-                    backgroundColor: color,
-                  }}
-                  className="absolute h-1.5 rounded-xs opacity-90"
-                />
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </div>
+    </>
   );
 }

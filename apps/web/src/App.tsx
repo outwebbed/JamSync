@@ -219,6 +219,48 @@ export default function App() {
     setClips((prev) => prev.filter((c) => c.id !== clipId));
   }, []);
 
+  const handleCommitMoveClip = useCallback(
+    (clipId: string, newStartBeat: number) => {
+      setClips((prev) =>
+        prev.map((c) =>
+          c.id === clipId && c.ownerId === userId
+            ? { ...c, startBeat: newStartBeat }
+            : c
+        )
+      );
+    },
+    [userId]
+  );
+
+  const handleAddSampleMidiClip = useCallback(
+    (subtrackId: string) => {
+      const clipId = createId("clip");
+      const sampleNotes = [
+        { note: "C4", timeBeat: 0, durationBeats: 0.75, velocity: 0.85 },
+        { note: "E4", timeBeat: 1, durationBeats: 0.75, velocity: 0.8 },
+        { note: "G4", timeBeat: 2, durationBeats: 0.75, velocity: 0.85 },
+        { note: "B4", timeBeat: 3, durationBeats: 0.75, velocity: 0.78 },
+        { note: "A4", timeBeat: 4, durationBeats: 0.75, velocity: 0.85 },
+        { note: "G4", timeBeat: 5, durationBeats: 0.75, velocity: 0.8 },
+        { note: "E4", timeBeat: 6, durationBeats: 1.5, velocity: 0.82 },
+      ];
+      setClips((prev) => [
+        ...prev,
+        {
+          id: clipId,
+          subtrackId,
+          ownerId: userId,
+          name: "Sample Synth Riff",
+          startBeat: 0,
+          durationBeats: Math.min(8, totalLoopBeats(loopBars)),
+          type: "midi",
+          midiNotes: sampleNotes,
+        },
+      ]);
+    },
+    [loopBars, userId]
+  );
+
   const finishMidiRecording = useCallback(
     (subtrackId: string) => {
       if (recordTimerRef.current !== null) {
@@ -470,7 +512,9 @@ export default function App() {
             isOwner={track.id === userId}
             onToggleExpand={handleToggleExpand}
             onAddSubtrack={handleAddSubtrack}
+            onCommitMoveClip={handleCommitMoveClip}
             onDeleteClip={handleDeleteClip}
+            onAddSampleMidiClip={handleAddSampleMidiClip}
           />
         ))}
       </TimelineGrid>

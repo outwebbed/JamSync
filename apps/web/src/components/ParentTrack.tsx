@@ -8,6 +8,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
+import type { RemoteDragInfo } from "./ClipBlock";
 import { SubtrackLane } from "./SubtrackLane";
 import { TRACK_HEADER_WIDTH_PX } from "./TimelineGrid";
 
@@ -20,9 +21,13 @@ interface ParentTrackProps {
   isRecordingRemote?: boolean;
   remoteArmedSubtrackId?: string | null;
   remoteInputLevel?: number;
+  remoteDragsByClipId?: Record<string, RemoteDragInfo>;
   onToggleExpand: (trackId: string) => void;
   onAddSubtrack: (trackId: string, type: "audio" | "midi") => void;
+  onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
+  onCommitMoveClip: (clipId: string, newStartBeat: number) => void;
   onDeleteClip: (clipId: string) => void;
+  onAddSampleMidiClip?: (subtrackId: string) => void;
 }
 
 export function ParentTrack({
@@ -34,9 +39,13 @@ export function ParentTrack({
   isRecordingRemote = false,
   remoteArmedSubtrackId = null,
   remoteInputLevel = 0,
+  remoteDragsByClipId = {},
   onToggleExpand,
   onAddSubtrack,
+  onDragPreview,
+  onCommitMoveClip,
   onDeleteClip,
+  onAddSampleMidiClip,
 }: ParentTrackProps) {
   const localMixer = useLocalStore((s) => s.localMixerOverrides[track.id]);
   const setLocalMixerOverride = useLocalStore((s) => s.setLocalMixerOverride);
@@ -206,7 +215,11 @@ export function ParentTrack({
               isRemoteRecordingOnLane={
                 isRecordingRemote && remoteArmedSubtrackId === subtrack.id
               }
+              remoteDragsByClipId={remoteDragsByClipId}
+              onDragPreview={onDragPreview}
+              onCommitMoveClip={onCommitMoveClip}
               onDeleteClip={onDeleteClip}
+              onAddSampleMidiClip={onAddSampleMidiClip}
             />
           ))}
         </div>
