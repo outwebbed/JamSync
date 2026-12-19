@@ -1,0 +1,306 @@
+import * as Tone from "tone";
+import { totalLoopBeats, type MidiNote } from "@jamsync/shared";
+import { audioEngine } from "./engine";
+import { useLocalStore } from "../store/useLocalStore";
+
+export interface KeyboardKeySpec {
+  key: string;
+  note: string;
+  isSharp: boolean;
+}
+
+/**
+ * Spec mapping: A W S E D F T G Y H U J K -> C4 through C5.
+ */
+export const KEYBOARD_MAP: KeyboardKeySpec[] = [
+  { key: "a", note: "C4", isSharp: false },
+  { key: "w", note: "C#4", isSharp: true },
+  { key: "s", note: "D4", isSharp: false },
+  { key: "e", note: "D#4", isSharp: true },
+  { key: "d", note: "E4", isSharp: false },
+  { key: "f", note: "F4", isSharp: false },
+  { key: "t", note: "F#4", isSharp: true },
+  { key: "g", note: "G4", isSharp: false },
+  { key: "y", note: "G#4", isSharp: true },
+  { key: "h", note: "A4", isSharp: false },
+  { key: "u", note: "A#4", isSharp: true },
+  { key: "j", note: "B4", isSharp: false },
+  { key: "k", note: "C5", isSharp: false },
+];
+
+const KEY_TO_NOTE = new Map<string, string>(
+  KEYBOARD_MAP.map((k) => [k.key, k.note])
+);
+
+const NOTE_NAMES = [
+  "C",
+  "C#",
+  "D",
+  "D#",
+  "E",
+  "F",
+  "F#",
+  "G",
+  "G#",
+  "A",
+  "A#",
+  "B",
+];
+
+function midiNumberToNoteName(midiNum: number): string {
+  const octave = Math.floor(midiNum / 12) - 1;
+  const noteName = NOTE_NAMES[midiNum % 12] ?? "C";
+  return `${noteName}${octave}`;
+}
+
+interface ActiveCaptureNote {
+  note: string;
+  startBeat: number;
+  velocity: number;
+}
+
+export interface RecordedMidiResult {
+  startBeat: number;
+  durationBeats: number;
+  midiNotes: MidiNote[];
+}
+
+class SynthManager {
+  private synth: Tone.PolySynth | null = null;
+  private heldKeys = new Set<string>();
+  private keyboardAttached = false;
+  private midiInitialized = false;
+
+  // MIDI recording state
+  private capturing = false;
+  private captureStartBeat = 0;
+  private activeCaptureNotes = new Map<string, ActiveCaptureNote>();
+  private capturedNotes: MidiNote[] = [];
+  private onLevelChange: ((level: number) => void) | null = null;
+
+  private ensureSynth(): Tone.PolySynth {
+    if (!this.synth) {
+      this.synth = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "triangle" },
+        envelope: {
+          attack: 0.012,
+          decay: 0.16,
+          sustain: 0.55,
+          release: 0.35,
+        },
+      }).toDestination();
+      this.synth.volume.value = -5;
+    }
+    return this.synth;
+  }
+
+  setInputLevelCallback(cb: ((level: number) => void) | null): void {
+    this.onLevelChange = cb;
+  }
+
+  async noteOn(note: string, velocity = 0.82): Promise<void> {
+    await audioEngine.ensureStarted();
+    useLocalStore.getState().setAudioUnlocked(true);
+
+    const synth = this.ensureSynth();
+    synth.triggerAttack(note, Tone.now(), velocity);
+    useLocalStore.getState().addActiveMidiNote(note);
+
+    if (this.capturing) {
+      const currentBeat = audioEngine.getCurrentBeat();
+      const relativeBeat = Math.max(0, currentBeat - this.captureStartBeat);
+      this.activeCaptureNotes.set(note, {
+        note,
+        startBeat: relativeBeat,
+        velocity,
+      });
+      this.onLevelChange?.(Math.min(1, velocity));
+    }
+  }
+
+  noteOff(note: string): void {
+    if (this.synth) {
+      this.synth.triggerRelease(note, Tone.now());
+    }
+    useLocalStore.getState().removeActiveMidiNote(note);
+
+    if (this.capturing) {
+      const active = this.activeCaptureNotes.get(note);
+      if (active) {
+        this.activeCaptureNotes.delete(note);
+        const currentBeat = audioEngine.getCurrentBeat();
+        const relativeEnd = Math.max(
+          active.startBeat + 0.125,
+          currentBeat - this.captureStartBeat
+        );
+        this.capturedNotes.push({
+          note: active.note,
+          timeBeat: Number(active.startBeat.toFixed(4)),
+          durationBeats: Number(
+            Math.max(0.125, relativeEnd - active.startBeat).toFixed(4)
+          ),
+          velocity: Number(active.velocity.toFixed(2)),
+        });
+      }
+      if (this.activeCaptureNotes.size === 0) {
+        this.onLevelChange?.(0.08);
+      }
+    }
+  }
+
+  startCapture(startBeat = 0): void {
+    this.capturing = true;
+    this.captureStartBeat = startBeat;
+    this.activeCaptureNotes.clear();
+    this.capturedNotes = [];
+  }
+
+  stopCapture(loopBars: number, endBeat?: number): RecordedMidiResult {
+    const loopLen = totalLoopBeats(loopBars);
+    const effectiveEnd =
+      endBeat !== undefined ? endBeat : Math.max(0.5, loopLen);
+
+    // Flush any notes still held at stop time
+    for (const active of this.activeCaptureNotes.values()) {
+      const relEnd = Math.max(
+        active.startBeat + 0.25,
+        Math.min(loopLen, effectiveEnd) - this.captureStartBeat
+      );
+      this.capturedNotes.push({
+        note: active.note,
+        timeBeat: Number(active.startBeat.toFixed(4)),
+        durationBeats: Number(
+          Math.max(0.125, relEnd - active.startBeat).toFixed(4)
+        ),
+        velocity: Number(active.velocity.toFixed(2)),
+      });
+    }
+
+    this.activeCaptureNotes.clear();
+    this.capturing = false;
+    this.onLevelChange?.(0);
+
+    const sortedNotes = [...this.capturedNotes].sort(
+      (a, b) => a.timeBeat - b.timeBeat
+    );
+    const durationBeats = Math.max(
+      1,
+      Math.min(loopLen - this.captureStartBeat, loopLen)
+    );
+
+    return {
+      startBeat: this.captureStartBeat,
+      durationBeats,
+      midiNotes: sortedNotes,
+    };
+  }
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    const key = e.key.toLowerCase();
+    const note = KEY_TO_NOTE.get(key);
+    if (!note) return;
+
+    if (this.heldKeys.has(key)) return;
+    this.heldKeys.add(key);
+    void this.noteOn(note, 0.85);
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    const key = e.key.toLowerCase();
+    const note = KEY_TO_NOTE.get(key);
+    if (!note) return;
+    if (!this.heldKeys.has(key)) return;
+    this.heldKeys.delete(key);
+    this.noteOff(note);
+  };
+
+  private handleWindowBlur = (): void => {
+    for (const key of Array.from(this.heldKeys)) {
+      const note = KEY_TO_NOTE.get(key);
+      if (note) this.noteOff(note);
+    }
+    this.heldKeys.clear();
+  };
+
+  attachKeyboardListeners(): () => void {
+    if (this.keyboardAttached) {
+      return () => undefined;
+    }
+    this.keyboardAttached = true;
+    window.addEventListener("keydown", this.handleKeyDown);
+    window.addEventListener("keyup", this.handleKeyUp);
+    window.addEventListener("blur", this.handleWindowBlur);
+
+    return () => {
+      this.keyboardAttached = false;
+      window.removeEventListener("keydown", this.handleKeyDown);
+      window.removeEventListener("keyup", this.handleKeyUp);
+      window.removeEventListener("blur", this.handleWindowBlur);
+      this.handleWindowBlur();
+    };
+  }
+
+  async initWebMidi(): Promise<void> {
+    if (this.midiInitialized) return;
+    if (typeof navigator === "undefined" || !("requestMIDIAccess" in navigator)) {
+      return;
+    }
+    this.midiInitialized = true;
+
+    try {
+      const midiAccess = await navigator.requestMIDIAccess();
+      const bindInputs = () => {
+        let firstDeviceName: string | null = null;
+        midiAccess.inputs.forEach((input) => {
+          if (!firstDeviceName && input.name) {
+            firstDeviceName = input.name;
+          }
+          input.onmidimessage = (event: MIDIMessageEvent) => {
+            const data = event.data;
+            if (!data || data.length < 3) return;
+            const status = data[0] ?? 0;
+            const noteNumber = data[1] ?? 60;
+            const velocityByte = data[2] ?? 0;
+            const command = status & 0xf0;
+            const noteName = midiNumberToNoteName(noteNumber);
+
+            if (command === 0x90 && velocityByte > 0) {
+              void this.noteOn(noteName, velocityByte / 127);
+            } else if (
+              command === 0x80 ||
+              (command === 0x90 && velocityByte === 0)
+            ) {
+              this.noteOff(noteName);
+            }
+          };
+        });
+        useLocalStore.getState().setMidiDeviceName(firstDeviceName);
+      };
+
+      bindInputs();
+      midiAccess.onstatechange = bindInputs;
+    } catch {
+      // Web MIDI permission denied or unavailable; computer keyboard remains active
+    }
+  }
+
+  dispose(): void {
+    this.synth?.releaseAll();
+    this.synth?.dispose();
+    this.synth = null;
+  }
+}
+
+export const synthManager = new SynthManager();

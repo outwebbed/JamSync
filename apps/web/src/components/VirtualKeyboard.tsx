@@ -1,0 +1,116 @@
+import { Keyboard, Piano, X } from "lucide-react";
+import { KEYBOARD_MAP, synthManager } from "../audio/synth";
+import { useLocalStore } from "../store/useLocalStore";
+
+export function VirtualKeyboard() {
+  const activeMidiNotes = useLocalStore((s) => s.activeMidiNotes);
+  const midiDeviceName = useLocalStore((s) => s.midiDeviceName);
+  const setShowSynthKeyboard = useLocalStore((s) => s.setShowSynthKeyboard);
+
+  const whiteKeys = KEYBOARD_MAP.filter((k) => !k.isSharp);
+  const blackKeyPositions: Record<string, number> = {
+    "C#4": 0,
+    "D#4": 1,
+    "F#4": 3,
+    "G#4": 4,
+    "A#4": 5,
+  };
+  const blackKeys = KEYBOARD_MAP.filter((k) => k.isSharp);
+
+  return (
+    <div className="border-t border-zinc-800 bg-zinc-900/95 backdrop-blur px-4 py-3">
+      <div className="max-w-3xl mx-auto">
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-3 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-violet-300">
+              <Piano className="h-3.5 w-3.5" />
+              Built-in PolySynth (C4–C5)
+            </span>
+            <span className="inline-flex items-center gap-1 text-zinc-400">
+              <Keyboard className="h-3.5 w-3.5" />
+              Keys: <span className="font-mono text-zinc-300">A W S E D F T G Y H U J K</span>
+            </span>
+            {midiDeviceName && (
+              <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px]">
+                MIDI: {midiDeviceName}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowSynthKeyboard(false)}
+            className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+            title="Hide synth keyboard"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Piano Keyboard */}
+        <div className="relative h-28 select-none">
+          {/* White keys */}
+          <div className="grid grid-cols-8 h-full gap-1">
+            {whiteKeys.map((spec) => {
+              const active = activeMidiNotes.includes(spec.note);
+              return (
+                <button
+                  key={spec.note}
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    void synthManager.noteOn(spec.note, 0.85);
+                  }}
+                  onPointerUp={() => synthManager.noteOff(spec.note)}
+                  onPointerCancel={() => synthManager.noteOff(spec.note)}
+                  className={`relative rounded-b-lg border flex flex-col items-center justify-end pb-2 transition cursor-pointer ${
+                    active
+                      ? "bg-violet-300 border-violet-400 text-zinc-950 translate-y-0.5"
+                      : "bg-zinc-100 hover:bg-zinc-200 border-zinc-400 text-zinc-800"
+                  }`}
+                >
+                  <span className="text-[11px] font-bold font-mono uppercase">
+                    {spec.key}
+                  </span>
+                  <span className="text-[10px] opacity-60">{spec.note}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Black keys positioned over white key boundaries */}
+          {blackKeys.map((spec) => {
+            const whiteIdx = blackKeyPositions[spec.note] ?? 0;
+            const leftPct = ((whiteIdx + 1) / whiteKeys.length) * 100;
+            const active = activeMidiNotes.includes(spec.note);
+            return (
+              <button
+                key={spec.note}
+                type="button"
+                style={{ left: `${leftPct}%` }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  void synthManager.noteOn(spec.note, 0.85);
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  synthManager.noteOff(spec.note);
+                }}
+                onPointerCancel={() => synthManager.noteOff(spec.note)}
+                className={`absolute top-0 -translate-x-1/2 w-[8.5%] h-[62%] z-10 rounded-b-md border flex flex-col items-center justify-end pb-1.5 transition cursor-pointer ${
+                  active
+                    ? "bg-violet-500 border-violet-300 text-white"
+                    : "bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-200 shadow-lg"
+                }`}
+              >
+                <span className="text-[10px] font-mono font-bold uppercase">
+                  {spec.key}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}

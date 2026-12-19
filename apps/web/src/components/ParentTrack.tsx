@@ -1,0 +1,216 @@
+import type { Clip, ContributorTrack, Subtrack } from "@jamsync/shared";
+import {
+  ChevronDown,
+  ChevronRight,
+  Mic,
+  Piano,
+  Radio,
+  Volume2,
+} from "lucide-react";
+import { useLocalStore } from "../store/useLocalStore";
+import { SubtrackLane } from "./SubtrackLane";
+import { TRACK_HEADER_WIDTH_PX } from "./TimelineGrid";
+
+interface ParentTrackProps {
+  track: ContributorTrack;
+  subtracks: Subtrack[];
+  clipsBySubtrack: Record<string, Clip[]>;
+  loopBars: number;
+  isOwner: boolean;
+  isRecordingRemote?: boolean;
+  remoteArmedSubtrackId?: string | null;
+  remoteInputLevel?: number;
+  onToggleExpand: (trackId: string) => void;
+  onAddSubtrack: (trackId: string, type: "audio" | "midi") => void;
+  onDeleteClip: (clipId: string) => void;
+}
+
+export function ParentTrack({
+  track,
+  subtracks,
+  clipsBySubtrack,
+  loopBars,
+  isOwner,
+  isRecordingRemote = false,
+  remoteArmedSubtrackId = null,
+  remoteInputLevel = 0,
+  onToggleExpand,
+  onAddSubtrack,
+  onDeleteClip,
+}: ParentTrackProps) {
+  const localMixer = useLocalStore((s) => s.localMixerOverrides[track.id]);
+  const setLocalMixerOverride = useLocalStore((s) => s.setLocalMixerOverride);
+  const localIsRecording = useLocalStore((s) => s.isRecording);
+  const localInputLevel = useLocalStore((s) => s.recordingInputLevel);
+
+  const volume = localMixer?.volume ?? track.volume;
+  const muted = localMixer?.muted ?? track.muted;
+  const solo = localMixer?.solo ?? track.solo;
+
+  const showRecordingBadge = (isOwner && localIsRecording) || isRecordingRemote;
+  const activeLevel = isOwner ? localInputLevel : remoteInputLevel;
+
+  const totalClips = subtracks.reduce(
+    (sum, st) => sum + (clipsBySubtrack[st.id]?.length ?? 0),
+    0
+  );
+
+  return (
+    <section className="bg-zinc-950">
+      {/* Parent Contributor Header Row */}
+      <div className="flex min-h-12 bg-zinc-900/75">
+        <div
+          style={{
+            width: TRACK_HEADER_WIDTH_PX,
+            borderLeftColor: track.color,
+          }}
+          className="shrink-0 border-r border-zinc-800 border-l-4 px-2.5 py-2 flex flex-col gap-1.5"
+        >
+          <div className="flex items-center justify-between gap-1.5">
+            <button
+              type="button"
+              onClick={() => onToggleExpand(track.id)}
+              className="flex items-center gap-1.5 min-w-0 text-left cursor-pointer group"
+            >
+              {track.isExpanded ? (
+                <ChevronDown className="h-4 w-4 text-zinc-400 group-hover:text-zinc-200 shrink-0" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-zinc-400 group-hover:text-zinc-200 shrink-0" />
+              )}
+              <span
+                style={{ backgroundColor: track.color }}
+                className="h-2.5 w-2.5 rounded-full shrink-0"
+              />
+              <span className="text-sm font-semibold text-zinc-100 truncate">
+                {track.name}
+              </span>
+              {isOwner && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 font-medium shrink-0">
+                  You
+                </span>
+              )}
+            </button>
+
+            {/* Local Mute & Solo (Invariant 1: never hijacks other users) */}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setLocalMixerOverride(track.id, { muted: !muted })
+                }
+                title="Local Mute (affects only your mix)"
+                className={`h-6 w-6 rounded text-[11px] font-bold transition cursor-pointer ${
+                  muted
+                    ? "bg-amber-500 text-zinc-950"
+                    : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                M
+              </button>
+              <button
+                type="button"
+                onClick={() => setLocalMixerOverride(track.id, { solo: !solo })}
+                title="Local Solo (affects only your mix)"
+                className={`h-6 w-6 rounded text-[11px] font-bold transition cursor-pointer ${
+                  solo
+                    ? "bg-sky-400 text-zinc-950"
+                    : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                S
+              </button>
+            </div>
+          </div>
+
+          {/* Volume + Owner Subtrack Adders */}
+          <div className="flex items-center justify-between gap-2 pl-5">
+            <div className="flex items-center gap-1.5 flex-1">
+              <Volume2 className="h-3 w-3 text-zinc-500 shrink-0" />
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={volume}
+                onChange={(e) =>
+                  setLocalMixerOverride(track.id, {
+                    volume: Number(e.target.value),
+                  })
+                }
+                title={`Local Volume: ${Math.round(volume * 100)}%`}
+                className="w-20 accent-zinc-300 cursor-pointer"
+              />
+            </div>
+
+            {isOwner && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onAddSubtrack(track.id, "audio")}
+                  title="Add Audio Subtrack"
+                  className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-medium text-zinc-200 inline-flex items-center gap-0.5 cursor-pointer"
+                >
+                  <Mic className="h-2.5 w-2.5" />
+                  <span>+Audio</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAddSubtrack(track.id, "midi")}
+                  title="Add MIDI Synth Subtrack"
+                  className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-medium text-zinc-200 inline-flex items-center gap-0.5 cursor-pointer"
+                >
+                  <Piano className="h-2.5 w-2.5" />
+                  <span>+MIDI</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Parent Timeline Summary Strip */}
+        <div className="flex-1 px-3 flex items-center justify-between gap-3 bg-zinc-900/40">
+          <div className="text-xs text-zinc-500">
+            {subtracks.length} lane{subtracks.length === 1 ? "" : "s"} •{" "}
+            {totalClips} clip{totalClips === 1 ? "" : "s"}
+            {!track.isExpanded && totalClips > 0 && " (collapsed)"}
+          </div>
+
+          {showRecordingBadge && (
+            <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs font-medium">
+              <Radio className="h-3.5 w-3.5 animate-pulse" />
+              <span>Recording...</span>
+              <div className="w-12 h-1.5 rounded-full bg-zinc-900 overflow-hidden">
+                <div
+                  style={{
+                    width: `${Math.min(100, Math.max(8, activeLevel * 100))}%`,
+                  }}
+                  className="h-full bg-rose-400 transition-[width] duration-75"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Collapsible Subtrack Lanes */}
+      {track.isExpanded && (
+        <div>
+          {subtracks.map((subtrack) => (
+            <SubtrackLane
+              key={subtrack.id}
+              subtrack={subtrack}
+              clips={clipsBySubtrack[subtrack.id] ?? []}
+              color={track.color}
+              loopBars={loopBars}
+              isOwner={isOwner}
+              isRemoteRecordingOnLane={
+                isRecordingRemote && remoteArmedSubtrackId === subtrack.id
+              }
+              onDeleteClip={onDeleteClip}
+            />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
