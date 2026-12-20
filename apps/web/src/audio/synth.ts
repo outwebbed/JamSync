@@ -223,8 +223,15 @@ class SynthManager {
     } else {
       this.captureStartBeat = nextStartBeat;
     }
+    // Clamp every emitted duration to what is left of this pass.
     const midiNotes = this.capturedNotes
       .filter((n) => n.timeBeat < durationBeats)
+      .map((n) => ({
+        ...n,
+        durationBeats: Number(
+          Math.max(0.01, Math.min(n.durationBeats, durationBeats - n.timeBeat)).toFixed(4)
+        ),
+      }))
       .sort((a, b) => a.timeBeat - b.timeBeat);
     this.capturedNotes = [];
     return { startBeat, durationBeats, midiNotes };

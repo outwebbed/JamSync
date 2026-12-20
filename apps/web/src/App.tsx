@@ -209,6 +209,8 @@ export default function App() {
       window.clearTimeout(recordTimerRef.current);
       recordTimerRef.current = null;
     }
+    // Count-in / MediaRecorder cancel. Only drops the count-in mic lease; a
+    // continuous session keeps its own lease until its final take is captured.
     audioRecorder.cancel();
     // Closes the partial pass synchronously, before the transport resets.
     void continuousRecorder.stop();
@@ -376,7 +378,7 @@ export default function App() {
       setAudioUnlocked(true);
 
       const takeIds: string[] = [];
-      const saveTake = async (take: ContinuousTake) => {
+      const saveTake = async (take: ContinuousTake, signal: AbortSignal) => {
         const clipId = createId("clip");
         const n = takeIds.length + 1;
         let clip: Clip;
@@ -421,6 +423,7 @@ export default function App() {
             peaks: extractWaveformPeaks(buffer, 128),
           };
         }
+        if (signal.aborted) return; // unmounted / room changed meanwhile
         // Newest pass is active; earlier passes of this recording are muted.
         addClip(clip, takeIds);
         takeIds.push(clipId);
@@ -435,9 +438,9 @@ export default function App() {
           setArmedStartBeat(null);
           setIsRecording(true);
         },
-        onTake: async (take) => {
+        onTake: async (take, signal) => {
           try {
-            await saveTake(take);
+            await saveTake(take, signal);
           } catch (err) {
             setStatusMessage(
               err instanceof Error ? err.message : "Failed to save take"
@@ -464,6 +467,18 @@ export default function App() {
   );
 
   const handleToggleRecord = useCallback(async () => {
+    // A live continuous session can always be stopped, even if the lane was
+    // disarmed meanwhile.
+    if (continuousRecorder.phase !== "idle") {
+      await continuousRecorder.stop();
+      return;
+    }
+    if (countInBeat !== null) {
+      countInCancelRef.current = true;
+      audioRecorder.cancel();
+      setCountInBeat(null);
+      return;
+    }
     const armedSub = subtracks.find(
       (s) => s.id === armedSubtrackId && s.parentId === userId
     );
@@ -473,13 +488,6 @@ export default function App() {
 
     if (recordMode === "continuous") {
       await handleContinuousRecord(armedSub.id, armedSub.type);
-      return;
-    }
-
-    if (countInBeat !== null) {
-      countInCancelRef.current = true;
-      audioRecorder.cancel();
-      setCountInBeat(null);
       return;
     }
 

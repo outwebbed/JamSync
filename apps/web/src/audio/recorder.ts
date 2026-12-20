@@ -50,14 +50,77 @@ class AudioRecorderManager {
     this.onLevelChange = cb;
   }
 
+  private leases = new Set<object>();
+  private opening: Promise<MediaStream> | null = null;
+  private legacyRelease: (() => void) | null = null;
+  private continuousActive = false;
+  private calibrating = false;
+
+  /** Mic is in use by a recording (count-in or continuous). */
+  get isRecordingBusy(): boolean {
+    return this.continuousActive || this.legacyRelease !== null;
+  }
+
+  /** Mark a continuous session as owning the mic; false if calibration holds it. */
+  beginContinuous(): boolean {
+    if (this.calibrating) return false;
+    this.continuousActive = true;
+    return true;
+  }
+
+  endContinuous(): void {
+    this.continuousActive = false;
+  }
+
+  /** Calibration and recording are mutually exclusive. */
+  beginCalibration(): boolean {
+    if (this.calibrating || this.isRecordingBusy) return false;
+    this.calibrating = true;
+    return true;
+  }
+
+  endCalibration(): void {
+    this.calibrating = false;
+  }
+
   /**
-   * Request microphone permission & open low-latency raw audio stream
-   * BEFORE the count-in starts so permission dialogs never drift timing.
+   * Refcounted mic lease. The stream stays live until every lease has been
+   * released; each release function only drops its own lease (idempotent).
+   */
+  async leaseStream(): Promise<{ stream: MediaStream; release: () => void }> {
+    const token = {};
+    this.leases.add(token);
+    let stream: MediaStream;
+    try {
+      stream = await this.openStream();
+    } catch (err) {
+      this.leases.delete(token);
+      throw err;
+    }
+    const release = () => {
+      if (!this.leases.delete(token)) return;
+      if (this.leases.size === 0) this.closeStream();
+    };
+    return { stream, release };
+  }
+
+  /**
+   * Count-in path: holds one lease released by releaseStream() / cancel() /
+   * stopRecording(). Never touches leases held by other users.
    */
   async acquireStream(): Promise<MediaStream> {
+    if (this.legacyRelease && this.stream?.active) return this.stream;
+    const lease = await this.leaseStream();
+    this.legacyRelease?.();
+    this.legacyRelease = lease.release;
+    return lease.stream;
+  }
+
+  private async openStream(): Promise<MediaStream> {
     if (this.stream && this.stream.active) {
       return this.stream;
     }
+    if (this.opening) return this.opening;
     if (
       typeof navigator === "undefined" ||
       !navigator.mediaDevices?.getUserMedia
@@ -67,16 +130,23 @@ class AudioRecorderManager {
       );
     }
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-    });
-    this.stream = stream;
-    this.startInputMeter(stream);
-    return stream;
+    this.opening = navigator.mediaDevices
+      .getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      })
+      .then((stream) => {
+        this.stream = stream;
+        this.startInputMeter(stream);
+        return stream;
+      })
+      .finally(() => {
+        this.opening = null;
+      });
+    return this.opening;
   }
 
   private startInputMeter(stream: MediaStream): void {
@@ -222,7 +292,14 @@ class AudioRecorderManager {
     this.releaseStream();
   }
 
+  /** Release the count-in lease only. */
   releaseStream(): void {
+    const r = this.legacyRelease;
+    this.legacyRelease = null;
+    r?.();
+  }
+
+  private closeStream(): void {
     this.stopInputMeter();
     if (this.stream) {
       for (const track of this.stream.getTracks()) {

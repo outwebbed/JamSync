@@ -12,13 +12,17 @@ export function clampOffsetMs(ms: number): number {
 }
 
 /** User calibration offset (ms) on top of the browser-reported latency. */
+let offsetMs: number | null = null; // in-memory source of truth
+
 export function getLatencyOffsetMs(): number {
-  return clampOffsetMs(Number(readPref(KEY) ?? 0));
+  if (offsetMs === null) offsetMs = clampOffsetMs(Number(readPref(KEY) ?? 0));
+  return offsetMs;
 }
 
 export function setLatencyOffsetMs(ms: number): number {
   const v = clampOffsetMs(ms);
-  writePref(KEY, String(v));
+  offsetMs = v;
+  writePref(KEY, String(v)); // best effort; blocked storage keeps the memory value
   return v;
 }
 
@@ -47,12 +51,18 @@ const SPACING_SEC = 0.7;
  * reported + offset ~ the true round trip. Needs speakers audible to the mic.
  */
 export async function calibrateLatency(): Promise<CalibrationResult> {
-  await Tone.start();
-  const stream = await audioRecorder.acquireStream();
-  const capture = await PcmCapture.create(stream);
-  const sr = capture.sampleRate;
+  if (!audioRecorder.beginCalibration()) {
+    throw new Error("Stop recording before calibrating latency.");
+  }
+  let release: (() => void) | null = null;
+  let capture: PcmCapture | null = null;
   const players: Tone.Player[] = [];
   try {
+    await Tone.start();
+    const lease = await audioRecorder.leaseStream();
+    release = lease.release;
+    capture = await PcmCapture.create(lease.stream);
+    const sr = capture.sampleRate;
     // 4 ms decaying noise burst: sharp onset, easy to find.
     const burst = new Float32Array(Math.round(sr * 0.004));
     for (let i = 0; i < burst.length; i++) {
@@ -88,11 +98,14 @@ export async function calibrateLatency(): Promise<CalibrationResult> {
     }
     delays.sort((a, b) => a - b);
     const roundTripMs = delays[Math.floor(delays.length / 2)] ?? 0;
-    const offsetMs = setLatencyOffsetMs(roundTripMs - getReportedLatencySec() * 1000);
-    return { roundTripMs: Math.round(roundTripMs), offsetMs };
+    const newOffsetMs = setLatencyOffsetMs(
+      roundTripMs - getReportedLatencySec() * 1000
+    );
+    return { roundTripMs: Math.round(roundTripMs), offsetMs: newOffsetMs };
   } finally {
     for (const p of players) p.dispose();
-    capture.dispose();
-    audioRecorder.releaseStream();
+    capture?.dispose();
+    release?.(); // only our own lease
+    audioRecorder.endCalibration();
   }
 }

@@ -32,7 +32,7 @@ export interface ContinuousHooks {
   /** The scheduled bar line was reached; recording is live. */
   onStarted(): void;
   /** One finished pass. Awaited, so takes arrive in order. */
-  onTake(take: ContinuousTake): void | Promise<void>;
+  onTake(take: ContinuousTake, signal: AbortSignal): void | Promise<void>;
   /** Session over (stopped, cancelled, or failed to start). */
   onFinished(): void;
   onError(message: string): void;
@@ -50,6 +50,11 @@ interface Session {
   loopLen: number;
   compSec: number;
   capture: PcmCapture | null;
+  /** Releases this session's own mic lease (never anyone else's). */
+  releaseMic: (() => void) | null;
+  abortCtl: AbortController;
+  /** Shared by repeated stop() calls while finalizing. */
+  stopping: Promise<void> | null;
   startEventId: number | null;
   offLoopStart: (() => void) | null;
   pass: Pass | null;
@@ -76,6 +81,11 @@ class ContinuousRecorder {
 
   async start(kind: "audio" | "midi", hooks: ContinuousHooks): Promise<void> {
     if (this.session) return;
+    if (kind === "audio" && !audioRecorder.beginContinuous()) {
+      hooks.onError("Latency calibration is running. Try again when it finishes.");
+      return;
+    }
+    if (kind === "midi") audioRecorder.beginContinuous();
     const session: Session = {
       kind,
       hooks,
@@ -83,6 +93,9 @@ class ContinuousRecorder {
       loopLen: totalLoopBeats(audioEngine.getLoopBars()),
       compSec: kind === "audio" ? getCompensationSec() : 0,
       capture: null,
+      releaseMic: null,
+      abortCtl: new AbortController(),
+      stopping: null,
       startEventId: null,
       offLoopStart: null,
       pass: null,
@@ -93,11 +106,17 @@ class ContinuousRecorder {
     try {
       await audioEngine.ensureStarted();
       if (kind === "audio") {
-        const stream = await audioRecorder.acquireStream();
-        session.capture = await PcmCapture.create(stream);
+        const lease = await audioRecorder.leaseStream();
+        session.releaseMic = lease.release;
+        if (this.session !== session) {
+          // Cancelled while the mic was starting: drop only our own lease.
+          this.teardown(session);
+          return;
+        }
+        session.capture = await PcmCapture.create(lease.stream);
       }
       if (this.session !== session) {
-        // Cancelled while the mic / worklet was starting.
+        // Cancelled while the worklet was starting.
         this.teardown(session);
         return;
       }
@@ -125,26 +144,35 @@ class ContinuousRecorder {
   }
 
   /** Cancel while armed, or finish the partial pass while recording. */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
     const session = this.session;
-    if (!session) return;
+    if (!session) return Promise.resolve();
+    if (session.stopping) return session.stopping; // repeated stop: same finalization
     if (!session.pass) {
       this.teardown(session);
-      return;
+      return Promise.resolve();
     }
+    session.stopping = this.finalize(session, session.pass);
+    return session.stopping;
+  }
+
+  private async finalize(session: Session, pass: Pass): Promise<void> {
 
     // Close the partial pass now (before any transport stop), rounded to the beat grid.
     session.offLoopStart?.();
     session.offLoopStart = null;
-    const elapsed = Tone.now() - session.pass.time;
+    const elapsed = Tone.now() - pass.time;
     const beats = Math.min(
-      session.loopLen - session.pass.beat,
+      session.loopLen - pass.beat,
       Math.round(secondsToBeats(elapsed, session.bpm))
     );
-    this.endPass(session, session.pass, beats, false);
+    this.endPass(session, pass, beats, false);
     session.pass = null;
-    await session.chain;
-    this.teardown(session);
+    try {
+      await session.chain;
+    } finally {
+      this.teardown(session);
+    }
   }
 
   private begin(session: Session, startBeat: number, time: number): void {
@@ -183,7 +211,10 @@ class ContinuousRecorder {
         durationBeats,
         midiNotes: r.midiNotes,
       };
-      session.chain = session.chain.then(() => session.hooks.onTake(take));
+      session.chain = session.chain.then(() => {
+        if (session.abortCtl.signal.aborted) return;
+        return session.hooks.onTake(take, session.abortCtl.signal);
+      });
       return;
     }
 
@@ -193,26 +224,38 @@ class ContinuousRecorder {
     // Mic frames lag the speakers: what belongs to this pass arrives later.
     const startFrame = Math.round((pass.time + session.compSec) * sr);
     const length = Math.round(beatsToSeconds(durationBeats, session.bpm) * sr);
+    const signal = session.abortCtl.signal;
     const take = async () => {
+      if (signal.aborted) return;
       await capture.waitForFrame(startFrame + length);
+      if (signal.aborted) return;
       const pcm = capture.slice(startFrame, length);
       capture.release(startFrame + length);
-      await session.hooks.onTake({
-        kind: "audio",
-        startBeat: pass.beat,
-        durationBeats,
-        pcm,
-        sampleRate: sr,
-      });
+      await session.hooks.onTake(
+        {
+          kind: "audio",
+          startBeat: pass.beat,
+          durationBeats,
+          pcm,
+          sampleRate: sr,
+        },
+        signal
+      );
     };
-    session.chain = session.chain.then(take);
+    session.chain = session.chain.then(take).catch((err) => {
+      if (!signal.aborted) {
+        session.hooks.onError(
+          err instanceof Error ? err.message : "Failed to capture take"
+        );
+      }
+    });
   }
 
   /** Drop everything without producing takes (unmount / room change). */
   abort(): void {
     const session = this.session;
     if (!session) return;
-    session.chain = Promise.resolve();
+    session.abortCtl.abort();
     session.pass = null;
     if (session.kind === "midi") synthManager.rollCapture(0, null);
     this.teardown(session);
@@ -227,9 +270,11 @@ class ContinuousRecorder {
     session.offLoopStart = null;
     session.capture?.dispose();
     session.capture = null;
-    audioRecorder.releaseStream();
+    session.releaseMic?.();
+    session.releaseMic = null;
     if (this.session === session) {
       this.session = null;
+      audioRecorder.endContinuous();
       session.hooks.onFinished();
     }
   }

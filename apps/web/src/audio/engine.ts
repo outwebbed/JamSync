@@ -17,6 +17,8 @@ import {
 interface ScheduledMidiEvent {
   time: string;
   midi: MidiNote;
+  /** Beats left until the clip (or loop) end from this note's start. */
+  remainingBeats: number;
 }
 
 interface ScheduledClipEntry {
@@ -79,6 +81,8 @@ class AudioEngine {
   private trackChannels = new Map<string, Tone.Channel>();
   private scheduledClips = new Map<string, ScheduledClipEntry>();
   private pendingSwaps = new Map<string, PendingSwap>();
+  /** Clips muted mid-pass whose removal waits for the same boundary as their replacement. */
+  private deferredMutes = new Map<string, number>();
   private latestClips = new Map<string, Clip>();
   private pendingListener: PendingChangeListener | null = null;
 
@@ -349,11 +353,27 @@ class AudioEngine {
     }
     this.latestClips = incomingMap;
 
-    // 1. Dispose removed clips (and cancel any pending swaps for them)
+    const mutedIds = new Set(
+      allClips.filter((c) => c.muted).map((c) => c.id)
+    );
+    // A clip that is active again must not be removed at the boundary.
+    for (const clipId of Array.from(this.deferredMutes.keys())) {
+      if (incomingMap.has(clipId)) this.cancelDeferredMute(clipId);
+    }
+
+    // 1. Dispose removed clips (and cancel any pending swaps for them).
+    // Clips that were only muted are disposed after step 2 so the mute and
+    // the replacement take take effect at the same playback boundary.
+    const newlyMuted: string[] = [];
     for (const clipId of Array.from(this.scheduledClips.keys())) {
       if (!incomingMap.has(clipId)) {
         this.cancelPendingSwap(clipId);
-        this.disposeScheduledClip(clipId);
+        if (mutedIds.has(clipId)) {
+          newlyMuted.push(clipId);
+        } else {
+          this.cancelDeferredMute(clipId);
+          this.disposeScheduledClip(clipId);
+        }
       }
     }
     for (const clipId of Array.from(this.pendingSwaps.keys())) {
@@ -366,6 +386,7 @@ class AudioEngine {
     const currentBeat = this.getCurrentBeat();
 
     // 2. Schedule new or changed clips with boundary safety
+    let anyQueued = false;
     for (const clip of clips) {
       const sig = clipSignature(clip);
       const existing = this.scheduledClips.get(clip.id);
@@ -390,8 +411,42 @@ class AudioEngine {
         // Do NOT glitch/jump mid-clip. Flag pendingNextLoop and swap cleanly
         // right before the loop wraps to beat 0.
         this.queueClipForNextLoop(clip);
+        anyQueued = true;
       }
     }
+
+    for (const clipId of newlyMuted) {
+      if (playing && anyQueued) this.deferMute(clipId);
+      else this.disposeScheduledClip(clipId);
+    }
+  }
+
+  private deferMute(clipId: string): void {
+    if (this.deferredMutes.has(clipId)) return;
+    const loopLen = totalLoopBeats(this.loopBars);
+    const swapTime = beatsToToneTime(Math.max(0, loopLen - 0.125));
+    const id = Tone.getTransport().scheduleOnce(() => {
+      this.deferredMutes.delete(clipId);
+      if (!this.latestClips.has(clipId)) this.disposeScheduledClip(clipId);
+    }, swapTime);
+    this.deferredMutes.set(clipId, id);
+  }
+
+  private cancelDeferredMute(clipId: string): void {
+    const id = this.deferredMutes.get(clipId);
+    if (id !== undefined) {
+      Tone.getTransport().clear(id);
+      this.deferredMutes.delete(clipId);
+    }
+  }
+
+  /** Test/debug snapshot of what is scheduled. */
+  debugState(): { scheduled: string[]; pending: string[]; deferredMutes: string[] } {
+    return {
+      scheduled: Array.from(this.scheduledClips.keys()),
+      pending: Array.from(this.pendingSwaps.keys()),
+      deferredMutes: Array.from(this.deferredMutes.keys()),
+    };
   }
 
   private queueClipForNextLoop(clip: Clip): void {
@@ -434,6 +489,10 @@ class AudioEngine {
   }
 
   private flushPendingSwapsImmediately(): void {
+    for (const clipId of Array.from(this.deferredMutes.keys())) {
+      this.cancelDeferredMute(clipId);
+      if (!this.latestClips.has(clipId)) this.disposeScheduledClip(clipId);
+    }
     for (const [clipId, pending] of Array.from(this.pendingSwaps.entries())) {
       Tone.getTransport().clear(pending.scheduleOnceId);
       this.pendingSwaps.delete(clipId);
@@ -469,13 +528,19 @@ class AudioEngine {
       for (const n of notes) {
         const absoluteBeat = clip.startBeat + n.timeBeat;
         if (absoluteBeat < 0 || absoluteBeat >= loopLen) continue;
-        events.push({ time: beatsToToneTime(absoluteBeat), midi: n });
+        const clipEnd = Math.min(clip.startBeat + clip.durationBeats, loopLen);
+        events.push({
+          time: beatsToToneTime(absoluteBeat),
+          midi: n,
+          remainingBeats: Math.max(0.01, clipEnd - absoluteBeat),
+        });
       }
 
       const part = new Tone.Part<ScheduledMidiEvent>((time, value) => {
-        const durSec = Math.max(
-          0.04,
-          beatsToSeconds(value.midi.durationBeats, this.bpm)
+        const maxSec = beatsToSeconds(value.remainingBeats, this.bpm);
+        const durSec = Math.min(
+          maxSec,
+          Math.max(0.04, beatsToSeconds(value.midi.durationBeats, this.bpm))
         );
         synth.triggerAttackRelease(
           value.midi.note,
@@ -601,3 +666,7 @@ class AudioEngine {
 }
 
 export const audioEngine = new AudioEngine();
+
+if (typeof window !== "undefined" && /[?&]debug\b/.test(window.location.search)) {
+  (window as unknown as { __jamsyncEngine?: AudioEngine }).__jamsyncEngine = audioEngine;
+}
