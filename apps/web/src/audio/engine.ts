@@ -26,6 +26,7 @@ interface ScheduledClipEntry {
   startBeat: number;
   type: "audio" | "midi";
   player?: Tone.Player;
+  loadPromise?: Promise<void>;
   part?: Tone.Part<ScheduledMidiEvent>;
   synth?: Tone.PolySynth;
   transportEventId?: number;
@@ -66,6 +67,7 @@ function clipSignature(clip: Clip): string {
  */
 class AudioEngine {
   private started = false;
+  private playRequestId = 0;
   private bpm = DEFAULT_BPM;
   private loopBars: number = DEFAULT_LOOP_BARS;
   private metronomeEnabled = true;
@@ -221,7 +223,14 @@ class AudioEngine {
   }
 
   async play(): Promise<void> {
+    const playRequestId = ++this.playRequestId;
     await this.ensureStarted();
+    await Promise.all(
+      Array.from(this.scheduledClips.values()).flatMap((entry) =>
+        entry.loadPromise ? [entry.loadPromise] : []
+      )
+    );
+    if (playRequestId !== this.playRequestId) return;
     const transport = Tone.getTransport();
     if (transport.state !== "started") {
       transport.start();
@@ -229,6 +238,7 @@ class AudioEngine {
   }
 
   pause(): void {
+    this.playRequestId += 1;
     if (!this.started) return;
     const transport = Tone.getTransport();
     if (transport.state === "started") {
@@ -239,6 +249,7 @@ class AudioEngine {
   }
 
   stop(): void {
+    this.playRequestId += 1;
     if (!this.started) return;
     const transport = Tone.getTransport();
     transport.stop();
@@ -513,11 +524,14 @@ class AudioEngine {
     // Audio clip scheduling
     if (clip.type === "audio" && clip.audioUrl) {
       const player = new Tone.Player({
-        url: resolveAudioUrl(clip.audioUrl),
         autostart: false,
         fadeIn: 0.008,
         fadeOut: 0.01,
       }).connect(channel);
+      const loadPromise = player
+        .load(resolveAudioUrl(clip.audioUrl))
+        .then(() => undefined)
+        .catch(() => undefined);
 
       const startPos = beatsToToneTime(clip.startBeat);
       const maxDurationSec = beatsToSeconds(
@@ -548,6 +562,7 @@ class AudioEngine {
         startBeat: clip.startBeat,
         type: "audio",
         player,
+        loadPromise,
         transportEventId,
       });
     }
