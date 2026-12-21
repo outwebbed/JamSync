@@ -63,14 +63,32 @@ jamsync/
 
 ### Prerequisites
 - Node.js 20+ (tested on Node 24)
-- `pnpm` 10+
+- No global `pnpm` install required — the helper scripts (and `npx`) automatically run the pinned `pnpm@10.11.0` version.
 
-### Install & Run (Single Command)
+### Install & Run (No Global `pnpm` Required)
+
+Use the local helper script for your OS — it automatically installs dependencies on first run (if `node_modules/` is missing) and starts both the server and web app:
+
+```powershell
+# Windows (PowerShell)
+.\servelocal.ps1
+```
 
 ```bash
-pnpm install   # also builds packages/shared (postinstall)
-pnpm dev
+# macOS / Linux (Bash)
+./servelocal.sh
 ```
+
+You can also pass any pnpm command through the script (for example, `.\servelocal.ps1 typecheck` or `./servelocal.sh build`).
+
+If you prefer calling `npx` directly without the helper scripts:
+
+```bash
+npx -y pnpm@10.11.0 install   # also builds packages/shared (postinstall)
+npx -y pnpm@10.11.0 dev
+```
+
+*(If you already have `pnpm` installed globally, `pnpm install` and `pnpm dev` work identically.)*
 
 This starts both services concurrently:
 - **Frontend (`apps/web`):** `http://localhost:5173` (proxies `/api` and `/yjs` to the server)
@@ -104,9 +122,15 @@ Limitations: peers must be online at the same time to exchange takes (nobody is 
 ## Useful Scripts
 
 ```bash
-pnpm dev        # Run server + web concurrently
-pnpm typecheck  # Strict TypeScript check across all packages
-pnpm build      # Build shared, server, and web production bundles
+# Using the local helper (no global pnpm needed)
+./servelocal.sh dev        # or .\servelocal.ps1 dev (default with no args)
+./servelocal.sh typecheck  # or .\servelocal.ps1 typecheck
+./servelocal.sh build      # or .\servelocal.ps1 build
+
+# Equivalent raw npx commands
+npx -y pnpm@10.11.0 dev        # Run server + web concurrently
+npx -y pnpm@10.11.0 typecheck  # Strict TypeScript check across all packages
+npx -y pnpm@10.11.0 build      # Build shared, server, and web production bundles
 ```
 
 ## Deploy
