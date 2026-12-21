@@ -249,7 +249,10 @@ class AudioEngine {
   }
 
   seekToBeat(beat: number): void {
-    if (!this.started) return;
+    if (!this.started) {
+      void this.ensureStarted().then(() => this.seekToBeat(beat));
+      return;
+    }
     const loopLen = totalLoopBeats(this.loopBars);
     const wrapped = ((beat % loopLen) + loopLen) % loopLen;
     this.stopActivePlayback();
