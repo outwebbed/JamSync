@@ -109,6 +109,18 @@ export default function App() {
   // Session teardown: revoke whatever is left.
   useEffect(() => () => clipAudio.clear(), []);
 
+  // Warn before accidentally closing or reloading an active JamSync session.
+  useEffect(() => {
+    if (!joined) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      // Kept for legacy browser compatibility to trigger the native prompt.
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [joined]);
+
   // Wire pendingNextLoop notifications from AudioEngine -> Zustand
   useEffect(() => {
     audioEngine.setPendingChangeListener((clipId, pending) => {
