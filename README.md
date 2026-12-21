@@ -1,4 +1,6 @@
-# JamSync (v0.1.0)
+# JamSync (v0.2.2)
+
+[![Latest Version](https://img.shields.io/github/v/tag/outwebbed/JamSync?label=version&sort=semver)](https://github.com/outwebbed/JamSync/tags)
 
 **JamSync** is a web-based, collaborative loop DAW that neutralizes internet latency by syncing musicians around a shared loop boundary rather than trying to stream live audio in lockstep.
 
