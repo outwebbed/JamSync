@@ -17,6 +17,7 @@ import {
 import {
   clampClipStartBeat,
   formatBarBeat,
+  isClipMutedByPartnerMode,
   totalLoopBeats,
   type Clip,
 } from "@jamsync/shared";
@@ -162,6 +163,18 @@ export function ClipBlock({
     (s) => Boolean(s.pendingNextLoopIds[clip.id])
   );
   const snapBeats = useLocalStore((s) => s.snapBeats);
+  const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
+  const partnerMuteBaselineClipIds = useLocalStore(
+    (s) => s.partnerMuteBaselineClipIds
+  );
+  const isMutedByPartner =
+    !isOwner &&
+    isClipMutedByPartnerMode(
+      clip,
+      "__local_partner_check__",
+      partnerMuteMode,
+      partnerMuteBaselineClipIds
+    );
   const audioStatus = useSyncExternalStore(clipAudio.subscribe, () =>
     clipAudio.status(clip)
   );
@@ -301,8 +314,10 @@ export function ClipBlock({
           isBeingDragged
             ? "z-20 shadow-xl ring-2 ring-white/40 opacity-95"
             : clip.muted
-              ? "z-30 opacity-60"
-              : "z-10"
+              ? `z-30 ${isMutedByPartner ? "opacity-45 grayscale-[35%]" : "opacity-60"}`
+              : isMutedByPartner
+                ? "z-10 opacity-45 grayscale-[35%]"
+                : "z-10"
         } ${
           isPendingNextLoop && !isBeingDragged
             ? "animate-pending-loop border-amber-400"
@@ -342,6 +357,15 @@ export function ClipBlock({
             {audioStatus === "fetching" && (
               <span className="px-1 rounded bg-zinc-950/80 text-zinc-300 text-[9px] animate-pulse">
                 fetching…
+              </span>
+            )}
+            {isMutedByPartner && (
+              <span
+                title="Muted by your local partner mute setting"
+                className="inline-flex items-center gap-0.5 px-1 rounded bg-zinc-950/85 text-amber-300 font-semibold text-[9px] uppercase tracking-tight"
+              >
+                <VolumeX className="h-2.5 w-2.5" />
+                <span>Muted</span>
               </span>
             )}
             {isPendingNextLoop && !isBeingDragged && (

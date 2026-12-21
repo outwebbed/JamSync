@@ -269,6 +269,8 @@ export function useSession({
   const addClip = useCallback((clip: Clip, muteClipIds: string[] = []) => {
     const client = clientRef.current;
     if (!client) return;
+    const stampedClip: Clip =
+      clip.createdAt === undefined ? { ...clip, createdAt: Date.now() } : clip;
     client.doc.transact(() => {
       for (const id of muteClipIds) {
         const prev = client.clipsMap.get(id);
@@ -276,12 +278,12 @@ export function useSession({
           client.clipsMap.set(id, { ...prev, muted: true });
         }
       }
-      client.clipsMap.set(clip.id, clip);
-      const sub = client.subtracksMap.get(clip.subtrackId);
-      if (sub && !sub.clipIds.includes(clip.id)) {
+      client.clipsMap.set(stampedClip.id, stampedClip);
+      const sub = client.subtracksMap.get(stampedClip.subtrackId);
+      if (sub && !sub.clipIds.includes(stampedClip.id)) {
         client.subtracksMap.set(sub.id, {
           ...sub,
-          clipIds: [...sub.clipIds, clip.id],
+          clipIds: [...sub.clipIds, stampedClip.id],
         });
       }
     });

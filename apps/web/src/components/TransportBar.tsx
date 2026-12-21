@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ALLOWED_LOOP_BARS,
   MAX_BPM,
@@ -22,6 +22,7 @@ import { getRoomKey } from "../config";
 import type { SyncStatus } from "../sync/yjsClient";
 import { useLocalStore } from "../store/useLocalStore";
 import { LatencyPopover } from "./LatencyPopover";
+import { VersionDialog } from "./VersionDialog";
 
 interface TransportBarProps {
   roomId: string;
@@ -84,6 +85,7 @@ export function TransportBar({
   const [barBeatDisplay, setBarBeatDisplay] = useState("1.1");
   const [copiedLink, setCopiedLink] = useState(false);
   const [armedLeft, setArmedLeft] = useState(0);
+  const versionDialogRef = useRef<HTMLDialogElement>(null);
   const recordBusy = isRecording || countInBeat !== null || armedStartBeat !== null;
 
   // Armed countdown: whole beats left until the bar line recording starts on.
@@ -165,17 +167,29 @@ export function TransportBar({
     <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
       {/* Left: Brand & Room */}
       <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2">
-          <div className="h-7 w-7 rounded-lg bg-gradient-to-br from-sky-400 to-violet-500 flex items-center justify-center text-zinc-950 font-black text-sm shadow-sm">
-            JS
-          </div>
+        <button
+          type="button"
+          onClick={() => versionDialogRef.current?.showModal()}
+          onKeyDown={(event) => {
+            if (event.code === "Space") event.stopPropagation();
+          }}
+          title="View JamSync version info & changelog"
+          className="flex items-center gap-2 rounded-lg px-1.5 py-1 -mx-1.5 -my-1 hover:bg-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 transition cursor-pointer text-left"
+        >
+          <img
+            src="./jamsync-logo.png"
+            alt="JamSync logo"
+            className="h-8 w-8 rounded-lg object-contain shrink-0 drop-shadow-sm"
+          />
           <div>
             <div className="text-sm font-bold tracking-tight leading-none text-zinc-100">
               JamSync
             </div>
-            <div className="text-[10px] text-zinc-500 font-medium">v0.1.0</div>
+            <div className="text-[10px] text-zinc-500 font-medium">
+              {__APP_VERSION__}
+            </div>
           </div>
-        </div>
+        </button>
 
         <div className="h-5 w-px bg-zinc-800" />
 
@@ -393,6 +407,8 @@ export function TransportBar({
           <span>Synth</span>
         </button>
       </div>
+
+      <VersionDialog dialogRef={versionDialogRef} />
     </header>
   );
 }

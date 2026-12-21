@@ -1,6 +1,6 @@
 {
   "name": "jamsync",
-  "version": "0.1.0",
+  "version": "0.0.0-dev",
   "private": true,
   "description": "Collaborative loop-based web DAW that neutralizes internet latency by syncing musicians around a shared loop boundary.",
   "packageManager": "pnpm@10.11.0",
