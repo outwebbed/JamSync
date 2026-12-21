@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 import type { RemoteDragInfo } from "./ClipBlock";
+import { ContributorAvatar } from "./ContributorAvatar";
 import { SubtrackLane } from "./SubtrackLane";
 import { TRACK_HEADER_WIDTH_PX } from "./TimelineGrid";
 
@@ -98,6 +99,7 @@ export function ParentTrack({
                   You
                 </span>
               )}
+              <ContributorAvatar color={track.color} seed={track.id} />
             </button>
 
             {/* Local Mute & Solo (Invariant 1: never hijacks other users) */}
