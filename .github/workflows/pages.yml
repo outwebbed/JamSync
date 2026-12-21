@@ -2,32 +2,98 @@ name: Deploy to GitHub Pages
 
 # Builds main and publishes it to the root of the gh-pages branch, served at
 # https://outwebbed.github.io/JamSync/.
+# Runs after "Auto Version Tag" completes on main so any newly pushed semver
+# Git tag is available for build-time version injection (`git describe --tags`).
+# A lightweight gate job rejects superseded SHAs before entering the gh-pages
+# concurrency group, and deploy rechecks main HEAD before publishing so stale
+# completions cannot cancel or overwrite newer deployments.
 # clean-exclude keeps the PR previews (pr-preview/, managed by pr-preview.yml)
 # alive across main deploys.
 
 on:
-  push:
-    branches: [main]
+  workflow_run:
+    workflows: ["Auto Version Tag"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
   contents: write
 
-concurrency:
-  group: gh-pages
-  cancel-in-progress: true
-
 jobs:
-  deploy:
+  check-latest:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_deploy: ${{ steps.check.outputs.should_deploy }}
+      target_sha: ${{ steps.check.outputs.target_sha }}
+    steps:
+      - name: Verify commit is still main HEAD
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          MAIN_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual dispatch targeting main HEAD: $MAIN_SHA"
+            echo "target_sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$RUN_SHA" != "$MAIN_SHA" ]; then
+            echo "Superseded commit ($RUN_SHA != main HEAD $MAIN_SHA); skipping deploy without entering gh-pages concurrency group."
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Commit $RUN_SHA matches main HEAD; proceeding to deploy."
+          echo "target_sha=$RUN_SHA" >> "$GITHUB_OUTPUT"
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: check-latest
+    if: needs.check-latest.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gh-pages
+      cancel-in-progress: true
     env:
       VITE_SERVER_URL: ${{ vars.JAMSYNC_SERVER_URL }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-latest.outputs.target_sha }}
+          fetch-depth: 0
+
+      - name: Fetch latest version tags
+        run: git fetch --tags --force origin
 
       - uses: ./.github/actions/build
 
+      - name: Recheck commit is still main HEAD before publish
+        id: recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ needs.check-latest.outputs.target_sha }}
+        run: |
+          MAIN_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
+          if [ "$TARGET_SHA" != "$MAIN_SHA" ]; then
+            echo "Commit $TARGET_SHA was superseded by $MAIN_SHA during build; skipping publish."
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Commit $TARGET_SHA is still main HEAD; publishing."
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Deploy to gh-pages
+        if: steps.recheck.outputs.is_latest == 'true'
         uses: JamesIves/github-pages-deploy-action@v4
         with:
           folder: dist

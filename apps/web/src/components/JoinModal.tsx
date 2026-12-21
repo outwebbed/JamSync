@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { CONTRIBUTOR_COLORS } from "@jamsync/shared";
-import { Music2, Radio } from "lucide-react";
+import { Radio } from "lucide-react";
 
 interface JoinModalProps {
   initialRoom: string;
@@ -37,9 +37,11 @@ export function JoinModal({
         className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl p-6 space-y-5"
       >
         <div className="flex items-center gap-3">
-          <div className="h-11 w-11 rounded-xl bg-gradient-to-br from-sky-400 to-violet-500 flex items-center justify-center text-zinc-950 shadow-lg">
-            <Music2 className="h-6 w-6" />
-          </div>
+          <img
+            src="./jamsync-logo.png"
+            alt="JamSync logo"
+            className="h-12 w-12 rounded-xl object-contain shrink-0 drop-shadow-md"
+          />
           <div>
             <h1 className="text-xl font-bold tracking-tight text-zinc-100">
               Join JamSync Room

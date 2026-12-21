@@ -7,11 +7,13 @@ import {
   beatsToSeconds,
   beatsToToneTime,
   clampBpm,
+  isClipMutedByPartnerMode,
   secondsToBeats,
   totalLoopBeats,
   type Clip,
   type ContributorTrack,
   type MidiNote,
+  type PartnerMuteMode,
 } from "@jamsync/shared";
 
 interface ScheduledMidiEvent {
@@ -29,6 +31,7 @@ interface ScheduledClipEntry {
   loadPromise?: Promise<void>;
   part?: Tone.Part<ScheduledMidiEvent>;
   synth?: Tone.PolySynth;
+  muteGain?: Tone.Gain;
   transportEventId?: number;
 }
 
@@ -85,9 +88,60 @@ class AudioEngine {
   private lastMixerTracks: ContributorTrack[] = [];
   private lastMixerOverrides: Record<string, Partial<MixerState>> = {};
   private pendingListener: PendingChangeListener | null = null;
+  private partnerMute: {
+    mode: PartnerMuteMode;
+    currentUserId: string | null;
+    baselineClipIds: Record<string, boolean>;
+  } = {
+    mode: "off",
+    currentUserId: null,
+    baselineClipIds: {},
+  };
+  private mutedClipIds = new Set<string>();
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
     this.pendingListener = listener;
+  }
+
+  /**
+   * Update local-only 3-tiered partner mute rules and immediately silence any
+   * currently playing sibling clips that become muted or audible.
+   */
+  setPartnerMute(
+    mode: PartnerMuteMode,
+    currentUserId: string | null,
+    baselineClipIds: Record<string, boolean>
+  ): void {
+    this.partnerMute = { mode, currentUserId, baselineClipIds };
+    this.recomputeMutedClips();
+  }
+
+  private isClipMuted(clipId: string): boolean {
+    return this.mutedClipIds.has(clipId);
+  }
+
+  private recomputeMutedClips(): void {
+    const nextMuted = new Set<string>();
+    const { mode, currentUserId, baselineClipIds } = this.partnerMute;
+
+    if (mode !== "off" && currentUserId) {
+      for (const clip of this.latestClips.values()) {
+        if (isClipMutedByPartnerMode(clip, currentUserId, mode, baselineClipIds)) {
+          nextMuted.add(clip.id);
+        }
+      }
+    }
+
+    if (this.started) {
+      const now = Tone.now();
+      for (const [clipId, entry] of this.scheduledClips) {
+        if (this.mutedClipIds.has(clipId) !== nextMuted.has(clipId)) {
+          entry.muteGain?.gain.rampTo(nextMuted.has(clipId) ? 0 : 1, 0.01, now);
+        }
+      }
+    }
+
+    this.mutedClipIds = nextMuted;
   }
 
   private ensureMasterBus(): Tone.Limiter {
@@ -366,6 +420,7 @@ class AudioEngine {
       incomingMap.set(clip.id, clip);
     }
     this.latestClips = incomingMap;
+    this.recomputeMutedClips();
 
     // Defer Tone node creation until the user's first gesture unlocks AudioContext.
     if (!this.started) return;
@@ -474,6 +529,7 @@ class AudioEngine {
 
     if (clip.type === "midi") {
       const notes = clip.midiNotes ?? [];
+      const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
       const synth = new Tone.PolySynth(Tone.Synth, {
         oscillator: { type: "triangle" },
         envelope: {
@@ -482,7 +538,7 @@ class AudioEngine {
           sustain: 0.55,
           release: 0.35,
         },
-      }).connect(channel);
+      }).connect(muteGain);
       synth.volume.value = -6;
 
       const loopLen = totalLoopBeats(this.loopBars);
@@ -517,17 +573,19 @@ class AudioEngine {
         type: "midi",
         part,
         synth,
+        muteGain,
       });
       return;
     }
 
     // Audio clip scheduling
     if (clip.type === "audio" && clip.audioUrl) {
+      const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
       const player = new Tone.Player({
         autostart: false,
         fadeIn: 0.008,
         fadeOut: 0.01,
-      }).connect(channel);
+      }).connect(muteGain);
       const loadPromise = player
         .load(resolveAudioUrl(clip.audioUrl))
         .then(() => undefined)
@@ -563,6 +621,7 @@ class AudioEngine {
         type: "audio",
         player,
         loadPromise,
+        muteGain,
         transportEventId,
       });
     }
@@ -600,6 +659,7 @@ class AudioEngine {
         // Ignore already-disposed synth
       }
     }
+    entry.muteGain?.dispose();
   }
 
   disposeAll(): void {

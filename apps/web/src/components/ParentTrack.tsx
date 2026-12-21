@@ -6,9 +6,11 @@ import {
   Piano,
   Radio,
   Volume2,
+  VolumeX,
 } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 import type { RemoteDragInfo } from "./ClipBlock";
+import { ContributorAvatar } from "./ContributorAvatar";
 import { SubtrackLane } from "./SubtrackLane";
 import { TRACK_HEADER_WIDTH_PX } from "./TimelineGrid";
 
@@ -50,11 +52,22 @@ export function ParentTrack({
   const localMixer = useLocalStore((s) => s.localMixerOverrides[track.id]);
   const setLocalMixerOverride = useLocalStore((s) => s.setLocalMixerOverride);
   const localIsRecording = useLocalStore((s) => s.isRecording);
+  const localCountInBeat = useLocalStore((s) => s.countInBeat);
   const localInputLevel = useLocalStore((s) => s.recordingInputLevel);
+  const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
 
   const volume = localMixer?.volume ?? track.volume;
   const muted = localMixer?.muted ?? track.muted;
   const solo = localMixer?.solo ?? track.solo;
+  const isPartnerMuted = !isOwner && partnerMuteMode !== "off";
+  const partnerMuteBadge =
+    partnerMuteMode === "all"
+      ? "All muted"
+      : partnerMuteMode === "future"
+        ? "New muted"
+        : partnerMuteMode === "past"
+          ? "Old muted"
+          : null;
 
   const showRecordingBadge = (isOwner && localIsRecording) || isRecordingRemote;
   const activeLevel = isOwner ? localInputLevel : remoteInputLevel;
@@ -67,13 +80,13 @@ export function ParentTrack({
   return (
     <section className="bg-zinc-950">
       {/* Parent Contributor Header Row */}
-      <div className="flex min-h-12 bg-zinc-900/75">
+      <div className="flex min-h-16 bg-zinc-900/75">
         <div
           style={{
             width: TRACK_HEADER_WIDTH_PX,
             borderLeftColor: track.color,
           }}
-          className="shrink-0 border-r border-zinc-800 border-l-4 px-2.5 py-2 flex flex-col gap-1.5"
+          className="shrink-0 border-r border-zinc-800 border-l-4 px-2.5 py-2 flex flex-col justify-center gap-1"
         >
           <div className="flex items-center justify-between gap-1.5">
             <button
@@ -98,6 +111,13 @@ export function ParentTrack({
                   You
                 </span>
               )}
+              <ContributorAvatar
+                color={track.color}
+                seed={track.id}
+                isRecording={
+                  showRecordingBadge || (isOwner && localCountInBeat !== null)
+                }
+              />
             </button>
 
             {/* Local Mute & Solo (Invariant 1: never hijacks other users) */}
@@ -178,10 +198,18 @@ export function ParentTrack({
 
         {/* Parent Timeline Summary Strip */}
         <div className="flex-1 px-3 flex items-center justify-between gap-3 bg-zinc-900/40">
-          <div className="text-xs text-zinc-500">
-            {subtracks.length} lane{subtracks.length === 1 ? "" : "s"} •{" "}
-            {totalClips} clip{totalClips === 1 ? "" : "s"}
-            {!track.isExpanded && totalClips > 0 && " (collapsed)"}
+          <div className="flex items-center gap-2 text-xs text-zinc-500">
+            <span>
+              {subtracks.length} lane{subtracks.length === 1 ? "" : "s"} •{" "}
+              {totalClips} clip{totalClips === 1 ? "" : "s"}
+              {!track.isExpanded && totalClips > 0 && " (collapsed)"}
+            </span>
+            {isPartnerMuted && partnerMuteBadge && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-medium text-amber-300">
+                <VolumeX className="h-2.5 w-2.5" />
+                <span>{partnerMuteBadge}</span>
+              </span>
+            )}
           </div>
 
           {showRecordingBadge && (

@@ -89,6 +89,10 @@ export default function App() {
   const showSynthKeyboard = useLocalStore((s) => s.showSynthKeyboard);
   const setShowSynthKeyboard = useLocalStore((s) => s.setShowSynthKeyboard);
   const localMixerOverrides = useLocalStore((s) => s.localMixerOverrides);
+  const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
+  const partnerMuteBaselineClipIds = useLocalStore(
+    (s) => s.partnerMuteBaselineClipIds
+  );
   const setPendingNextLoop = useLocalStore((s) => s.setPendingNextLoop);
   const setRecordingInputLevel = useLocalStore((s) => s.setRecordingInputLevel);
   const statusMessage = useLocalStore((s) => s.statusMessage);
@@ -108,6 +112,18 @@ export default function App() {
 
   // Session teardown: revoke whatever is left.
   useEffect(() => () => clipAudio.clear(), []);
+
+  // Warn before accidentally closing or reloading an active JamSync session.
+  useEffect(() => {
+    if (!joined) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      // Kept for legacy browser compatibility to trigger the native prompt.
+      event.returnValue = "Leave this session?";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [joined]);
 
   // Wire pendingNextLoop notifications from AudioEngine -> Zustand
   useEffect(() => {
@@ -165,6 +181,15 @@ export default function App() {
   useEffect(() => {
     audioEngine.syncMixer(tracks, localMixerOverrides);
   }, [tracks, localMixerOverrides]);
+
+  // Sync local-only 3-tiered partner mute rules to AudioEngine
+  useEffect(() => {
+    audioEngine.setPartnerMute(
+      partnerMuteMode,
+      userId,
+      partnerMuteBaselineClipIds
+    );
+  }, [partnerMuteBaselineClipIds, partnerMuteMode, userId]);
 
   const handleJoin = useCallback(
     ({ name, color, room }: { name: string; color: string; room: string }) => {
@@ -466,6 +491,11 @@ export default function App() {
     return map;
   }, [clips]);
 
+  const partnerClipIds = useMemo(
+    () => clips.filter((c) => c.ownerId !== userId).map((c) => c.id),
+    [clips, userId]
+  );
+
   // Index remote users' awareness by userId and active draggingClip by clipId
   const { remoteAwarenessByUserId, remoteDragsByClipId } = useMemo(() => {
     const byUser: Record<string, UserAwareness> = {};
@@ -514,7 +544,11 @@ export default function App() {
       />
 
       {joined && (
-        <PresenceOverlay users={awarenessUsers} currentUserId={userId} />
+        <PresenceOverlay
+          users={awarenessUsers}
+          currentUserId={userId}
+          partnerClipIds={partnerClipIds}
+        />
       )}
 
       {statusMessage && (
