@@ -4,7 +4,7 @@
 
 **JamSync** is a web-based, collaborative loop DAW that neutralizes internet latency by syncing musicians around a shared loop boundary rather than trying to stream live audio in lockstep.
 
-<img src="./jamsync-logo-v3.png" alt="JamSync Logo" width="280" />
+<img src="./jamsync-logo-v0.3.0.png" alt="JamSync Logo" width="220" />
 
 ## Table of Contents
 

@@ -144,9 +144,11 @@ export function TransportBar({
       {/* Left: Brand & Room */}
       <div className="flex items-center gap-3">
         <div className="flex items-center gap-2">
-          <div className="h-7 w-7 rounded-lg bg-gradient-to-br from-sky-400 to-violet-500 flex items-center justify-center text-zinc-950 font-black text-sm shadow-sm">
-            JS
-          </div>
+          <img
+            src="./jamsync-logo.png"
+            alt="JamSync logo"
+            className="h-8 w-8 rounded-lg object-contain shrink-0 drop-shadow-sm"
+          />
           <div>
             <div className="text-sm font-bold tracking-tight leading-none text-zinc-100">
               JamSync
