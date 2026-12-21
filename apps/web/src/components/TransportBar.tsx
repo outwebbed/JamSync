@@ -148,6 +148,9 @@ export function TransportBar({
         <button
           type="button"
           onClick={() => versionDialogRef.current?.showModal()}
+          onKeyDown={(event) => {
+            if (event.code === "Space") event.stopPropagation();
+          }}
           title="View JamSync version info & changelog"
           className="flex items-center gap-2 rounded-lg px-1.5 py-1 -mx-1.5 -my-1 hover:bg-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 transition cursor-pointer text-left"
         >
