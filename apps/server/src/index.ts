@@ -1,6 +1,7 @@
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { execFileSync } from "node:child_process";
 import type { IncomingMessage } from "node:http";
 import { createRequire } from "node:module";
 import type { Duplex } from "node:stream";
@@ -8,9 +9,33 @@ import { createStorageRoutes, ensureUploadsDir } from "./storage.js";
 import { createYjsWebSocketServer } from "./yjs.js";
 
 const require = createRequire(import.meta.url);
-const { version: SERVER_VERSION } = require("../package.json") as {
+const { version: PKG_VERSION } = require("../package.json") as {
   version: string;
 };
+
+function resolveServerVersion(): string {
+  const fromEnv = process.env.APP_VERSION?.trim();
+  if (fromEnv) {
+    return fromEnv.replace(/^v/i, "");
+  }
+
+  try {
+    const tag = execFileSync(
+      "git",
+      ["describe", "--tags", "--match", "v[0-9]*", "--abbrev=0"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+    ).trim();
+    if (tag) {
+      return tag.replace(/^v/i, "");
+    }
+  } catch {
+    // Git binary or tags unavailable; fall back to package.json
+  }
+
+  return PKG_VERSION;
+}
+
+const SERVER_VERSION = resolveServerVersion();
 
 const PORT = Number(process.env.PORT ?? 4000);
 const HOST = process.env.HOST ?? "0.0.0.0";

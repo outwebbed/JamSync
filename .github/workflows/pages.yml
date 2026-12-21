@@ -2,12 +2,15 @@ name: Deploy to GitHub Pages
 
 # Builds main and publishes it to the root of the gh-pages branch, served at
 # https://outwebbed.github.io/JamSync/.
+# Runs after "Auto Version Tag" completes on main so any newly pushed semver
+# Git tag is available for build-time version injection (`git describe --tags`).
 # clean-exclude keeps the PR previews (pr-preview/, managed by pr-preview.yml)
 # alive across main deploys.
 
 on:
-  push:
-    branches: [main]
+  workflow_run:
+    workflows: ["Auto Version Tag"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -19,11 +22,21 @@ concurrency:
 
 jobs:
   deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     env:
       VITE_SERVER_URL: ${{ vars.JAMSYNC_SERVER_URL }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || 'main' }}
+          fetch-depth: 0
+
+      - name: Fetch latest version tags
+        run: git fetch --tags --force origin
 
       - uses: ./.github/actions/build
 

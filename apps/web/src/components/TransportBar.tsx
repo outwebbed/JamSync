@@ -152,7 +152,7 @@ export function TransportBar({
               JamSync
             </div>
             <div className="text-[10px] text-zinc-500 font-medium">
-              v{__APP_VERSION__}
+              {__APP_VERSION__}
             </div>
           </div>
         </div>
