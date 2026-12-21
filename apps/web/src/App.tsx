@@ -100,6 +100,7 @@ export default function App() {
 
   const recordTimerRef = useRef<number | null>(null);
   const countInCancelRef = useRef(false);
+  const recordingSessionIdRef = useRef(0);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
   // Revoke blob: URLs of takes that left the Yjs doc. The engine disposes the
@@ -215,14 +216,17 @@ export default function App() {
       audioEngine.pause();
       setIsPlaying(false);
     } else {
-      await audioEngine.play();
-      setAudioUnlocked(true);
-      setIsPlaying(true);
+      const started = await audioEngine.play();
+      if (started) {
+        setAudioUnlocked(true);
+        setIsPlaying(true);
+      }
     }
   }, [isPlaying, setAudioUnlocked, setIsPlaying]);
 
   const handleStop = useCallback(() => {
     countInCancelRef.current = true;
+    recordingSessionIdRef.current += 1;
     if (recordTimerRef.current !== null) {
       window.clearTimeout(recordTimerRef.current);
       recordTimerRef.current = null;
@@ -283,6 +287,7 @@ export default function App() {
 
   const finishMidiRecording = useCallback(
     (subtrackId: string, earlyStopBeat?: number) => {
+      recordingSessionIdRef.current += 1;
       if (recordTimerRef.current !== null) {
         window.clearTimeout(recordTimerRef.current);
         recordTimerRef.current = null;
@@ -314,6 +319,7 @@ export default function App() {
 
   const finishAudioRecording = useCallback(
     async (subtrackId: string) => {
+      recordingSessionIdRef.current += 1;
       if (recordTimerRef.current !== null) {
         window.clearTimeout(recordTimerRef.current);
         recordTimerRef.current = null;
@@ -405,7 +411,14 @@ export default function App() {
       return;
     }
 
+    const sessionId = ++recordingSessionIdRef.current;
+    const isCancelled = () =>
+      countInCancelRef.current || recordingSessionIdRef.current !== sessionId;
+
+    countInCancelRef.current = false;
+
     await audioEngine.ensureStarted();
+    if (isCancelled()) return;
     setAudioUnlocked(true);
 
     if (armedSub.type === "audio") {
@@ -419,17 +432,27 @@ export default function App() {
         setStatusMessage(message);
         return;
       }
+      if (isCancelled()) {
+        audioRecorder.cancel();
+        return;
+      }
     } else {
       setShowSynthKeyboard(true);
     }
 
     audioEngine.stop();
     setIsPlaying(false);
-    countInCancelRef.current = false;
+
+    // Prepare audio buffers before count-in so capture and backing tracks start together.
+    const buffersReady = await audioEngine.preparePlayback();
+    if (!buffersReady || isCancelled()) {
+      audioRecorder.cancel();
+      return;
+    }
 
     const beatMs = beatsToSeconds(1, meta.bpm) * 1000;
     for (let i = 1; i <= BEATS_PER_BAR; i++) {
-      if (countInCancelRef.current) {
+      if (isCancelled()) {
         audioRecorder.cancel();
         return;
       }
@@ -438,8 +461,16 @@ export default function App() {
       await new Promise((resolve) => window.setTimeout(resolve, beatMs));
     }
 
-    if (countInCancelRef.current) {
+    if (isCancelled()) {
       audioRecorder.cancel();
+      return;
+    }
+
+    // Re-check readiness in case a peer added/replaced a clip during count-in.
+    const postCountInReady = await audioEngine.preparePlayback();
+    if (!postCountInReady || isCancelled()) {
+      audioRecorder.cancel();
+      setCountInBeat(null);
       return;
     }
 
@@ -453,11 +484,22 @@ export default function App() {
       audioRecorder.startRecording();
     }
 
-    await audioEngine.play();
+    const started = await audioEngine.play({ waitForBuffers: false });
+    if (!started || isCancelled()) {
+      if (armedSub.type === "midi") {
+        synthManager.stopCapture(meta.loopBars);
+      } else {
+        audioRecorder.cancel();
+      }
+      activeRecordingTypeRef.current = null;
+      setIsRecording(false);
+      return;
+    }
     setIsPlaying(true);
 
     const loopMs = loopDurationSeconds(meta.loopBars, meta.bpm) * 1000;
     recordTimerRef.current = window.setTimeout(() => {
+      if (recordingSessionIdRef.current !== sessionId) return;
       if (armedSub.type === "midi") {
         finishMidiRecording(armedSub.id);
       } else {

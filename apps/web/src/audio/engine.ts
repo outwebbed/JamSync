@@ -16,6 +16,8 @@ import {
   type PartnerMuteMode,
 } from "@jamsync/shared";
 
+const AUDIO_BUFFER_WAIT_TIMEOUT_MS = 2500;
+
 interface ScheduledMidiEvent {
   time: string;
   midi: MidiNote;
@@ -276,19 +278,80 @@ class AudioEngine {
     this.metronomeEnabled = enabled;
   }
 
-  async play(): Promise<void> {
+  private getEffectivelyMutedOwners(): Set<string> {
+    const resolved = this.lastMixerTracks.map((t) => {
+      const ov = this.lastMixerOverrides[t.id];
+      return {
+        id: t.id,
+        muted: ov?.muted ?? t.muted,
+        solo: ov?.solo ?? t.solo,
+      };
+    });
+    const anySolo = resolved.some((r) => r.solo);
+    const mutedOwners = new Set<string>();
+    for (const item of resolved) {
+      if (item.muted || (anySolo && !item.solo)) {
+        mutedOwners.add(item.id);
+      }
+    }
+    return mutedOwners;
+  }
+
+  private async waitForAudioBuffers(
+    requestId: number,
+    maxWaitMs = AUDIO_BUFFER_WAIT_TIMEOUT_MS
+  ): Promise<boolean> {
+    const deadline = Date.now() + maxWaitMs;
+    while (true) {
+      if (requestId !== this.playRequestId) return false;
+      const mutedOwners = this.getEffectivelyMutedOwners();
+      const pending = Array.from(this.scheduledClips.values()).flatMap((entry) =>
+        entry.loadPromise &&
+        !this.isClipMuted(entry.clipId) &&
+        !mutedOwners.has(entry.ownerId)
+          ? [entry.loadPromise]
+          : []
+      );
+      if (pending.length === 0) return true;
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return true;
+
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<"timeout">((resolve) => {
+        timeoutId = setTimeout(() => resolve("timeout"), remaining);
+      });
+      const result = await Promise.race([
+        Promise.all(pending).then(() => "loaded" as const),
+        timeoutPromise,
+      ]);
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      if (requestId !== this.playRequestId) return false;
+      if (result === "timeout") return true;
+    }
+  }
+
+  async preparePlayback(): Promise<boolean> {
+    const requestId = ++this.playRequestId;
+    await this.ensureStarted();
+    if (requestId !== this.playRequestId) return false;
+    return this.waitForAudioBuffers(requestId);
+  }
+
+  async play(options?: { waitForBuffers?: boolean }): Promise<boolean> {
     const playRequestId = ++this.playRequestId;
     await this.ensureStarted();
-    await Promise.all(
-      Array.from(this.scheduledClips.values()).flatMap((entry) =>
-        entry.loadPromise ? [entry.loadPromise] : []
-      )
-    );
-    if (playRequestId !== this.playRequestId) return;
+    if (playRequestId !== this.playRequestId) return false;
+    if (options?.waitForBuffers !== false) {
+      const ready = await this.waitForAudioBuffers(playRequestId);
+      if (!ready) return false;
+    }
+    if (playRequestId !== this.playRequestId) return false;
     const transport = Tone.getTransport();
     if (transport.state !== "started") {
       transport.start();
     }
+    return true;
   }
 
   pause(): void {
@@ -586,10 +649,16 @@ class AudioEngine {
         fadeIn: 0.008,
         fadeOut: 0.01,
       }).connect(muteGain);
-      const loadPromise = player
+      const loadPromise: Promise<void> = player
         .load(resolveAudioUrl(clip.audioUrl))
         .then(() => undefined)
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => {
+          const current = this.scheduledClips.get(clip.id);
+          if (current?.loadPromise === loadPromise) {
+            current.loadPromise = undefined;
+          }
+        });
 
       const startPos = beatsToToneTime(clip.startBeat);
       const maxDurationSec = beatsToSeconds(
