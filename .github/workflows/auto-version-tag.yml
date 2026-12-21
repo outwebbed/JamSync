@@ -1,34 +1,51 @@
 name: Auto Version Tag
 
 on:
-  pull_request_target:
-    types:
-      - closed
+  push:
     branches:
       - main
 
 jobs:
   auto-tag:
-    # Only run if the PR was merged (not just closed)
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     
     permissions:
       contents: write
+      pull-requests: read
     
     steps:
+      - name: Check for merged pull request
+        id: merged_pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PULL_REQUESTS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls?per_page=100" \
+            --jq '.[] | select(.merged_at != null and .base.ref == "main") | .number')
+          for PR in $PULL_REQUESTS; do
+            MERGE_SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.merge_commit_sha')
+            if [ "$MERGE_SHA" = "$GITHUB_SHA" ]; then
+              echo "merged=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "No pull request merged into main at this commit; skipping tag creation."
+          echo "merged=false" >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
+        if: steps.merged_pr.outputs.merged == 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0  # Fetch all history and tags
       
       - name: Configure Git
+        if: steps.merged_pr.outputs.merged == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
       
       - name: Calculate and push version tag
         id: tag_version
+        if: steps.merged_pr.outputs.merged == 'true'
         run: |
           MAX_ATTEMPTS=5
           for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
@@ -48,7 +65,7 @@ jobs:
             LATEST_TAG=$(git tag -l --sort=-v:refname | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
 
             if [ -z "$LATEST_TAG" ]; then
-              echo "No existing tags found. Will create v0.0.1"
+              echo "No existing tags found. Starting from v0.0.0"
               LATEST_TAG="v0.0.0"
             fi
 
