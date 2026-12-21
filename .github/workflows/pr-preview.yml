@@ -30,6 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VITE_SERVER_URL: ${{ vars.JAMSYNC_SERVER_URL }}
+      VITE_APP_VERSION: pr-${{ github.event.number }}
     steps:
       - uses: actions/checkout@v4
 

@@ -1,4 +1,4 @@
-# JamSync (v0.2.2)
+# JamSync
 
 [![Latest Version](https://img.shields.io/github/v/tag/outwebbed/JamSync?label=version&sort=semver)](https://github.com/outwebbed/JamSync/tags)
 
