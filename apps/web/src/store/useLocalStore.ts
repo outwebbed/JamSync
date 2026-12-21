@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { PartnerMuteMode } from "@jamsync/shared";
 
 export interface LocalMixerOverride {
   volume?: number;
@@ -18,6 +19,9 @@ interface LocalState {
   recordingInputLevel: number;
   pendingNextLoopIds: Record<string, boolean>;
   localMixerOverrides: Record<string, LocalMixerOverride>;
+  partnerMuteMode: PartnerMuteMode;
+  partnerMuteCutoffAt: number | null;
+  partnerMuteBaselineClipIds: Record<string, boolean>;
   activeMidiNotes: string[];
   midiDeviceName: string | null;
   statusMessage: string | null;
@@ -37,6 +41,10 @@ interface LocalState {
     trackId: string,
     patch: Partial<LocalMixerOverride>
   ) => void;
+  setPartnerMuteMode: (
+    mode: PartnerMuteMode,
+    currentPartnerClipIds?: string[]
+  ) => void;
   addActiveMidiNote: (note: string) => void;
   removeActiveMidiNote: (note: string) => void;
   setMidiDeviceName: (name: string | null) => void;
@@ -55,6 +63,9 @@ export const useLocalStore = create<LocalState>((set) => ({
   recordingInputLevel: 0,
   pendingNextLoopIds: {},
   localMixerOverrides: {},
+  partnerMuteMode: "off",
+  partnerMuteCutoffAt: null,
+  partnerMuteBaselineClipIds: {},
   activeMidiNotes: [],
   midiDeviceName: null,
   statusMessage: null,
@@ -92,6 +103,33 @@ export const useLocalStore = create<LocalState>((set) => ({
         },
       },
     })),
+
+  setPartnerMuteMode: (mode, currentPartnerClipIds) =>
+    set((state) => {
+      if (mode === "off" || mode === "all") {
+        return {
+          partnerMuteMode: mode,
+          partnerMuteCutoffAt: null,
+          partnerMuteBaselineClipIds: {},
+        };
+      }
+      // Snapshot the current sibling clip IDs whenever entering "future" or "past"
+      // mode so "past" vs "new" is deterministic even across skewed peer clocks.
+      const isSwitchingFromTimed =
+        state.partnerMuteMode === "future" || state.partnerMuteMode === "past";
+      if (isSwitchingFromTimed && !currentPartnerClipIds) {
+        return { partnerMuteMode: mode };
+      }
+      const baseline: Record<string, boolean> = {};
+      for (const id of currentPartnerClipIds ?? []) {
+        baseline[id] = true;
+      }
+      return {
+        partnerMuteMode: mode,
+        partnerMuteCutoffAt: Date.now(),
+        partnerMuteBaselineClipIds: baseline,
+      };
+    }),
 
   addActiveMidiNote: (note) =>
     set((state) =>

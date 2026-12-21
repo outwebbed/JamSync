@@ -1,19 +1,80 @@
-import { formatBarBeat, type UserAwareness } from "@jamsync/shared";
-import { MoveHorizontal, Radio, Users } from "lucide-react";
+import {
+  formatBarBeat,
+  type PartnerMuteMode,
+  type UserAwareness,
+} from "@jamsync/shared";
+import { MoveHorizontal, Radio, Users, Volume2, VolumeX } from "lucide-react";
+import { useLocalStore } from "../store/useLocalStore";
 
 interface PresenceOverlayProps {
   users: UserAwareness[];
   currentUserId: string;
+  partnerClipIds: string[];
+}
+
+const PARTNER_MUTE_OPTIONS: {
+  mode: PartnerMuteMode;
+  label: string;
+  title: string;
+  activeClass: string;
+}[] = [
+  {
+    mode: "off",
+    label: "Off",
+    title: "Hear all partner recordings (past & new)",
+    activeClass: "bg-zinc-700 text-zinc-100",
+  },
+  {
+    mode: "all",
+    label: "Mute All",
+    title: "Tier A: Mute all sibling contributors (past & future) — hear only your tracks",
+    activeClass: "bg-amber-500 text-zinc-950",
+  },
+  {
+    mode: "future",
+    label: "Mute New",
+    title: "Tier B: Keep existing partner recordings audible, mute any newly added ones",
+    activeClass: "bg-sky-500 text-zinc-950",
+  },
+  {
+    mode: "past",
+    label: "Mute Old",
+    title: "Tier C: Mute existing partner recordings, allow only newly added ones",
+    activeClass: "bg-violet-500 text-white",
+  },
+];
+
+function formatCutoffTime(epochMs: number | null): string | null {
+  if (epochMs === null) return null;
+  try {
+    return new Date(epochMs).toLocaleTimeString([], {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  } catch {
+    return null;
+  }
 }
 
 export function PresenceOverlay({
   users,
   currentUserId,
+  partnerClipIds,
 }: PresenceOverlayProps) {
+  const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
+  const partnerMuteCutoffAt = useLocalStore((s) => s.partnerMuteCutoffAt);
+  const partnerMuteBaselineClipIds = useLocalStore(
+    (s) => s.partnerMuteBaselineClipIds
+  );
+  const setPartnerMuteMode = useLocalStore((s) => s.setPartnerMuteMode);
+
   // Deduplicate by userId (in case of rapid reconnect)
   const uniqueUsers = Array.from(
     new Map(users.map((u) => [u.userId, u])).values()
   );
+
+  const baselineCount = Object.keys(partnerMuteBaselineClipIds).length;
+  const cutoffLabel = formatCutoffTime(partnerMuteCutoffAt);
 
   return (
     <div className="border-b border-zinc-800/80 bg-zinc-900/50 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -66,9 +127,48 @@ export function PresenceOverlay({
         })}
       </div>
 
-      <div className="text-[11px] text-zinc-500 hidden md:block">
-        Local-first transport • Drag clips to snap &amp; reschedule cleanly on
-        the loop boundary
+      {/* Right: Local-only 3-tiered Partner Mute toggle */}
+      <div className="flex items-center gap-2 flex-wrap">
+        <div
+          className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 p-0.5"
+          role="group"
+          aria-label="Partner mute mode"
+        >
+          <span className="inline-flex items-center gap-1 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+            {partnerMuteMode === "off" ? (
+              <Volume2 className="h-3 w-3" />
+            ) : (
+              <VolumeX className="h-3 w-3 text-amber-400" />
+            )}
+            <span>Partners</span>
+          </span>
+          {PARTNER_MUTE_OPTIONS.map((opt) => {
+            const active = partnerMuteMode === opt.mode;
+            return (
+              <button
+                key={opt.mode}
+                type="button"
+                aria-pressed={active}
+                title={opt.title}
+                onClick={() => setPartnerMuteMode(opt.mode, partnerClipIds)}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition cursor-pointer ${
+                  active
+                    ? opt.activeClass
+                    : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/70"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {(partnerMuteMode === "future" || partnerMuteMode === "past") &&
+          cutoffLabel && (
+            <span className="text-[10px] font-mono text-zinc-500">
+              since {cutoffLabel} · {baselineCount} old
+            </span>
+          )}
       </div>
     </div>
   );

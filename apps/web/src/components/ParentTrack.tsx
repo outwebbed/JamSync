@@ -6,6 +6,7 @@ import {
   Piano,
   Radio,
   Volume2,
+  VolumeX,
 } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 import type { RemoteDragInfo } from "./ClipBlock";
@@ -51,10 +52,20 @@ export function ParentTrack({
   const setLocalMixerOverride = useLocalStore((s) => s.setLocalMixerOverride);
   const localIsRecording = useLocalStore((s) => s.isRecording);
   const localInputLevel = useLocalStore((s) => s.recordingInputLevel);
+  const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
 
   const volume = localMixer?.volume ?? track.volume;
   const muted = localMixer?.muted ?? track.muted;
   const solo = localMixer?.solo ?? track.solo;
+  const isPartnerMuted = !isOwner && partnerMuteMode !== "off";
+  const partnerMuteBadge =
+    partnerMuteMode === "all"
+      ? "All muted"
+      : partnerMuteMode === "future"
+        ? "New muted"
+        : partnerMuteMode === "past"
+          ? "Old muted"
+          : null;
 
   const showRecordingBadge = (isOwner && localIsRecording) || isRecordingRemote;
   const activeLevel = isOwner ? localInputLevel : remoteInputLevel;
@@ -178,10 +189,18 @@ export function ParentTrack({
 
         {/* Parent Timeline Summary Strip */}
         <div className="flex-1 px-3 flex items-center justify-between gap-3 bg-zinc-900/40">
-          <div className="text-xs text-zinc-500">
-            {subtracks.length} lane{subtracks.length === 1 ? "" : "s"} •{" "}
-            {totalClips} clip{totalClips === 1 ? "" : "s"}
-            {!track.isExpanded && totalClips > 0 && " (collapsed)"}
+          <div className="flex items-center gap-2 text-xs text-zinc-500">
+            <span>
+              {subtracks.length} lane{subtracks.length === 1 ? "" : "s"} •{" "}
+              {totalClips} clip{totalClips === 1 ? "" : "s"}
+              {!track.isExpanded && totalClips > 0 && " (collapsed)"}
+            </span>
+            {isPartnerMuted && partnerMuteBadge && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-medium text-amber-300">
+                <VolumeX className="h-2.5 w-2.5" />
+                <span>{partnerMuteBadge}</span>
+              </span>
+            )}
           </div>
 
           {showRecordingBadge && (

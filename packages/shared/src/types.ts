@@ -36,6 +36,31 @@ export interface ContributorTrack {
 
 export type SubtrackType = "audio" | "midi";
 
+/**
+ * Local-only partner mute tier (Invariant 1: never mutates remote session state).
+ * - "off": All partner clips are audible.
+ * - "all": Tier A — Mute all sibling contributors (past and future).
+ * - "future": Tier B — Keep baseline clips audible, mute newly added partner clips.
+ * - "past": Tier C — Mute baseline clips, allow only newly added partner clips.
+ */
+export type PartnerMuteMode = "off" | "all" | "future" | "past";
+
+export function isClipMutedByPartnerMode(
+  clip: Pick<Clip, "id" | "ownerId">,
+  currentUserId: string | null,
+  mode: PartnerMuteMode,
+  baselineClipIds: Readonly<Record<string, boolean>>
+): boolean {
+  if (mode === "off" || !currentUserId || clip.ownerId === currentUserId) {
+    return false;
+  }
+  if (mode === "all") return true;
+  const isBaseline = Boolean(baselineClipIds[clip.id]);
+  if (mode === "future") return !isBaseline;
+  if (mode === "past") return isBaseline;
+  return false;
+}
+
 export interface Subtrack {
   id: string;
   parentId: string;
@@ -63,6 +88,7 @@ export interface Clip {
   audioHash?: string;   // SHA-256 hex of the take's bytes; peers fetch it by hash (P2P)
   peaks?: number[];     // Pre-computed 0..1 amplitude peaks for fast canvas draw
   midiNotes?: MidiNote[];
+  createdAt?: number;   // Local epoch ms when the take was created (metadata)
 }
 
 export interface DraggingClipPreview {

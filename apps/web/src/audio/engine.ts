@@ -7,11 +7,13 @@ import {
   beatsToSeconds,
   beatsToToneTime,
   clampBpm,
+  isClipMutedByPartnerMode,
   secondsToBeats,
   totalLoopBeats,
   type Clip,
   type ContributorTrack,
   type MidiNote,
+  type PartnerMuteMode,
 } from "@jamsync/shared";
 
 interface ScheduledMidiEvent {
@@ -81,9 +83,72 @@ class AudioEngine {
   private pendingSwaps = new Map<string, PendingSwap>();
   private latestClips = new Map<string, Clip>();
   private pendingListener: PendingChangeListener | null = null;
+  private partnerMute: {
+    mode: PartnerMuteMode;
+    currentUserId: string | null;
+    baselineClipIds: Record<string, boolean>;
+  } = {
+    mode: "off",
+    currentUserId: null,
+    baselineClipIds: {},
+  };
+  private mutedClipIds = new Set<string>();
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
     this.pendingListener = listener;
+  }
+
+  /**
+   * Update local-only 3-tiered partner mute rules and immediately silence any
+   * currently playing sibling clips that become muted.
+   */
+  setPartnerMute(
+    mode: PartnerMuteMode,
+    currentUserId: string | null,
+    baselineClipIds: Record<string, boolean>
+  ): void {
+    this.partnerMute = { mode, currentUserId, baselineClipIds };
+    this.recomputeMutedClips();
+  }
+
+  private isClipMuted(clipId: string): boolean {
+    return this.mutedClipIds.has(clipId);
+  }
+
+  private recomputeMutedClips(): void {
+    const nextMuted = new Set<string>();
+    const { mode, currentUserId, baselineClipIds } = this.partnerMute;
+
+    if (mode !== "off" && currentUserId) {
+      for (const clip of this.latestClips.values()) {
+        if (isClipMutedByPartnerMode(clip, currentUserId, mode, baselineClipIds)) {
+          nextMuted.add(clip.id);
+        }
+      }
+    }
+
+    const now = Tone.now();
+    for (const clipId of nextMuted) {
+      if (this.mutedClipIds.has(clipId)) continue;
+      const entry = this.scheduledClips.get(clipId);
+      if (!entry) continue;
+      if (entry.player) {
+        try {
+          entry.player.stop(now);
+        } catch {
+          // Ignore already-stopped player
+        }
+      }
+      if (entry.synth) {
+        try {
+          entry.synth.releaseAll(now);
+        } catch {
+          // Ignore already-released synth
+        }
+      }
+    }
+
+    this.mutedClipIds = nextMuted;
   }
 
   private ensureMasterBus(): Tone.Limiter {
@@ -332,6 +397,7 @@ class AudioEngine {
       incomingMap.set(clip.id, clip);
     }
     this.latestClips = incomingMap;
+    this.recomputeMutedClips();
 
     // 1. Dispose removed clips (and cancel any pending swaps for them)
     for (const clipId of Array.from(this.scheduledClips.keys())) {
@@ -457,6 +523,7 @@ class AudioEngine {
       }
 
       const part = new Tone.Part<ScheduledMidiEvent>((time, value) => {
+        if (this.isClipMuted(clip.id)) return;
         const durSec = Math.max(
           0.04,
           beatsToSeconds(value.midi.durationBeats, this.bpm)
@@ -506,6 +573,7 @@ class AudioEngine {
       );
 
       const transportEventId = Tone.getTransport().schedule((time) => {
+        if (this.isClipMuted(clip.id)) return;
         if (player.loaded && Tone.getTransport().state === "started") {
           try {
             player.start(time, 0, maxDurationSec);
