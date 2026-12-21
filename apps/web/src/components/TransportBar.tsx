@@ -151,7 +151,9 @@ export function TransportBar({
             <div className="text-sm font-bold tracking-tight leading-none text-zinc-100">
               JamSync
             </div>
-            <div className="text-[10px] text-zinc-500 font-medium">v0.1.0</div>
+            <div className="text-[10px] text-zinc-500 font-medium">
+              v{__APP_VERSION__}
+            </div>
           </div>
         </div>
 

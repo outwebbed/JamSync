@@ -2,9 +2,15 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { IncomingMessage } from "node:http";
+import { createRequire } from "node:module";
 import type { Duplex } from "node:stream";
 import { createStorageRoutes, ensureUploadsDir } from "./storage.js";
 import { createYjsWebSocketServer } from "./yjs.js";
+
+const require = createRequire(import.meta.url);
+const { version: SERVER_VERSION } = require("../package.json") as {
+  version: string;
+};
 
 const PORT = Number(process.env.PORT ?? 4000);
 const HOST = process.env.HOST ?? "0.0.0.0";
@@ -33,7 +39,7 @@ app.get("/api/health", (c) => {
   return c.json({
     status: "ok",
     service: "jamsync-server",
-    version: "0.1.0",
+    version: SERVER_VERSION,
     rooms: yjsServer.getRoomStats(),
   });
 });
