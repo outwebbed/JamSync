@@ -55,6 +55,7 @@ export function VersionDialog({ dialogRef }: VersionDialogProps) {
       ref={dialogRef}
       {...lightDismissAttr}
       aria-labelledby="version-dialog-title"
+      onKeyDown={(event) => event.stopPropagation()}
       className="m-auto w-[min(92vw,36rem)] max-h-[85vh] rounded-2xl border border-zinc-800 bg-zinc-900 p-0 text-zinc-100 shadow-2xl shadow-black/70 overflow-hidden"
     >
       <div className="flex flex-col max-h-[85vh]">
