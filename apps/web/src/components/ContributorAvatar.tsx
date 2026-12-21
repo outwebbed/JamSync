@@ -34,12 +34,14 @@ interface ContributorAvatarProps {
   color: string;
   seed?: string;
   className?: string;
+  isRecording?: boolean;
 }
 
 export function ContributorAvatar({
   color,
   seed,
   className = "h-9 w-9",
+  isRecording = false,
 }: ContributorAvatarProps) {
   const src = getContributorAvatarSrc(color, seed);
   return (
@@ -48,7 +50,9 @@ export function ContributorAvatar({
       alt=""
       aria-hidden="true"
       draggable={false}
-      className={`${className} shrink-0 object-contain drop-shadow-sm select-none`}
+      className={`${className} shrink-0 object-contain drop-shadow-sm select-none ${
+        isRecording ? "animate-avatar-head-bob" : ""
+      }`}
     />
   );
 }

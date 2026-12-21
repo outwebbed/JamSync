@@ -51,6 +51,7 @@ export function ParentTrack({
   const localMixer = useLocalStore((s) => s.localMixerOverrides[track.id]);
   const setLocalMixerOverride = useLocalStore((s) => s.setLocalMixerOverride);
   const localIsRecording = useLocalStore((s) => s.isRecording);
+  const localCountInBeat = useLocalStore((s) => s.countInBeat);
   const localInputLevel = useLocalStore((s) => s.recordingInputLevel);
 
   const volume = localMixer?.volume ?? track.volume;
@@ -99,7 +100,13 @@ export function ParentTrack({
                   You
                 </span>
               )}
-              <ContributorAvatar color={track.color} seed={track.id} />
+              <ContributorAvatar
+                color={track.color}
+                seed={track.id}
+                isRecording={
+                  showRecordingBadge || (isOwner && localCountInBeat !== null)
+                }
+              />
             </button>
 
             {/* Local Mute & Solo (Invariant 1: never hijacks other users) */}
