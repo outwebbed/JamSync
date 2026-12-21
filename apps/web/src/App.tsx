@@ -115,7 +115,7 @@ export default function App() {
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       // Kept for legacy browser compatibility to trigger the native prompt.
-      event.returnValue = "";
+      event.returnValue = "Leave this session?";
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
