@@ -80,6 +80,8 @@ class AudioEngine {
   private scheduledClips = new Map<string, ScheduledClipEntry>();
   private pendingSwaps = new Map<string, PendingSwap>();
   private latestClips = new Map<string, Clip>();
+  private lastMixerTracks: ContributorTrack[] = [];
+  private lastMixerOverrides: Record<string, Partial<MixerState>> = {};
   private pendingListener: PendingChangeListener | null = null;
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
@@ -127,6 +129,10 @@ class AudioEngine {
       this.started = true;
       this.configureTransport();
       this.setupMetronomeSchedule();
+      this.applyMixer();
+      if (this.latestClips.size > 0) {
+        this.syncClips(Array.from(this.latestClips.values()));
+      }
     } else if (Tone.getContext().state !== "running") {
       await Tone.start();
     }
@@ -181,6 +187,7 @@ class AudioEngine {
     const safeBpm = clampBpm(nextBpm);
     if (this.bpm === safeBpm) return;
     this.bpm = safeBpm;
+    if (!this.started) return;
     Tone.getTransport().bpm.value = safeBpm;
   }
 
@@ -192,6 +199,7 @@ class AudioEngine {
     const safeBars = Math.max(1, Math.round(nextLoopBars));
     if (this.loopBars === safeBars) return;
     this.loopBars = safeBars;
+    if (!this.started) return;
     const transport = Tone.getTransport();
     transport.loop = true;
     transport.loopStart = 0;
@@ -221,6 +229,7 @@ class AudioEngine {
   }
 
   pause(): void {
+    if (!this.started) return;
     const transport = Tone.getTransport();
     if (transport.state === "started") {
       transport.pause();
@@ -230,6 +239,7 @@ class AudioEngine {
   }
 
   stop(): void {
+    if (!this.started) return;
     const transport = Tone.getTransport();
     transport.stop();
     transport.seconds = 0;
@@ -239,6 +249,7 @@ class AudioEngine {
   }
 
   seekToBeat(beat: number): void {
+    if (!this.started) return;
     const loopLen = totalLoopBeats(this.loopBars);
     const wrapped = ((beat % loopLen) + loopLen) % loopLen;
     this.stopActivePlayback();
@@ -270,6 +281,7 @@ class AudioEngine {
   }
 
   isPlaying(): boolean {
+    if (!this.started) return false;
     return Tone.getTransport().state === "started";
   }
 
@@ -293,13 +305,21 @@ class AudioEngine {
 
   /**
    * Apply local-first mixer state (volume, mute, solo) to each contributor's Tone.Channel.
+   * Defers AudioNode creation until Tone.start() has unlocked the AudioContext.
    */
   syncMixer(
     tracks: ContributorTrack[],
     overrides: Record<string, Partial<MixerState>>
   ): void {
-    const resolved = tracks.map((t) => {
-      const ov = overrides[t.id];
+    this.lastMixerTracks = tracks;
+    this.lastMixerOverrides = overrides;
+    if (!this.started) return;
+    this.applyMixer();
+  }
+
+  private applyMixer(): void {
+    const resolved = this.lastMixerTracks.map((t) => {
+      const ov = this.lastMixerOverrides[t.id];
       return {
         id: t.id,
         volume: ov?.volume ?? t.volume,
@@ -332,6 +352,9 @@ class AudioEngine {
       incomingMap.set(clip.id, clip);
     }
     this.latestClips = incomingMap;
+
+    // Defer Tone node creation until the user's first gesture unlocks AudioContext.
+    if (!this.started) return;
 
     // 1. Dispose removed clips (and cancel any pending swaps for them)
     for (const clipId of Array.from(this.scheduledClips.keys())) {

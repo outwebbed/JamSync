@@ -257,12 +257,12 @@ export default function App() {
   );
 
   const finishMidiRecording = useCallback(
-    (subtrackId: string) => {
+    (subtrackId: string, earlyStopBeat?: number) => {
       if (recordTimerRef.current !== null) {
         window.clearTimeout(recordTimerRef.current);
         recordTimerRef.current = null;
       }
-      const recorded = synthManager.stopCapture(meta.loopBars);
+      const recorded = synthManager.stopCapture(meta.loopBars, earlyStopBeat);
       activeRecordingTypeRef.current = null;
       setIsRecording(false);
 
@@ -373,7 +373,7 @@ export default function App() {
 
     if (isRecording) {
       if (activeRecordingTypeRef.current === "midi") {
-        finishMidiRecording(armedSub.id);
+        finishMidiRecording(armedSub.id, audioEngine.getCurrentBeat());
       } else if (activeRecordingTypeRef.current === "audio") {
         await finishAudioRecording(armedSub.id);
       }

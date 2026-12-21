@@ -49,14 +49,41 @@ const MIDI_PITCH_ORDER = [
   "B",
 ];
 
-function noteToNormalizedY(note: string): number {
+function noteToMidiNumber(note: string): number {
   const match = /^([A-G]#?)(-?\d+)$/.exec(note);
-  if (!match) return 0.5;
+  if (!match) return 60;
   const idx = MIDI_PITCH_ORDER.indexOf(match[1] ?? "C");
   const octave = Number(match[2] ?? 4);
-  const midiNum = (octave + 1) * 12 + Math.max(0, idx);
-  const clamped = Math.min(84, Math.max(48, midiNum));
-  return 1 - (clamped - 48) / 36;
+  return (octave + 1) * 12 + Math.max(0, idx);
+}
+
+function computeClipPitchBounds(notes: Array<{ note: string }>): {
+  low: number;
+  high: number;
+} {
+  if (notes.length === 0) return { low: 58, high: 74 };
+  let minMidi = Infinity;
+  let maxMidi = -Infinity;
+  for (const n of notes) {
+    const num = noteToMidiNumber(n.note);
+    if (num < minMidi) minMidi = num;
+    if (num > maxMidi) maxMidi = num;
+  }
+  const span = Math.max(12, maxMidi - minMidi + 2);
+  const center = (minMidi + maxMidi) / 2;
+  return {
+    low: center - span / 2,
+    high: center + span / 2,
+  };
+}
+
+function noteToNormalizedY(
+  note: string,
+  bounds: { low: number; high: number }
+): number {
+  const midiNum = noteToMidiNumber(note);
+  const ratio = (midiNum - bounds.low) / Math.max(1, bounds.high - bounds.low);
+  return 1 - Math.min(1, Math.max(0, ratio));
 }
 
 function WaveformCanvas({
@@ -256,9 +283,9 @@ export function ClipBlock({
             width: `${Math.min(100 - committedLeftPct, widthPct)}%`,
             borderColor: `${color}aa`,
           }}
-          className="pointer-events-none absolute top-1 bottom-1 rounded-md border-2 border-dashed bg-zinc-900/40 flex items-center justify-center z-0"
+          className="pointer-events-none absolute top-1 bottom-1 rounded-md border-2 border-dashed bg-zinc-900/40 flex items-end justify-start p-1 z-0"
         >
-          <span className="text-[10px] font-mono text-zinc-400 bg-zinc-950/80 px-1.5 py-0.5 rounded">
+          <span className="text-[10px] font-mono text-zinc-400 bg-zinc-950/85 px-1.5 py-0.5 rounded">
             Playing @ {formatBarBeat(clip.startBeat)}
           </span>
         </div>
@@ -355,31 +382,34 @@ export function ClipBlock({
 
           {clip.type === "midi" &&
             clip.midiNotes &&
-            clip.midiNotes.length > 0 && (
-              <div className="absolute inset-1">
-                {clip.midiNotes.map((n, idx) => {
-                  const xPct =
-                    (n.timeBeat / Math.max(0.25, clip.durationBeats)) * 100;
-                  const wPct = Math.max(
-                    2,
-                    (n.durationBeats / Math.max(0.25, clip.durationBeats)) * 100
-                  );
-                  const yPct = noteToNormalizedY(n.note) * 84;
-                  return (
-                    <div
-                      key={`${n.note}-${idx}`}
-                      style={{
-                        left: `${Math.min(98, xPct)}%`,
-                        width: `${Math.min(100 - xPct, wPct)}%`,
-                        top: `${yPct}%`,
-                        backgroundColor: color,
-                      }}
-                      className="absolute h-1.5 rounded-xs opacity-90"
-                    />
-                  );
-                })}
-              </div>
-            )}
+            clip.midiNotes.length > 0 && (() => {
+              const pitchBounds = computeClipPitchBounds(clip.midiNotes);
+              return (
+                <div className="absolute inset-1">
+                  {clip.midiNotes.map((n, idx) => {
+                    const xPct =
+                      (n.timeBeat / Math.max(0.25, clip.durationBeats)) * 100;
+                    const wPct = Math.max(
+                      2,
+                      (n.durationBeats / Math.max(0.25, clip.durationBeats)) * 100
+                    );
+                    const yPct = noteToNormalizedY(n.note, pitchBounds) * 82;
+                    return (
+                      <div
+                        key={`${n.note}-${idx}`}
+                        style={{
+                          left: `${Math.min(98, xPct)}%`,
+                          width: `${Math.min(100 - xPct, wPct)}%`,
+                          top: `${yPct}%`,
+                          backgroundColor: color,
+                        }}
+                        className="absolute h-1.5 rounded-xs opacity-90"
+                      />
+                    );
+                  })}
+                </div>
+              );
+            })()}
         </div>
       </div>
     </>
