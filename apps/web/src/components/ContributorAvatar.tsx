@@ -39,7 +39,7 @@ interface ContributorAvatarProps {
 export function ContributorAvatar({
   color,
   seed,
-  className = "h-6 w-6",
+  className = "h-9 w-9",
 }: ContributorAvatarProps) {
   const src = getContributorAvatarSrc(color, seed);
   return (

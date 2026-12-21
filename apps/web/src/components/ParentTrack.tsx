@@ -68,13 +68,13 @@ export function ParentTrack({
   return (
     <section className="bg-zinc-950">
       {/* Parent Contributor Header Row */}
-      <div className="flex min-h-12 bg-zinc-900/75">
+      <div className="flex min-h-16 bg-zinc-900/75">
         <div
           style={{
             width: TRACK_HEADER_WIDTH_PX,
             borderLeftColor: track.color,
           }}
-          className="shrink-0 border-r border-zinc-800 border-l-4 px-2.5 py-2 flex flex-col gap-1.5"
+          className="shrink-0 border-r border-zinc-800 border-l-4 px-2.5 py-2 flex flex-col justify-center gap-1"
         >
           <div className="flex items-center justify-between gap-1.5">
             <button
