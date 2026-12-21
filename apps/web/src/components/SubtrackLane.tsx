@@ -56,7 +56,7 @@ export function SubtrackLane({
       {/* Subtrack Left Header */}
       <div
         style={{ width: TRACK_HEADER_WIDTH_PX }}
-        className="shrink-0 border-r border-zinc-800 pl-6 pr-3 py-1.5 flex items-center justify-between gap-2 bg-zinc-900/35"
+        className="shrink-0 border-r border-zinc-800 pl-5 pr-2.5 py-1.5 flex items-center justify-between gap-2 bg-zinc-900/35"
       >
         <div className="flex items-center gap-2 min-w-0">
           <span
@@ -95,7 +95,13 @@ export function SubtrackLane({
               </button>
             )}
           {isActivelyRecording && (
-            <span className="h-2 w-2 rounded-full bg-rose-500 animate-ping" />
+            <span
+              className="relative mx-1.5 inline-flex h-2 w-2 shrink-0 items-center justify-center"
+              aria-hidden="true"
+            >
+              <span className="absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75 animate-ping" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-rose-500" />
+            </span>
           )}
           {isOwner && (
             <button
