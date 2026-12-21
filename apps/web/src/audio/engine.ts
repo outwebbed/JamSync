@@ -30,6 +30,7 @@ interface ScheduledClipEntry {
   player?: Tone.Player;
   part?: Tone.Part<ScheduledMidiEvent>;
   synth?: Tone.PolySynth;
+  muteGain?: Tone.Gain;
   transportEventId?: number;
 }
 
@@ -100,7 +101,7 @@ class AudioEngine {
 
   /**
    * Update local-only 3-tiered partner mute rules and immediately silence any
-   * currently playing sibling clips that become muted.
+   * currently playing sibling clips that become muted or audible.
    */
   setPartnerMute(
     mode: PartnerMuteMode,
@@ -128,23 +129,9 @@ class AudioEngine {
     }
 
     const now = Tone.now();
-    for (const clipId of nextMuted) {
-      if (this.mutedClipIds.has(clipId)) continue;
-      const entry = this.scheduledClips.get(clipId);
-      if (!entry) continue;
-      if (entry.player) {
-        try {
-          entry.player.stop(now);
-        } catch {
-          // Ignore already-stopped player
-        }
-      }
-      if (entry.synth) {
-        try {
-          entry.synth.releaseAll(now);
-        } catch {
-          // Ignore already-released synth
-        }
+    for (const [clipId, entry] of this.scheduledClips) {
+      if (this.mutedClipIds.has(clipId) !== nextMuted.has(clipId)) {
+        entry.muteGain?.gain.rampTo(nextMuted.has(clipId) ? 0 : 1, 0.01, now);
       }
     }
 
@@ -503,6 +490,7 @@ class AudioEngine {
 
     if (clip.type === "midi") {
       const notes = clip.midiNotes ?? [];
+      const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
       const synth = new Tone.PolySynth(Tone.Synth, {
         oscillator: { type: "triangle" },
         envelope: {
@@ -511,7 +499,7 @@ class AudioEngine {
           sustain: 0.55,
           release: 0.35,
         },
-      }).connect(channel);
+      }).connect(muteGain);
       synth.volume.value = -6;
 
       const loopLen = totalLoopBeats(this.loopBars);
@@ -523,7 +511,6 @@ class AudioEngine {
       }
 
       const part = new Tone.Part<ScheduledMidiEvent>((time, value) => {
-        if (this.isClipMuted(clip.id)) return;
         const durSec = Math.max(
           0.04,
           beatsToSeconds(value.midi.durationBeats, this.bpm)
@@ -547,18 +534,20 @@ class AudioEngine {
         type: "midi",
         part,
         synth,
+        muteGain,
       });
       return;
     }
 
     // Audio clip scheduling
     if (clip.type === "audio" && clip.audioUrl) {
+      const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
       const player = new Tone.Player({
         url: resolveAudioUrl(clip.audioUrl),
         autostart: false,
         fadeIn: 0.008,
         fadeOut: 0.01,
-      }).connect(channel);
+      }).connect(muteGain);
 
       const startPos = beatsToToneTime(clip.startBeat);
       const maxDurationSec = beatsToSeconds(
@@ -573,7 +562,6 @@ class AudioEngine {
       );
 
       const transportEventId = Tone.getTransport().schedule((time) => {
-        if (this.isClipMuted(clip.id)) return;
         if (player.loaded && Tone.getTransport().state === "started") {
           try {
             player.start(time, 0, maxDurationSec);
@@ -590,6 +578,7 @@ class AudioEngine {
         startBeat: clip.startBeat,
         type: "audio",
         player,
+        muteGain,
         transportEventId,
       });
     }
@@ -627,6 +616,7 @@ class AudioEngine {
         // Ignore already-disposed synth
       }
     }
+    entry.muteGain?.dispose();
   }
 
   disposeAll(): void {
