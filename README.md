@@ -71,6 +71,8 @@ Use the local helper script for your OS — it automatically installs dependenci
 
 ```powershell
 # Windows (PowerShell)
+# If script execution is disabled, allow it for this PowerShell session only:
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\servelocal.ps1
 ```
 
