@@ -72,6 +72,8 @@ function clipSignature(clip: Clip): string {
  */
 class AudioEngine {
   private started = false;
+  private startPromise: Promise<void> | null = null;
+  private pendingSeekBeat: number | null = null;
   private playRequestId = 0;
   private bpm = DEFAULT_BPM;
   private loopBars: number = DEFAULT_LOOP_BARS;
@@ -183,14 +185,26 @@ class AudioEngine {
 
   async ensureStarted(): Promise<void> {
     if (!this.started) {
-      await Tone.start();
-      this.started = true;
-      this.configureTransport();
-      this.setupMetronomeSchedule();
-      this.applyMixer();
-      if (this.latestClips.size > 0) {
-        this.syncClips(Array.from(this.latestClips.values()));
+      if (!this.startPromise) {
+        this.startPromise = (async () => {
+          await Tone.start();
+          this.started = true;
+          this.configureTransport();
+          this.setupMetronomeSchedule();
+          this.applyMixer();
+          if (this.latestClips.size > 0) {
+            this.syncClips(Array.from(this.latestClips.values()));
+          }
+          if (this.pendingSeekBeat !== null) {
+            const seekBeat = this.pendingSeekBeat;
+            this.pendingSeekBeat = null;
+            this.applySeekBeat(seekBeat);
+          }
+        })().finally(() => {
+          this.startPromise = null;
+        });
       }
+      await this.startPromise;
     } else if (Tone.getContext().state !== "running") {
       await Tone.start();
     }
@@ -367,6 +381,7 @@ class AudioEngine {
 
   stop(): void {
     this.playRequestId += 1;
+    this.pendingSeekBeat = null;
     if (!this.started) return;
     const transport = Tone.getTransport();
     transport.stop();
@@ -376,15 +391,20 @@ class AudioEngine {
     this.flushPendingSwapsImmediately();
   }
 
-  seekToBeat(beat: number): void {
-    if (!this.started) {
-      void this.ensureStarted().then(() => this.seekToBeat(beat));
-      return;
-    }
+  private applySeekBeat(beat: number): void {
     const loopLen = totalLoopBeats(this.loopBars);
     const wrapped = ((beat % loopLen) + loopLen) % loopLen;
     this.stopActivePlayback();
     Tone.getTransport().seconds = beatsToSeconds(wrapped, this.bpm);
+  }
+
+  seekToBeat(beat: number): void {
+    if (!this.started) {
+      this.pendingSeekBeat = beat;
+      void this.ensureStarted().catch(() => undefined);
+      return;
+    }
+    this.applySeekBeat(beat);
   }
 
   /**
@@ -426,7 +446,11 @@ class AudioEngine {
    * Returns smooth floating-point beat in [0, loopBars * 4) for 60fps UI playhead.
    */
   getCurrentBeat(): number {
-    if (!this.started) return 0;
+    if (!this.started) {
+      if (this.pendingSeekBeat === null) return 0;
+      const loopLen = totalLoopBeats(this.loopBars);
+      return ((this.pendingSeekBeat % loopLen) + loopLen) % loopLen;
+    }
     return this.getBeatAtTransportTime();
   }
 

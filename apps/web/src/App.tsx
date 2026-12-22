@@ -99,8 +99,8 @@ export default function App() {
   const setStatusMessage = useLocalStore((s) => s.setStatusMessage);
 
   const recordTimerRef = useRef<number | null>(null);
-  const countInCancelRef = useRef(false);
-  const recordingSessionIdRef = useRef(0);
+  const recordingSessionSeqRef = useRef(0);
+  const activeRecordingSessionRef = useRef<number | null>(null);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
   // Revoke blob: URLs of takes that left the Yjs doc. The engine disposes the
@@ -225,8 +225,7 @@ export default function App() {
   }, [isPlaying, setAudioUnlocked, setIsPlaying]);
 
   const handleStop = useCallback(() => {
-    countInCancelRef.current = true;
-    recordingSessionIdRef.current += 1;
+    activeRecordingSessionRef.current = null;
     if (recordTimerRef.current !== null) {
       window.clearTimeout(recordTimerRef.current);
       recordTimerRef.current = null;
@@ -287,7 +286,7 @@ export default function App() {
 
   const finishMidiRecording = useCallback(
     (subtrackId: string, earlyStopBeat?: number) => {
-      recordingSessionIdRef.current += 1;
+      activeRecordingSessionRef.current = null;
       if (recordTimerRef.current !== null) {
         window.clearTimeout(recordTimerRef.current);
         recordTimerRef.current = null;
@@ -319,7 +318,7 @@ export default function App() {
 
   const finishAudioRecording = useCallback(
     async (subtrackId: string) => {
-      recordingSessionIdRef.current += 1;
+      activeRecordingSessionRef.current = null;
       if (recordTimerRef.current !== null) {
         window.clearTimeout(recordTimerRef.current);
         recordTimerRef.current = null;
@@ -396,8 +395,9 @@ export default function App() {
     setStatusMessage(null);
 
     if (countInBeat !== null) {
-      countInCancelRef.current = true;
+      activeRecordingSessionRef.current = null;
       audioRecorder.cancel();
+      audioEngine.stop();
       setCountInBeat(null);
       return;
     }
@@ -411,29 +411,33 @@ export default function App() {
       return;
     }
 
-    const sessionId = ++recordingSessionIdRef.current;
-    const isCancelled = () =>
-      countInCancelRef.current || recordingSessionIdRef.current !== sessionId;
-
-    countInCancelRef.current = false;
+    const sessionId = ++recordingSessionSeqRef.current;
+    activeRecordingSessionRef.current = sessionId;
+    const isActiveSession = () =>
+      activeRecordingSessionRef.current === sessionId;
 
     await audioEngine.ensureStarted();
-    if (isCancelled()) return;
+    if (!isActiveSession()) return;
     setAudioUnlocked(true);
 
     if (armedSub.type === "audio") {
       try {
         await audioRecorder.acquireStream();
       } catch (err) {
-        const message =
-          err instanceof Error
-            ? err.message
-            : "Microphone permission was denied.";
-        setStatusMessage(message);
+        if (isActiveSession()) {
+          activeRecordingSessionRef.current = null;
+          const message =
+            err instanceof Error
+              ? err.message
+              : "Microphone permission was denied.";
+          setStatusMessage(message);
+        }
         return;
       }
-      if (isCancelled()) {
-        audioRecorder.cancel();
+      if (!isActiveSession()) {
+        if (activeRecordingSessionRef.current === null) {
+          audioRecorder.cancel();
+        }
         return;
       }
     } else {
@@ -445,15 +449,17 @@ export default function App() {
 
     // Prepare audio buffers before count-in so capture and backing tracks start together.
     const buffersReady = await audioEngine.preparePlayback();
-    if (!buffersReady || isCancelled()) {
-      audioRecorder.cancel();
+    if (!buffersReady || !isActiveSession()) {
+      if (isActiveSession()) {
+        activeRecordingSessionRef.current = null;
+        audioRecorder.cancel();
+      }
       return;
     }
 
     const beatMs = beatsToSeconds(1, meta.bpm) * 1000;
     for (let i = 1; i <= BEATS_PER_BAR; i++) {
-      if (isCancelled()) {
-        audioRecorder.cancel();
+      if (!isActiveSession()) {
         return;
       }
       setCountInBeat(i);
@@ -461,16 +467,18 @@ export default function App() {
       await new Promise((resolve) => window.setTimeout(resolve, beatMs));
     }
 
-    if (isCancelled()) {
-      audioRecorder.cancel();
+    if (!isActiveSession()) {
       return;
     }
 
     // Re-check readiness in case a peer added/replaced a clip during count-in.
     const postCountInReady = await audioEngine.preparePlayback();
-    if (!postCountInReady || isCancelled()) {
-      audioRecorder.cancel();
-      setCountInBeat(null);
+    if (!postCountInReady || !isActiveSession()) {
+      if (isActiveSession()) {
+        activeRecordingSessionRef.current = null;
+        audioRecorder.cancel();
+        setCountInBeat(null);
+      }
       return;
     }
 
@@ -485,21 +493,26 @@ export default function App() {
     }
 
     const started = await audioEngine.play({ waitForBuffers: false });
-    if (!started || isCancelled()) {
-      if (armedSub.type === "midi") {
-        synthManager.stopCapture(meta.loopBars);
-      } else {
-        audioRecorder.cancel();
+    if (!started || !isActiveSession()) {
+      if (isActiveSession()) {
+        activeRecordingSessionRef.current = null;
+        if (armedSub.type === "midi") {
+          synthManager.stopCapture(meta.loopBars);
+        } else {
+          audioRecorder.cancel();
+        }
+        activeRecordingTypeRef.current = null;
+        setIsRecording(false);
+      } else if (started && activeRecordingSessionRef.current === null) {
+        audioEngine.stop();
       }
-      activeRecordingTypeRef.current = null;
-      setIsRecording(false);
       return;
     }
     setIsPlaying(true);
 
     const loopMs = loopDurationSeconds(meta.loopBars, meta.bpm) * 1000;
     recordTimerRef.current = window.setTimeout(() => {
-      if (recordingSessionIdRef.current !== sessionId) return;
+      if (!isActiveSession()) return;
       if (armedSub.type === "midi") {
         finishMidiRecording(armedSub.id);
       } else {
