@@ -12,6 +12,8 @@ export type ClipAudioStatus = "none" | "ready" | "fetching";
 class ClipAudioManager {
   private urls = new Map<string, string>();
   private pending = new Set<string>();
+  /** Takes recorded here: their bytes are in the local store. */
+  private own = new Set<string>();
   private listeners = new Set<() => void>();
   private wantFn: ((hash: string) => void) | null = null;
 
@@ -28,9 +30,14 @@ class ClipAudioManager {
     this.listeners.forEach((cb) => cb());
   }
 
-  /** True when the clip should play from the local store rather than a server URL. */
+  /**
+   * True when the clip should play from the local store rather than a server
+   * URL: always without a server, and whenever the bytes are already here.
+   */
   private usesHash(clip: Clip): clip is Clip & { audioHash: string } {
-    return Boolean(clip.audioHash) && (!clip.audioUrl || !HAS_SERVER);
+    const hash = clip.audioHash;
+    if (!hash) return false;
+    return !HAS_SERVER || !clip.audioUrl || this.own.has(hash) || this.urls.has(hash);
   }
 
   status(clip: Clip): ClipAudioStatus {
@@ -55,7 +62,10 @@ class ClipAudioManager {
   /** Store a freshly recorded take and return its hash. */
   async addLocal(blob: Blob): Promise<string> {
     const hash = await sha256Hex(blob);
-    await putBlob(hash, blob);
+    // Identical takes (e.g. two silent passes) share a hash: don't rewrite a
+    // file that a blob: URL may be reading.
+    if (!(await getBlob(hash))) await putBlob(hash, blob);
+    this.own.add(hash);
     return hash;
   }
 

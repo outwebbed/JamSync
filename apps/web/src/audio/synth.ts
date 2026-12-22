@@ -74,6 +74,10 @@ class SynthManager {
   // MIDI recording state
   private capturing = false;
   private captureStartBeat = 0;
+  /** AudioContext time the pass becomes audible (callbacks run slightly early). */
+  private captureStartTime = 0;
+  /** Every note currently down (note -> velocity), capturing or not. */
+  private heldNotes = new Map<string, number>();
   private activeCaptureNotes = new Map<string, ActiveCaptureNote>();
   private capturedNotes: MidiNote[] = [];
   private onLevelChange: ((level: number) => void) | null = null;
@@ -99,6 +103,7 @@ class SynthManager {
   }
 
   async noteOn(note: string, velocity = 0.82): Promise<void> {
+    this.heldNotes.set(note, velocity);
     await audioEngine.ensureStarted();
     useLocalStore.getState().setAudioUnlocked(true);
 
@@ -108,7 +113,10 @@ class SynthManager {
 
     if (this.capturing) {
       const currentBeat = audioEngine.getCurrentBeat();
-      const relativeBeat = Math.max(0, currentBeat - this.captureStartBeat);
+      const relativeBeat =
+        Tone.immediate() < this.captureStartTime
+          ? 0
+          : Math.max(0, currentBeat - this.captureStartBeat);
       this.activeCaptureNotes.set(note, {
         note,
         startBeat: relativeBeat,
@@ -119,6 +127,7 @@ class SynthManager {
   }
 
   noteOff(note: string): void {
+    this.heldNotes.delete(note);
     if (this.synth) {
       this.synth.triggerRelease(note, Tone.now());
     }
@@ -126,7 +135,10 @@ class SynthManager {
 
     if (this.capturing) {
       const active = this.activeCaptureNotes.get(note);
-      if (active) {
+      if (active && Tone.immediate() < this.captureStartTime) {
+        // Released before the pass began: it is not part of it.
+        this.activeCaptureNotes.delete(note);
+      } else if (active) {
         this.activeCaptureNotes.delete(note);
         const currentBeat = audioEngine.getCurrentBeat();
         const relativeEnd = Math.max(
@@ -148,10 +160,15 @@ class SynthManager {
     }
   }
 
-  startCapture(startBeat = 0): void {
+  /** Notes already held are included from the start of the capture. */
+  startCapture(startBeat = 0, startTime = Tone.immediate()): void {
     this.capturing = true;
     this.captureStartBeat = startBeat;
+    this.captureStartTime = startTime;
     this.activeCaptureNotes.clear();
+    for (const [note, velocity] of this.heldNotes) {
+      this.activeCaptureNotes.set(note, { note, startBeat: 0, velocity });
+    }
     this.capturedNotes = [];
   }
 
@@ -202,6 +219,50 @@ class SynthManager {
       durationBeats,
       midiNotes: sortedNotes,
     };
+  }
+
+  /**
+   * Close the current capture pass after `durationBeats`. Notes still held are
+   * cut at the end and, if `nextStartBeat` is given, re-opened at the start of
+   * the next pass (capture keeps running); otherwise capture stops.
+   */
+  rollCapture(
+    durationBeats: number,
+    nextStartBeat: number | null,
+    nextStartTime = 0
+  ): RecordedMidiResult {
+    const startBeat = this.captureStartBeat;
+    for (const active of this.activeCaptureNotes.values()) {
+      this.capturedNotes.push({
+        note: active.note,
+        timeBeat: Number(active.startBeat.toFixed(4)),
+        durationBeats: Number(
+          Math.max(0.125, durationBeats - active.startBeat).toFixed(4)
+        ),
+        velocity: Number(active.velocity.toFixed(2)),
+      });
+      if (nextStartBeat !== null) active.startBeat = 0;
+    }
+    if (nextStartBeat === null) {
+      this.activeCaptureNotes.clear();
+      this.capturing = false;
+      this.onLevelChange?.(0);
+    } else {
+      this.captureStartBeat = nextStartBeat;
+      this.captureStartTime = nextStartTime;
+    }
+    // Clamp every emitted duration to what is left of this pass.
+    const midiNotes = this.capturedNotes
+      .filter((n) => n.timeBeat < durationBeats)
+      .map((n) => ({
+        ...n,
+        durationBeats: Number(
+          Math.max(0.01, Math.min(n.durationBeats, durationBeats - n.timeBeat)).toFixed(4)
+        ),
+      }))
+      .sort((a, b) => a.timeBeat - b.timeBeat);
+    this.capturedNotes = [];
+    return { startBeat, durationBeats, midiNotes };
   }
 
   private handleKeyDown = (e: KeyboardEvent): void => {

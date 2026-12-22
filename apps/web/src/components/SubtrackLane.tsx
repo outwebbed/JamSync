@@ -3,6 +3,7 @@ import { BEATS_PER_BAR, type Clip, type Subtrack } from "@jamsync/shared";
 import { CircleDot, Mic, Piano, Sparkles } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 import { ClipBlock, type RemoteDragInfo } from "./ClipBlock";
+import { TakeSelector } from "./TakeSelector";
 import { TRACK_HEADER_WIDTH_PX } from "./TimelineGrid";
 
 interface SubtrackLaneProps {
@@ -16,6 +17,8 @@ interface SubtrackLaneProps {
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
   onCommitMoveClip?: (clipId: string, newStartBeat: number) => void;
   onDeleteClip?: (clipId: string) => void;
+  onToggleMuteClip?: (clipId: string, muted: boolean) => void;
+  onSetClipsMuted?: (changes: Record<string, boolean>) => void;
   onAddSampleMidiClip?: (subtrackId: string) => void;
 }
 
@@ -30,6 +33,8 @@ export function SubtrackLane({
   onDragPreview,
   onCommitMoveClip,
   onDeleteClip,
+  onToggleMuteClip,
+  onSetClipsMuted,
   onAddSampleMidiClip,
 }: SubtrackLaneProps) {
   const laneRef = useRef<HTMLDivElement | null>(null);
@@ -37,6 +42,8 @@ export function SubtrackLane({
   const setArmedSubtrackId = useLocalStore((s) => s.setArmedSubtrackId);
   const isRecording = useLocalStore((s) => s.isRecording);
   const countInBeat = useLocalStore((s) => s.countInBeat);
+  const armedStartBeat = useLocalStore((s) => s.armedStartBeat);
+  const recordStarting = useLocalStore((s) => s.recordStarting);
 
   const isArmed = isOwner && armedSubtrackId === subtrack.id;
   const isActivelyRecording =
@@ -45,14 +52,43 @@ export function SubtrackLane({
 
   const bars = Array.from({ length: loopBars }, (_, i) => i);
 
+  // Muted takes shrink to strips; each overlapping one gets its own row (lowest
+  // free slot) and the lane grows to fit, so every unmute control stays reachable.
+  const muteSlots: number[] = [];
+  let maxSlot = -1;
+  clips.forEach((clip, i) => {
+    if (!clip.muted) {
+      muteSlots[i] = 0;
+      return;
+    }
+    const taken = new Set<number>();
+    for (let j = 0; j < i; j++) {
+      const o = clips[j];
+      if (
+        o &&
+        o.muted &&
+        o.startBeat < clip.startBeat + clip.durationBeats &&
+        clip.startBeat < o.startBeat + o.durationBeats
+      ) {
+        taken.add(muteSlots[j] ?? 0);
+      }
+    }
+    let slot = 0;
+    while (taken.has(slot)) slot++;
+    muteSlots[i] = slot;
+    maxSlot = Math.max(maxSlot, slot);
+  });
+  const laneMinHeight = Math.max(64, (maxSlot + 1) * 17 + 34);
+
   const handleToggleArm = () => {
     if (!isOwner) return;
-    if (isRecording || countInBeat !== null) return;
+    if (recordStarting || isRecording || countInBeat !== null || armedStartBeat !== null)
+      return;
     setArmedSubtrackId(isArmed ? null : subtrack.id);
   };
 
   return (
-    <div className="flex h-16 border-t border-zinc-800/60 bg-zinc-950/60 hover:bg-zinc-900/30 transition-colors">
+    <div data-testid="subtrack-lane" style={{ minHeight: laneMinHeight }} className="flex border-t border-zinc-800/60 bg-zinc-950/60 hover:bg-zinc-900/30 transition-colors">
       {/* Subtrack Left Header */}
       <div
         style={{ width: TRACK_HEADER_WIDTH_PX }}
@@ -74,7 +110,17 @@ export function SubtrackLane({
               {subtrack.name}
             </div>
             <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-              {subtrack.type} • {clips.length} clip{clips.length === 1 ? "" : "s"}
+              {subtrack.type} •{" "}
+              {isOwner && clips.length > 0 && onSetClipsMuted && onDeleteClip ? (
+                <TakeSelector
+                  laneName={subtrack.name}
+                  clips={clips}
+                  onSetClipsMuted={onSetClipsMuted}
+                  onDelete={onDeleteClip}
+                />
+              ) : (
+                `${clips.length} clip${clips.length === 1 ? "" : "s"}`
+              )}
             </div>
           </div>
         </div>
@@ -152,9 +198,10 @@ export function SubtrackLane({
         </div>
 
         {/* Clips */}
-        {clips.map((clip) => (
+        {clips.map((clip, i) => (
           <ClipBlock
             key={clip.id}
+            muteSlot={muteSlots[i] ?? 0}
             clip={clip}
             color={color}
             loopBars={loopBars}
@@ -164,6 +211,7 @@ export function SubtrackLane({
             onDragPreview={onDragPreview}
             onCommitMove={onCommitMoveClip}
             onDelete={onDeleteClip}
+            onToggleMute={onToggleMuteClip}
           />
         ))}
       </div>

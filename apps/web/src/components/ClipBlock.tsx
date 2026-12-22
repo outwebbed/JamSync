@@ -6,7 +6,14 @@ import {
   type PointerEvent,
   type RefObject,
 } from "react";
-import { AudioWaveform, GripVertical, Music, Trash2, VolumeX } from "lucide-react";
+import {
+  AudioWaveform,
+  GripVertical,
+  Music,
+  Trash2,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import {
   clampClipStartBeat,
   formatBarBeat,
@@ -33,6 +40,9 @@ interface ClipBlockProps {
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
   onCommitMove?: (clipId: string, newStartBeat: number) => void;
   onDelete?: (clipId: string) => void;
+  onToggleMute?: (clipId: string, muted: boolean) => void;
+  /** Muted clips shrink to a strip; overlapping ones stack upward by slot. */
+  muteSlot?: number;
 }
 
 const MIDI_PITCH_ORDER = [
@@ -173,6 +183,8 @@ export function ClipBlock({
   onDragPreview,
   onCommitMove,
   onDelete,
+  onToggleMute,
+  muteSlot = 0,
 }: ClipBlockProps) {
   const isPendingNextLoop = useLocalStore(
     (s) => Boolean(s.pendingNextLoopIds[clip.id])
@@ -313,20 +325,26 @@ export function ClipBlock({
         data-clip-id={clip.id}
         data-audio={audioStatus}
         data-audio-hash={clip.audioHash}
+        data-muted={clip.muted ? "true" : "false"}
         style={{
           left: `${displayLeftPct}%`,
           width: `${Math.min(100 - displayLeftPct, widthPct)}%`,
+          ...(clip.muted
+            ? { top: "auto", bottom: 2 + muteSlot * 17, height: 16 }
+            : {}),
           borderColor: color,
           backgroundColor: `${color}22`,
         }}
-        className={`group absolute top-1 bottom-1 rounded-md border overflow-hidden select-none transition-shadow ${
+        className={`group absolute ${clip.muted ? "" : "top-1 bottom-1"} rounded-md border overflow-hidden select-none transition-shadow ${
           isOwner ? "cursor-grab active:cursor-grabbing" : "cursor-default"
         } ${
           isBeingDragged
             ? "z-20 shadow-xl ring-2 ring-white/40 opacity-95"
-            : isMutedByPartner
-              ? "z-10 opacity-45 grayscale-[35%]"
-              : "z-10"
+            : clip.muted
+              ? `z-30 ${isMutedByPartner ? "opacity-45 grayscale-[35%]" : "opacity-60"}`
+              : isMutedByPartner
+                ? "z-10 opacity-45 grayscale-[35%]"
+                : "z-10"
         } ${
           isPendingNextLoop && !isBeingDragged
             ? "animate-pending-loop border-amber-400"
@@ -336,7 +354,7 @@ export function ClipBlock({
         {/* Top header strip */}
         <div
           style={{ backgroundColor: `${color}38` }}
-          className="h-5 px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100"
+          className={`${clip.muted ? "h-4" : "h-5"} px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100`}
         >
           <span className="inline-flex items-center gap-1 truncate">
             {isOwner && (
@@ -381,6 +399,28 @@ export function ClipBlock({
               <span className="px-1 rounded bg-amber-400/90 text-zinc-950 font-bold text-[9px] uppercase tracking-tight">
                 Next loop
               </span>
+            )}
+            {isOwner && onToggleMute && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleMute(clip.id, !clip.muted);
+                }}
+                title={clip.muted ? "Unmute this take" : "Mute this take"}
+                aria-label={clip.muted ? "Unmute take" : "Mute take"}
+                className={`p-0.5 rounded hover:bg-black/40 transition cursor-pointer ${
+                  clip.muted
+                    ? "text-amber-300"
+                    : "opacity-0 group-hover:opacity-100 text-zinc-200"
+                }`}
+              >
+                {clip.muted ? (
+                  <VolumeX className="h-2.5 w-2.5" />
+                ) : (
+                  <Volume2 className="h-2.5 w-2.5" />
+                )}
+              </button>
             )}
             {isOwner && onDelete && (
               <button
