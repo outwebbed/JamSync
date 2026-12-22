@@ -27,6 +27,8 @@ export type ContinuousTake =
     };
 
 export interface ContinuousHooks {
+  /** Accepted; waiting for audio / mic permission. `stop()` cancels. */
+  onStarting(): void;
   /** Armed; recording begins at `startBeat` (a bar line). */
   onArmed(startBeat: number): void;
   /** The scheduled bar line was reached; recording is live. */
@@ -81,11 +83,10 @@ class ContinuousRecorder {
 
   async start(kind: "audio" | "midi", hooks: ContinuousHooks): Promise<void> {
     if (this.session) return;
-    if (kind === "audio" && !audioRecorder.beginContinuous()) {
+    if (!audioRecorder.beginContinuous()) {
       hooks.onError("Latency calibration is running. Try again when it finishes.");
       return;
     }
-    if (kind === "midi") audioRecorder.beginContinuous();
     const session: Session = {
       kind,
       hooks,
@@ -102,6 +103,7 @@ class ContinuousRecorder {
       chain: Promise.resolve(),
     };
     this.session = session;
+    hooks.onStarting();
 
     try {
       await audioEngine.ensureStarted();
@@ -161,11 +163,13 @@ class ContinuousRecorder {
     // Close the partial pass now (before any transport stop), rounded to the beat grid.
     session.offLoopStart?.();
     session.offLoopStart = null;
-    const elapsed = Tone.now() - pass.time;
-    const beats = Math.min(
-      session.loopLen - pass.beat,
-      Math.round(secondsToBeats(elapsed, session.bpm))
-    );
+    // immediate(), not now(): now() is ahead by the scheduling look-ahead.
+    const elapsed = secondsToBeats(Tone.immediate() - pass.time, session.bpm);
+    // Minimum length is judged before rounding: 0.6 beat is not a take.
+    const beats =
+      elapsed < MIN_TAKE_BEATS
+        ? 0
+        : Math.min(session.loopLen - pass.beat, Math.round(elapsed));
     this.endPass(session, pass, beats, false);
     session.pass = null;
     try {
@@ -179,7 +183,7 @@ class ContinuousRecorder {
     if (this.session !== session || session.pass) return;
     session.startEventId = null;
     session.pass = { time, beat: startBeat };
-    if (session.kind === "midi") synthManager.startCapture(startBeat);
+    if (session.kind === "midi") synthManager.startCapture(startBeat, time);
     session.offLoopStart = audioEngine.onLoopStart((t) => this.wrap(session, t));
     session.hooks.onStarted();
   }
@@ -191,7 +195,7 @@ class ContinuousRecorder {
     if (Math.abs(time - pass.time) < 0.01) return;
     const beats = session.loopLen - pass.beat;
     session.pass = { time, beat: 0 };
-    this.endPass(session, pass, beats, true);
+    this.endPass(session, pass, beats, true, time);
   }
 
   /** Turn one pass into a take (queued so takes are delivered in order). */
@@ -199,11 +203,16 @@ class ContinuousRecorder {
     session: Session,
     pass: Pass,
     durationBeats: number,
-    continuing: boolean
+    continuing: boolean,
+    nextPassTime = 0
   ): void {
     if (session.kind === "midi") {
       // MIDI notes are only in memory: always roll the capture, then filter.
-      const r = synthManager.rollCapture(durationBeats, continuing ? 0 : null);
+      const r = synthManager.rollCapture(
+        durationBeats,
+        continuing ? 0 : null,
+        nextPassTime
+      );
       if (durationBeats < MIN_TAKE_BEATS || r.midiNotes.length === 0) return;
       const take: ContinuousTake = {
         kind: "midi",

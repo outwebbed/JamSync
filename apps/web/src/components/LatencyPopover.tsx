@@ -15,7 +15,11 @@ export function LatencyPopover() {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const recordingBusy = useLocalStore(
-    (s) => s.isRecording || s.armedStartBeat !== null || s.countInBeat !== null
+    (s) =>
+      s.recordStarting ||
+      s.isRecording ||
+      s.armedStartBeat !== null ||
+      s.countInBeat !== null
   );
 
   const nudge = (delta: number) => {

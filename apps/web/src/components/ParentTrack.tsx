@@ -30,6 +30,7 @@ interface ParentTrackProps {
   onCommitMoveClip: (clipId: string, newStartBeat: number) => void;
   onDeleteClip: (clipId: string) => void;
   onToggleMuteClip?: (clipId: string, muted: boolean) => void;
+  onSetClipsMuted?: (changes: Record<string, boolean>) => void;
   onAddSampleMidiClip?: (subtrackId: string) => void;
 }
 
@@ -49,6 +50,7 @@ export function ParentTrack({
   onCommitMoveClip,
   onDeleteClip,
   onToggleMuteClip,
+  onSetClipsMuted,
   onAddSampleMidiClip,
 }: ParentTrackProps) {
   const localMixer = useLocalStore((s) => s.localMixerOverrides[track.id]);
@@ -250,6 +252,7 @@ export function ParentTrack({
               onCommitMoveClip={onCommitMoveClip}
               onDeleteClip={onDeleteClip}
               onToggleMuteClip={onToggleMuteClip}
+              onSetClipsMuted={onSetClipsMuted}
               onAddSampleMidiClip={onAddSampleMidiClip}
             />
           ))}

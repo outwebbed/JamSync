@@ -34,6 +34,7 @@ interface ScheduledClipEntry {
   synth?: Tone.PolySynth;
   muteGain?: Tone.Gain;
   transportEventId?: number;
+  clip: Clip;
 }
 
 interface PendingSwap {
@@ -87,6 +88,9 @@ class AudioEngine {
   /** Clips muted mid-pass whose removal waits for the same boundary as their replacement. */
   private deferredMutes = new Map<string, number>();
   private latestClips = new Map<string, Clip>();
+  private allClips: Clip[] = [];
+  /** Decoded audio by URL; null while loading. Players are only built from these. */
+  private buffers = new Map<string, AudioBuffer | null>();
   private pendingListener: PendingChangeListener | null = null;
   private partnerMute: {
     mode: PartnerMuteMode;
@@ -125,7 +129,12 @@ class AudioEngine {
     const { mode, currentUserId, baselineClipIds } = this.partnerMute;
 
     if (mode !== "off" && currentUserId) {
-      for (const clip of this.latestClips.values()) {
+      // Include outgoing takes still playing while their replacement loads.
+      const audible = new Map(
+        Array.from(this.scheduledClips.values(), (e) => [e.clipId, e.clip])
+      );
+      for (const [id, clip] of this.latestClips) audible.set(id, clip);
+      for (const clip of audible.values()) {
         if (isClipMutedByPartnerMode(clip, currentUserId, mode, baselineClipIds)) {
           nextMuted.add(clip.id);
         }
@@ -424,6 +433,11 @@ class AudioEngine {
    * Boundary-Safe Rescheduling (Invariant 3).
    */
   syncClips(allClips: Clip[]): void {
+    this.allClips = allClips;
+    const urls = new Set(allClips.map((c) => c.audioUrl));
+    for (const url of Array.from(this.buffers.keys())) {
+      if (!urls.has(url)) this.buffers.delete(url);
+    }
     // Muted clips (older passes of a continuous recording) are simply not scheduled.
     const clips = allClips.filter((c) => !c.muted);
     const incomingMap = new Map<string, Clip>();
@@ -466,7 +480,6 @@ class AudioEngine {
     const currentBeat = this.getCurrentBeat();
 
     // 2. Schedule new or changed clips with boundary safety
-    let anyQueued = false;
     for (const clip of clips) {
       const sig = clipSignature(clip);
       const existing = this.scheduledClips.get(clip.id);
@@ -478,6 +491,10 @@ class AudioEngine {
       if (pending && clipSignature(pending.clip) === sig) {
         continue; // Already queued identically for next loop
       }
+
+      // Not playable yet (still fetching / decoding): whatever is scheduled
+      // for this clip stays; loading re-runs this sync.
+      if (!this.ensureLoaded(clip)) continue;
 
       const aheadOfPlayhead = clip.startBeat > currentBeat + 0.08;
 
@@ -491,14 +508,56 @@ class AudioEngine {
         // Do NOT glitch/jump mid-clip. Flag pendingNextLoop and swap cleanly
         // right before the loop wraps to beat 0.
         this.queueClipForNextLoop(clip);
-        anyQueued = true;
       }
     }
 
     for (const clipId of newlyMuted) {
-      if (playing && anyQueued) this.deferMute(clipId);
-      else this.disposeScheduledClip(clipId);
+      const old = this.scheduledClips.get(clipId)?.clip;
+      if (!old) continue;
+      // The takes replacing this one: audible, same lane, overlapping it.
+      const next = clips.filter(
+        (c) =>
+          c.ownerId === old.ownerId &&
+          c.subtrackId === old.subtrackId &&
+          c.startBeat < old.startBeat + old.durationBeats &&
+          old.startBeat < c.startBeat + c.durationBeats
+      );
+      // Keep playing the outgoing take until its replacement can be heard.
+      if (next.some((c) => !this.ensureLoaded(c))) continue;
+      if (
+        playing &&
+        (this.deferredMutes.has(clipId) ||
+          next.some((c) => this.pendingSwaps.has(c.id)))
+      ) {
+        this.deferMute(clipId);
+      } else {
+        this.cancelDeferredMute(clipId);
+        this.disposeScheduledClip(clipId);
+      }
     }
+  }
+
+  /** True once the clip can be played; otherwise starts loading its audio. */
+  private ensureLoaded(clip: Clip): boolean {
+    if (clip.type !== "audio") return true;
+    const url = clip.audioUrl;
+    if (!url) return false;
+    if (this.buffers.get(url)) return true;
+    if (!this.buffers.has(url)) {
+      this.buffers.set(url, null);
+      Tone.ToneAudioBuffer.load(resolveAudioUrl(url)).then(
+        (buffer) => {
+          if (!this.buffers.has(url)) return; // clip gone meanwhile
+          this.buffers.set(url, buffer);
+          this.syncClips(this.allClips);
+        },
+        (err) => {
+          this.buffers.delete(url); // retried on the next sync
+          console.warn("JamSync: could not load take audio", err);
+        }
+      );
+    }
+    return false;
   }
 
   private deferMute(clipId: string): void {
@@ -550,7 +609,7 @@ class AudioEngine {
       this.pendingListener?.(clip.id, false);
 
       const latest = this.latestClips.get(clip.id) ?? currentPending?.clip;
-      if (latest) {
+      if (latest && this.ensureLoaded(latest)) {
         this.disposeScheduledClip(clip.id);
         this.scheduleClipNow(latest);
       }
@@ -579,8 +638,8 @@ class AudioEngine {
       this.pendingListener?.(clipId, false);
 
       const latest = this.latestClips.get(clipId) ?? pending.clip;
-      this.disposeScheduledClip(clipId);
-      if (latest) {
+      if (latest && this.ensureLoaded(latest)) {
+        this.disposeScheduledClip(clipId);
         this.scheduleClipNow(latest);
       }
     }
@@ -643,15 +702,17 @@ class AudioEngine {
         part,
         synth,
         muteGain,
+        clip,
       });
       return;
     }
 
     // Audio clip scheduling
-    if (clip.type === "audio" && clip.audioUrl) {
+    const buffer = clip.audioUrl ? this.buffers.get(clip.audioUrl) : null;
+    if (clip.type === "audio" && buffer) {
       const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
       const player = new Tone.Player({
-        url: resolveAudioUrl(clip.audioUrl),
+        url: buffer,
         autostart: false,
         fadeIn: 0.008,
         fadeOut: 0.01,
@@ -688,6 +749,7 @@ class AudioEngine {
         player,
         muteGain,
         transportEventId,
+        clip,
       });
     }
   }
@@ -728,6 +790,8 @@ class AudioEngine {
   }
 
   disposeAll(): void {
+    this.allClips = [];
+    this.buffers.clear();
     this.stop();
     for (const clipId of Array.from(this.scheduledClips.keys())) {
       this.disposeScheduledClip(clipId);

@@ -69,6 +69,8 @@ export default function App() {
     addSubtrack,
     addClip,
     setClipMuted,
+    setClipsMuted,
+    setClipAudioUrl,
     moveClip,
     deleteClip,
     updateAwareness,
@@ -89,6 +91,7 @@ export default function App() {
   const setCountInBeat = useLocalStore((s) => s.setCountInBeat);
   const recordMode = useLocalStore((s) => s.recordMode);
   const setArmedStartBeat = useLocalStore((s) => s.setArmedStartBeat);
+  const setRecordStarting = useLocalStore((s) => s.setRecordStarting);
   const armedSubtrackId = useLocalStore((s) => s.armedSubtrackId);
   const setArmedSubtrackId = useLocalStore((s) => s.setArmedSubtrackId);
   const showSynthKeyboard = useLocalStore((s) => s.showSynthKeyboard);
@@ -249,7 +252,13 @@ export default function App() {
   const handleAddSubtrack = useCallback(
     (trackId: string, type: "audio" | "midi") => {
       const createdId = addSubtrack(trackId, type);
-      if (createdId && trackId === userId) {
+      const s = useLocalStore.getState();
+      const busy =
+        s.recordStarting ||
+        s.isRecording ||
+        s.armedStartBeat !== null ||
+        s.countInBeat !== null;
+      if (createdId && trackId === userId && !busy) {
         setArmedSubtrackId(createdId);
       }
     },
@@ -323,6 +332,24 @@ export default function App() {
     [addClip, meta.loopBars, setIsRecording, setStatusMessage, userId]
   );
 
+  /**
+   * With a server, ALSO upload the take, in the background: the clip is already
+   * committed by hash, so a slow or failed upload never holds anything up.
+   */
+  const shareViaServer = useCallback(
+    (clipId: string, blob: Blob) => {
+      if (!HAS_SERVER) return;
+      uploadAudioBlob(clipId, blob).then(
+        (res) => setClipAudioUrl(clipId, res.url),
+        () =>
+          setStatusMessage(
+            "Server upload failed — take is shared peer-to-peer only."
+          )
+      );
+    },
+    [setClipAudioUrl, setStatusMessage]
+  );
+
   const finishAudioRecording = useCallback(
     async (subtrackId: string) => {
       if (recordTimerRef.current !== null) {
@@ -341,22 +368,11 @@ export default function App() {
 
         const clipId = createId("clip");
         // Content-address the take: stored locally (OPFS) and fetched by hash
-        // by peers. With a server configured it is ALSO uploaded as before;
-        // a failed upload only means peers get it P2P instead.
-        const uploadPromise = HAS_SERVER
-          ? uploadAudioBlob(clipId, take.blob).then(
-              (res) => res.url,
-              () => null
-            )
-          : Promise.resolve(null);
-        const [audioBuffer, audioHash, uploadedUrl] = await Promise.all([
+        // by peers.
+        const [audioBuffer, audioHash] = await Promise.all([
           decodeAudioBlob(take.blob),
           clipAudio.addLocal(take.blob),
-          uploadPromise,
         ]);
-        if (HAS_SERVER && !uploadedUrl) {
-          setStatusMessage("Server upload failed — take is shared peer-to-peer only.");
-        }
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
         const loopLen = totalLoopBeats(meta.loopBars);
@@ -378,18 +394,26 @@ export default function App() {
           startBeat: 0,
           durationBeats,
           type: "audio",
-          ...(uploadedUrl ? { audioUrl: uploadedUrl } : {}),
           audioHash,
           peaks,
         };
         addClip(newClip);
+        shareViaServer(clipId, take.blob);
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to save recorded audio";
         setStatusMessage(message);
       }
     },
-    [addClip, meta.bpm, meta.loopBars, setIsRecording, setStatusMessage, userId]
+    [
+      addClip,
+      meta.bpm,
+      meta.loopBars,
+      setIsRecording,
+      setStatusMessage,
+      shareViaServer,
+      userId,
+    ]
   );
 
   /** Continuous mode: the transport keeps looping; one take per loop pass. */
@@ -407,6 +431,7 @@ export default function App() {
         const clipId = createId("clip");
         const n = takeIds.length + 1;
         let clip: Clip;
+        let upload: Blob | null = null;
         if (take.kind === "midi") {
           clip = {
             id: clipId,
@@ -425,16 +450,8 @@ export default function App() {
             sampleRate: take.sampleRate,
           });
           buffer.copyToChannel(take.pcm, 0);
-          const uploadPromise = HAS_SERVER
-            ? uploadAudioBlob(clipId, blob).then(
-                (res) => res.url,
-                () => null
-              )
-            : Promise.resolve(null);
-          const [audioHash, uploadedUrl] = await Promise.all([
-            clipAudio.addLocal(blob),
-            uploadPromise,
-          ]);
+          const audioHash = await clipAudio.addLocal(blob);
+          upload = blob;
           clip = {
             id: clipId,
             subtrackId,
@@ -443,7 +460,6 @@ export default function App() {
             startBeat: take.startBeat,
             durationBeats: take.durationBeats,
             type: "audio",
-            ...(uploadedUrl ? { audioUrl: uploadedUrl } : {}),
             audioHash,
             peaks: extractWaveformPeaks(buffer, 128),
           };
@@ -452,10 +468,13 @@ export default function App() {
         // Newest pass is active; earlier passes of this recording are muted.
         addClip(clip, takeIds);
         takeIds.push(clipId);
+        if (upload) shareViaServer(clipId, upload);
       };
 
       await continuousRecorder.start(kind, {
+        onStarting: () => setRecordStarting(true),
         onArmed: (startBeat) => {
+          setRecordStarting(false);
           setArmedStartBeat(startBeat);
           setIsPlaying(true);
         },
@@ -473,6 +492,7 @@ export default function App() {
           }
         },
         onFinished: () => {
+          setRecordStarting(false);
           setArmedStartBeat(null);
           setIsRecording(false);
         },
@@ -485,8 +505,10 @@ export default function App() {
       setAudioUnlocked,
       setIsPlaying,
       setIsRecording,
+      setRecordStarting,
       setShowSynthKeyboard,
       setStatusMessage,
+      shareViaServer,
       userId,
     ]
   );
@@ -710,6 +732,7 @@ export default function App() {
               onCommitMoveClip={moveClip}
               onDeleteClip={deleteClip}
               onToggleMuteClip={setClipMuted}
+              onSetClipsMuted={setClipsMuted}
               onAddSampleMidiClip={handleAddSampleMidiClip}
             />
           );

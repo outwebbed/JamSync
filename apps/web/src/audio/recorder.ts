@@ -109,8 +109,15 @@ class AudioRecorderManager {
    * stopRecording(). Never touches leases held by other users.
    */
   async acquireStream(): Promise<MediaStream> {
+    const busy = "Latency calibration is running. Try again when it finishes.";
+    if (this.calibrating) throw new Error(busy);
     if (this.legacyRelease && this.stream?.active) return this.stream;
     const lease = await this.leaseStream();
+    if (this.calibrating) {
+      // Calibration started while the mic was opening.
+      lease.release();
+      throw new Error(busy);
+    }
     this.legacyRelease?.();
     this.legacyRelease = lease.release;
     return lease.stream;
@@ -317,7 +324,8 @@ export const audioRecorder = new AudioRecorderManager();
  */
 export async function uploadAudioBlob(
   clipId: string,
-  blob: Blob
+  blob: Blob,
+  timeoutMs = 20_000
 ): Promise<AudioUploadResponse> {
   const res = await fetch(serverHttpUrl(`/api/audio/${encodeURIComponent(clipId)}`), {
     method: "POST",
@@ -325,6 +333,7 @@ export async function uploadAudioBlob(
       "Content-Type": blob.type || "audio/webm;codecs=opus",
     },
     body: blob,
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!res.ok) {

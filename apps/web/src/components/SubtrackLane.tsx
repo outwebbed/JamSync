@@ -3,6 +3,7 @@ import { BEATS_PER_BAR, type Clip, type Subtrack } from "@jamsync/shared";
 import { CircleDot, Mic, Piano, Sparkles } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 import { ClipBlock, type RemoteDragInfo } from "./ClipBlock";
+import { TakeSelector } from "./TakeSelector";
 import { TRACK_HEADER_WIDTH_PX } from "./TimelineGrid";
 
 interface SubtrackLaneProps {
@@ -17,6 +18,7 @@ interface SubtrackLaneProps {
   onCommitMoveClip?: (clipId: string, newStartBeat: number) => void;
   onDeleteClip?: (clipId: string) => void;
   onToggleMuteClip?: (clipId: string, muted: boolean) => void;
+  onSetClipsMuted?: (changes: Record<string, boolean>) => void;
   onAddSampleMidiClip?: (subtrackId: string) => void;
 }
 
@@ -32,6 +34,7 @@ export function SubtrackLane({
   onCommitMoveClip,
   onDeleteClip,
   onToggleMuteClip,
+  onSetClipsMuted,
   onAddSampleMidiClip,
 }: SubtrackLaneProps) {
   const laneRef = useRef<HTMLDivElement | null>(null);
@@ -40,6 +43,7 @@ export function SubtrackLane({
   const isRecording = useLocalStore((s) => s.isRecording);
   const countInBeat = useLocalStore((s) => s.countInBeat);
   const armedStartBeat = useLocalStore((s) => s.armedStartBeat);
+  const recordStarting = useLocalStore((s) => s.recordStarting);
 
   const isArmed = isOwner && armedSubtrackId === subtrack.id;
   const isActivelyRecording =
@@ -78,7 +82,8 @@ export function SubtrackLane({
 
   const handleToggleArm = () => {
     if (!isOwner) return;
-    if (isRecording || countInBeat !== null || armedStartBeat !== null) return;
+    if (recordStarting || isRecording || countInBeat !== null || armedStartBeat !== null)
+      return;
     setArmedSubtrackId(isArmed ? null : subtrack.id);
   };
 
@@ -105,7 +110,17 @@ export function SubtrackLane({
               {subtrack.name}
             </div>
             <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-              {subtrack.type} • {clips.length} clip{clips.length === 1 ? "" : "s"}
+              {subtrack.type} •{" "}
+              {isOwner && clips.length > 0 && onSetClipsMuted && onDeleteClip ? (
+                <TakeSelector
+                  laneName={subtrack.name}
+                  clips={clips}
+                  onSetClipsMuted={onSetClipsMuted}
+                  onDelete={onDeleteClip}
+                />
+              ) : (
+                `${clips.length} clip${clips.length === 1 ? "" : "s"}`
+              )}
             </div>
           </div>
         </div>

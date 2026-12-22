@@ -20,6 +20,14 @@ export function TimelineGrid({
   const playheadRef = useRef<HTMLDivElement | null>(null);
   const rulerRef = useRef<HTMLDivElement | null>(null);
   const armedStartBeat = useLocalStore((s) => s.armedStartBeat);
+  // Seeking mid-recording would misplace the take being captured.
+  const seekLocked = useLocalStore(
+    (s) =>
+      s.recordStarting ||
+      s.armedStartBeat !== null ||
+      s.isRecording ||
+      s.countInBeat !== null
+  );
 
   // Smooth 60fps requestAnimationFrame playhead sweep (zero React re-renders!)
   useEffect(() => {
@@ -38,7 +46,7 @@ export function TimelineGrid({
   }, [totalBeats]);
 
   const handleRulerClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!rulerRef.current) return;
+    if (seekLocked || !rulerRef.current) return;
     const rect = rulerRef.current.getBoundingClientRect();
     const ratio = Math.min(
       1,
@@ -67,8 +75,16 @@ export function TimelineGrid({
           <div
             ref={rulerRef}
             onClick={handleRulerClick}
-            title="Click ruler to seek local playhead"
-            className="relative flex-1 h-9 select-none cursor-pointer flex"
+            data-testid="ruler"
+            aria-disabled={seekLocked}
+            title={
+              seekLocked
+                ? "Seeking is disabled while recording"
+                : "Click ruler to seek local playhead"
+            }
+            className={`relative flex-1 h-9 select-none flex ${
+              seekLocked ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+            }`}
           >
             {bars.map((barIdx) => (
               <div

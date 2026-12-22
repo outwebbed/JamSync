@@ -274,7 +274,8 @@ export function useSession({
     client.doc.transact(() => {
       for (const id of muteClipIds) {
         const prev = client.clipsMap.get(id);
-        if (prev && prev.ownerId === clip.ownerId) {
+        // Already-muted passes are left alone: no rewrite, no traffic.
+        if (prev && prev.ownerId === clip.ownerId && !prev.muted) {
           client.clipsMap.set(id, { ...prev, muted: true });
         }
       }
@@ -296,6 +297,36 @@ export function useSession({
       if (!client || !existing || existing.ownerId !== userId) return;
       client.doc.transact(() => {
         client.clipsMap.set(clipId, { ...existing, muted });
+      });
+    },
+    [userId]
+  );
+
+  /** Mute/unmute several own takes at once; only changed clips are written. */
+  const setClipsMuted = useCallback(
+    (changes: Record<string, boolean>) => {
+      const client = clientRef.current;
+      if (!client) return;
+      client.doc.transact(() => {
+        for (const [id, muted] of Object.entries(changes)) {
+          const existing = client.clipsMap.get(id);
+          if (!existing || existing.ownerId !== userId) continue;
+          if (Boolean(existing.muted) === muted) continue;
+          client.clipsMap.set(id, { ...existing, muted });
+        }
+      });
+    },
+    [userId]
+  );
+
+  /** Attach the server copy of a take once its upload finishes. */
+  const setClipAudioUrl = useCallback(
+    (clipId: string, audioUrl: string) => {
+      const client = clientRef.current;
+      const existing = client?.clipsMap.get(clipId);
+      if (!client || !existing || existing.ownerId !== userId) return;
+      client.doc.transact(() => {
+        client.clipsMap.set(clipId, { ...existing, audioUrl });
       });
     },
     [userId]
@@ -367,6 +398,8 @@ export function useSession({
     addSubtrack,
     addClip,
     setClipMuted,
+    setClipsMuted,
+    setClipAudioUrl,
     moveClip,
     deleteClip,
     updateAwareness,

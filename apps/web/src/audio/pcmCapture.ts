@@ -23,19 +23,26 @@ class JamsyncPcmTap extends AudioWorkletProcessor {
 registerProcessor("jamsync-pcm-tap", JamsyncPcmTap);
 `;
 
-let moduleLoaded = false;
+// One registration per AudioContext; overlapping startups share the promise.
+const modules = new WeakMap<object, Promise<void>>();
 
-async function ensureModule(): Promise<void> {
-  if (moduleLoaded) return;
-  const url = URL.createObjectURL(
-    new Blob([WORKLET_SRC], { type: "application/javascript" })
-  );
-  try {
-    await Tone.getContext().addAudioWorkletModule(url);
-    moduleLoaded = true;
-  } finally {
-    URL.revokeObjectURL(url);
+function ensureModule(): Promise<void> {
+  const ctx = Tone.getContext();
+  let loading = modules.get(ctx);
+  if (!loading) {
+    const url = URL.createObjectURL(
+      new Blob([WORKLET_SRC], { type: "application/javascript" })
+    );
+    loading = ctx
+      .addAudioWorkletModule(url)
+      .catch((err) => {
+        modules.delete(ctx); // allow a retry
+        throw err;
+      })
+      .finally(() => URL.revokeObjectURL(url));
+    modules.set(ctx, loading);
   }
+  return loading;
 }
 
 interface Chunk {

@@ -75,6 +75,7 @@ export function TransportBar({
   const recordMode = useLocalStore((s) => s.recordMode);
   const setRecordMode = useLocalStore((s) => s.setRecordMode);
   const armedStartBeat = useLocalStore((s) => s.armedStartBeat);
+  const recordStarting = useLocalStore((s) => s.recordStarting);
   const metronomeEnabled = useLocalStore((s) => s.metronomeEnabled);
   const setMetronomeEnabled = useLocalStore((s) => s.setMetronomeEnabled);
   const snapBeats = useLocalStore((s) => s.snapBeats);
@@ -86,7 +87,8 @@ export function TransportBar({
   const [copiedLink, setCopiedLink] = useState(false);
   const [armedLeft, setArmedLeft] = useState(0);
   const versionDialogRef = useRef<HTMLDialogElement>(null);
-  const recordBusy = isRecording || countInBeat !== null || armedStartBeat !== null;
+  const recordBusy =
+    recordStarting || isRecording || countInBeat !== null || armedStartBeat !== null;
 
   // Armed countdown: whole beats left until the bar line recording starts on.
   useEffect(() => {
@@ -266,7 +268,9 @@ export function TransportBar({
           >
             <Circle className="h-3.5 w-3.5 fill-current" />
             <span>
-              {countInBeat !== null
+              {recordStarting
+                ? "Starting…"
+                : countInBeat !== null
                 ? `Count ${countInBeat}/4`
                 : armedStartBeat !== null
                   ? `Armed ${armedLeft}`
