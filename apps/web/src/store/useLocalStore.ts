@@ -1,5 +1,8 @@
 import { create } from "zustand";
 import type { PartnerMuteMode } from "@jamsync/shared";
+import { readPref, writePref } from "../prefs";
+
+export type RecordMode = "continuous" | "countin";
 
 export interface LocalMixerOverride {
   volume?: number;
@@ -13,6 +16,9 @@ interface LocalState {
   metronomeEnabled: boolean;
   isRecording: boolean;
   countInBeat: number | null; // 1..4 during count-in
+  recordMode: RecordMode;
+  armedStartBeat: number | null; // continuous mode: armed, waiting for this bar line
+  recordStarting: boolean; // continuous mode: waiting for audio / mic permission
   armedSubtrackId: string | null;
   snapBeats: 0.5 | 1;
   showSynthKeyboard: boolean;
@@ -31,6 +37,9 @@ interface LocalState {
   setMetronomeEnabled: (enabled: boolean) => void;
   setIsRecording: (recording: boolean) => void;
   setCountInBeat: (beat: number | null) => void;
+  setRecordMode: (mode: RecordMode) => void;
+  setArmedStartBeat: (beat: number | null) => void;
+  setRecordStarting: (starting: boolean) => void;
   setArmedSubtrackId: (subtrackId: string | null) => void;
   setSnapBeats: (snap: 0.5 | 1) => void;
   setShowSynthKeyboard: (show: boolean) => void;
@@ -57,6 +66,9 @@ export const useLocalStore = create<LocalState>((set) => ({
   metronomeEnabled: true,
   isRecording: false,
   countInBeat: null,
+  recordMode: readPref("jamsync_record_mode") === "countin" ? "countin" : "continuous",
+  armedStartBeat: null,
+  recordStarting: false,
   armedSubtrackId: null,
   snapBeats: 0.5,
   showSynthKeyboard: false,
@@ -75,6 +87,12 @@ export const useLocalStore = create<LocalState>((set) => ({
   setMetronomeEnabled: (metronomeEnabled) => set({ metronomeEnabled }),
   setIsRecording: (isRecording) => set({ isRecording }),
   setCountInBeat: (countInBeat) => set({ countInBeat }),
+  setRecordMode: (recordMode) => {
+    writePref("jamsync_record_mode", recordMode);
+    set({ recordMode });
+  },
+  setArmedStartBeat: (armedStartBeat) => set({ armedStartBeat }),
+  setRecordStarting: (recordStarting) => set({ recordStarting }),
   setArmedSubtrackId: (armedSubtrackId) => set({ armedSubtrackId }),
   setSnapBeats: (snapBeats) => set({ snapBeats }),
   setShowSynthKeyboard: (showSynthKeyboard) => set({ showSynthKeyboard }),

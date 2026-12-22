@@ -12,9 +12,11 @@ import {
 import { AlertCircle, X } from "lucide-react";
 import { audioEngine } from "./audio/engine";
 import { clipAudio } from "./audio/clipAudio";
+import { continuousRecorder, type ContinuousTake } from "./audio/continuousRecord";
 import { HAS_SERVER } from "./config";
 import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
+import { encodeWavMono } from "./audio/wav";
 import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
 import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
@@ -66,6 +68,9 @@ export default function App() {
     toggleTrackExpanded,
     addSubtrack,
     addClip,
+    setClipMuted,
+    setClipsMuted,
+    setClipAudioUrl,
     moveClip,
     deleteClip,
     updateAwareness,
@@ -84,6 +89,9 @@ export default function App() {
   const setIsRecording = useLocalStore((s) => s.setIsRecording);
   const countInBeat = useLocalStore((s) => s.countInBeat);
   const setCountInBeat = useLocalStore((s) => s.setCountInBeat);
+  const recordMode = useLocalStore((s) => s.recordMode);
+  const setArmedStartBeat = useLocalStore((s) => s.setArmedStartBeat);
+  const setRecordStarting = useLocalStore((s) => s.setRecordStarting);
   const armedSubtrackId = useLocalStore((s) => s.armedSubtrackId);
   const setArmedSubtrackId = useLocalStore((s) => s.setArmedSubtrackId);
   const showSynthKeyboard = useLocalStore((s) => s.showSynthKeyboard);
@@ -164,6 +172,7 @@ export default function App() {
       synthManager.setInputLevelCallback(null);
       audioRecorder.setInputLevelCallback(null);
       audioRecorder.cancel();
+      continuousRecorder.abort();
     };
   }, [joined, setRecordingInputLevel, updateAwareness]);
 
@@ -212,6 +221,7 @@ export default function App() {
 
   const handleTogglePlay = useCallback(async () => {
     if (isPlaying) {
+      void continuousRecorder.stop(); // pausing ends a continuous recording
       audioEngine.pause();
       setIsPlaying(false);
     } else {
@@ -227,7 +237,11 @@ export default function App() {
       window.clearTimeout(recordTimerRef.current);
       recordTimerRef.current = null;
     }
+    // Count-in / MediaRecorder cancel. Only drops the count-in mic lease; a
+    // continuous session keeps its own lease until its final take is captured.
     audioRecorder.cancel();
+    // Closes the partial pass synchronously, before the transport resets.
+    void continuousRecorder.stop();
     activeRecordingTypeRef.current = null;
     setCountInBeat(null);
     setIsRecording(false);
@@ -238,7 +252,13 @@ export default function App() {
   const handleAddSubtrack = useCallback(
     (trackId: string, type: "audio" | "midi") => {
       const createdId = addSubtrack(trackId, type);
-      if (createdId && trackId === userId) {
+      const s = useLocalStore.getState();
+      const busy =
+        s.recordStarting ||
+        s.isRecording ||
+        s.armedStartBeat !== null ||
+        s.countInBeat !== null;
+      if (createdId && trackId === userId && !busy) {
         setArmedSubtrackId(createdId);
       }
     },
@@ -312,6 +332,24 @@ export default function App() {
     [addClip, meta.loopBars, setIsRecording, setStatusMessage, userId]
   );
 
+  /**
+   * With a server, ALSO upload the take, in the background: the clip is already
+   * committed by hash, so a slow or failed upload never holds anything up.
+   */
+  const shareViaServer = useCallback(
+    (clipId: string, blob: Blob) => {
+      if (!HAS_SERVER) return;
+      uploadAudioBlob(clipId, blob).then(
+        (res) => setClipAudioUrl(clipId, res.url),
+        () =>
+          setStatusMessage(
+            "Server upload failed — take is shared peer-to-peer only."
+          )
+      );
+    },
+    [setClipAudioUrl, setStatusMessage]
+  );
+
   const finishAudioRecording = useCallback(
     async (subtrackId: string) => {
       if (recordTimerRef.current !== null) {
@@ -330,22 +368,11 @@ export default function App() {
 
         const clipId = createId("clip");
         // Content-address the take: stored locally (OPFS) and fetched by hash
-        // by peers. With a server configured it is ALSO uploaded as before;
-        // a failed upload only means peers get it P2P instead.
-        const uploadPromise = HAS_SERVER
-          ? uploadAudioBlob(clipId, take.blob).then(
-              (res) => res.url,
-              () => null
-            )
-          : Promise.resolve(null);
-        const [audioBuffer, audioHash, uploadedUrl] = await Promise.all([
+        // by peers.
+        const [audioBuffer, audioHash] = await Promise.all([
           decodeAudioBlob(take.blob),
           clipAudio.addLocal(take.blob),
-          uploadPromise,
         ]);
-        if (HAS_SERVER && !uploadedUrl) {
-          setStatusMessage("Server upload failed — take is shared peer-to-peer only.");
-        }
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
         const loopLen = totalLoopBeats(meta.loopBars);
@@ -367,21 +394,138 @@ export default function App() {
           startBeat: 0,
           durationBeats,
           type: "audio",
-          ...(uploadedUrl ? { audioUrl: uploadedUrl } : {}),
           audioHash,
           peaks,
         };
         addClip(newClip);
+        shareViaServer(clipId, take.blob);
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to save recorded audio";
         setStatusMessage(message);
       }
     },
-    [addClip, meta.bpm, meta.loopBars, setIsRecording, setStatusMessage, userId]
+    [
+      addClip,
+      meta.bpm,
+      meta.loopBars,
+      setIsRecording,
+      setStatusMessage,
+      shareViaServer,
+      userId,
+    ]
+  );
+
+  /** Continuous mode: the transport keeps looping; one take per loop pass. */
+  const handleContinuousRecord = useCallback(
+    async (subtrackId: string, kind: "audio" | "midi") => {
+      if (continuousRecorder.phase !== "idle") {
+        await continuousRecorder.stop();
+        return;
+      }
+      if (kind === "midi") setShowSynthKeyboard(true);
+      setAudioUnlocked(true);
+
+      const takeIds: string[] = [];
+      const saveTake = async (take: ContinuousTake, signal: AbortSignal) => {
+        const clipId = createId("clip");
+        const n = takeIds.length + 1;
+        let clip: Clip;
+        let upload: Blob | null = null;
+        if (take.kind === "midi") {
+          clip = {
+            id: clipId,
+            subtrackId,
+            ownerId: userId,
+            name: `Synth Take ${n} (${take.midiNotes.length} notes)`,
+            startBeat: take.startBeat,
+            durationBeats: take.durationBeats,
+            type: "midi",
+            midiNotes: take.midiNotes,
+          };
+        } else {
+          const blob = encodeWavMono(take.pcm, take.sampleRate);
+          const buffer = new AudioBuffer({
+            length: take.pcm.length,
+            sampleRate: take.sampleRate,
+          });
+          buffer.copyToChannel(take.pcm, 0);
+          const audioHash = await clipAudio.addLocal(blob);
+          upload = blob;
+          clip = {
+            id: clipId,
+            subtrackId,
+            ownerId: userId,
+            name: `Take ${n}`,
+            startBeat: take.startBeat,
+            durationBeats: take.durationBeats,
+            type: "audio",
+            audioHash,
+            peaks: extractWaveformPeaks(buffer, 128),
+          };
+        }
+        if (signal.aborted) return; // unmounted / room changed meanwhile
+        // Newest pass is active; earlier passes of this recording are muted.
+        addClip(clip, takeIds);
+        takeIds.push(clipId);
+        if (upload) shareViaServer(clipId, upload);
+      };
+
+      await continuousRecorder.start(kind, {
+        onStarting: () => setRecordStarting(true),
+        onArmed: (startBeat) => {
+          setRecordStarting(false);
+          setArmedStartBeat(startBeat);
+          setIsPlaying(true);
+        },
+        onStarted: () => {
+          setArmedStartBeat(null);
+          setIsRecording(true);
+        },
+        onTake: async (take, signal) => {
+          try {
+            await saveTake(take, signal);
+          } catch (err) {
+            setStatusMessage(
+              err instanceof Error ? err.message : "Failed to save take"
+            );
+          }
+        },
+        onFinished: () => {
+          setRecordStarting(false);
+          setArmedStartBeat(null);
+          setIsRecording(false);
+        },
+        onError: setStatusMessage,
+      });
+    },
+    [
+      addClip,
+      setArmedStartBeat,
+      setAudioUnlocked,
+      setIsPlaying,
+      setIsRecording,
+      setRecordStarting,
+      setShowSynthKeyboard,
+      setStatusMessage,
+      shareViaServer,
+      userId,
+    ]
   );
 
   const handleToggleRecord = useCallback(async () => {
+    // A live continuous session can always be stopped, even if the lane was
+    // disarmed meanwhile.
+    if (continuousRecorder.phase !== "idle") {
+      await continuousRecorder.stop();
+      return;
+    }
+    if (countInBeat !== null) {
+      countInCancelRef.current = true;
+      audioRecorder.cancel();
+      setCountInBeat(null);
+      return;
+    }
     const armedSub = subtracks.find(
       (s) => s.id === armedSubtrackId && s.parentId === userId
     );
@@ -389,10 +533,8 @@ export default function App() {
 
     setStatusMessage(null);
 
-    if (countInBeat !== null) {
-      countInCancelRef.current = true;
-      audioRecorder.cancel();
-      setCountInBeat(null);
+    if (recordMode === "continuous") {
+      await handleContinuousRecord(armedSub.id, armedSub.type);
       return;
     }
 
@@ -469,9 +611,11 @@ export default function App() {
     countInBeat,
     finishAudioRecording,
     finishMidiRecording,
+    handleContinuousRecord,
     isRecording,
     meta.bpm,
     meta.loopBars,
+    recordMode,
     setAudioUnlocked,
     setCountInBeat,
     setIsPlaying,
@@ -587,6 +731,8 @@ export default function App() {
               onDragPreview={handleDragPreview}
               onCommitMoveClip={moveClip}
               onDeleteClip={deleteClip}
+              onToggleMuteClip={setClipMuted}
+              onSetClipsMuted={setClipsMuted}
               onAddSampleMidiClip={handleAddSampleMidiClip}
             />
           );
