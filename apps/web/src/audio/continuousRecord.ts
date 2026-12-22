@@ -90,9 +90,10 @@ class ContinuousRecorder {
     const session: Session = {
       kind,
       hooks,
-      bpm: audioEngine.getBpm(),
-      loopLen: totalLoopBeats(audioEngine.getLoopBars()),
-      compSec: kind === "audio" ? getCompensationSec() : 0,
+      // Set just before the start beat is scheduled.
+      bpm: 0,
+      loopLen: 0,
+      compSec: 0,
       capture: null,
       releaseMic: null,
       abortCtl: new AbortController(),
@@ -107,6 +108,8 @@ class ContinuousRecorder {
 
     try {
       await audioEngine.ensureStarted();
+      // Cancelled while audio was starting: don't go on to prompt for the mic.
+      if (this.session !== session) return;
       if (kind === "audio") {
         const lease = await audioRecorder.leaseStream();
         session.releaseMic = lease.release;
@@ -123,24 +126,30 @@ class ContinuousRecorder {
         return;
       }
 
+      // Read these only now: the permission prompt can outlast a peer's tempo or
+      // loop change, and a suspended context reports no output latency.
+      session.bpm = audioEngine.getBpm();
+      session.loopLen = totalLoopBeats(audioEngine.getLoopBars());
+      session.compSec = kind === "audio" ? getCompensationSec() : 0;
+
       // Never restart a running transport; only start one that is not playing.
-      let startBeat: number;
-      if (audioEngine.isPlaying()) {
-        startBeat = audioEngine.getNextBarBeat();
-      } else {
-        startBeat = 0;
-      }
+      const playing = audioEngine.isPlaying();
+      const startBeat = playing ? audioEngine.getNextBarBeat() : 0;
       session.startEventId = audioEngine.scheduleOnceAtBeat(startBeat, (time) =>
         this.begin(session, startBeat, time)
       );
-      if (!audioEngine.isPlaying()) {
-        await audioEngine.startFromBeginning(0.15);
-      }
+      // Armed before the transport starts, so onArmed can never follow a
+      // cancel or onStarted.
       session.hooks.onArmed(startBeat);
+      // Synchronous here: ensureStarted() was already awaited above.
+      if (!playing) void audioEngine.startFromBeginning(0.15);
     } catch (err) {
-      session.hooks.onError(
-        err instanceof Error ? err.message : "Could not start recording"
-      );
+      // A cancelled session (e.g. permission denied afterwards) stays quiet.
+      if (this.session === session) {
+        session.hooks.onError(
+          err instanceof Error ? err.message : "Could not start recording"
+        );
+      }
       this.teardown(session);
     }
   }

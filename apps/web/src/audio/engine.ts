@@ -59,7 +59,10 @@ function clipSignature(clip: Clip): string {
         )
         .join("|")
     : "";
-  return `${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${clip.audioUrl ?? ""}|${midiKey}`;
+  // The hash identifies the audio itself: gaining a server URL, or switching
+  // between it and a local blob: URL, is not a change to the clip.
+  const audioKey = clip.audioHash ?? clip.audioUrl ?? "";
+  return `${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${audioKey}|${midiKey}`;
 }
 
 /**
@@ -307,11 +310,18 @@ class AudioEngine {
    * Start the transport from beat 0 `leadSec` from now (used when recording is
    * armed while stopped, so events scheduled at beat 0 are not missed).
    */
-  async startFromBeginning(leadSec: number): Promise<void> {
-    await this.ensureStarted();
-    const transport = Tone.getTransport();
-    transport.seconds = 0;
-    transport.start(`+${leadSec}`);
+  startFromBeginning(leadSec: number): void | Promise<void> {
+    // Starts synchronously once audio is up, so a caller that already awaited
+    // ensureStarted() has no gap in which its state could change.
+    const go = () => {
+      const transport = Tone.getTransport();
+      transport.seconds = 0;
+      transport.start(`+${leadSec}`);
+    };
+    if (!this.started || Tone.getContext().state !== "running") {
+      return this.ensureStarted().then(go);
+    }
+    go();
   }
 
   /**

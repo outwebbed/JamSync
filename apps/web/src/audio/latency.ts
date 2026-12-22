@@ -28,8 +28,15 @@ export function setLatencyOffsetMs(ms: number): number {
 
 /** What the browser reports: input buffering (base) + output device latency. */
 export function getReportedLatencySec(): number {
-  const ctx = Tone.getContext().rawContext as AudioContext;
-  return (ctx.baseLatency ?? 0) + (ctx.outputLatency ?? 0);
+  // Tone's rawContext is a standardized-audio-context wrapper, which has no
+  // outputLatency: that has to be read from the native context it wraps.
+  const ctx = Tone.getContext().rawContext as unknown as {
+    baseLatency?: number;
+    outputLatency?: number;
+    _nativeAudioContext?: { outputLatency?: number };
+  };
+  const output = ctx.outputLatency ?? ctx._nativeAudioContext?.outputLatency;
+  return (ctx.baseLatency ?? 0) + (output ?? 0);
 }
 
 /** Total shift applied when placing a recorded take on the grid. */

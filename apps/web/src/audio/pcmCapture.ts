@@ -57,6 +57,7 @@ interface Chunk {
 export class PcmCapture {
   readonly sampleRate: number;
   private chunks: Chunk[] = [];
+  private disposed = false;
   private node: AudioWorkletNode;
   private source: MediaStreamAudioSourceNode;
   private sink: GainNode;
@@ -93,10 +94,14 @@ export class PcmCapture {
     return last ? last.frame + last.data.length : 0;
   }
 
-  /** Resolves once frames up to `frame` arrived (or after `timeoutMs`). */
+  /** Resolves once frames up to `frame` arrived, on dispose, or after `timeoutMs`. */
   async waitForFrame(frame: number, timeoutMs = 2500): Promise<void> {
     const deadline = performance.now() + timeoutMs;
-    while (this.latestFrame() < frame && performance.now() < deadline) {
+    while (
+      !this.disposed &&
+      this.latestFrame() < frame &&
+      performance.now() < deadline
+    ) {
       await new Promise((r) => setTimeout(r, 20));
     }
   }
@@ -121,6 +126,7 @@ export class PcmCapture {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.node.port.onmessage = null;
     try {
       this.source.disconnect();
