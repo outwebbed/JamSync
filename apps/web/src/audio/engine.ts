@@ -333,6 +333,7 @@ class AudioEngine {
     maxWaitMs = AUDIO_BUFFER_WAIT_TIMEOUT_MS
   ): Promise<boolean> {
     const deadline = Date.now() + maxWaitMs;
+    const attemptedUrls = new Set<string>();
     while (true) {
       if (requestId !== this.playRequestId) return false;
       const mutedOwners = this.getEffectivelyMutedOwners();
@@ -341,12 +342,14 @@ class AudioEngine {
         if (
           clip.type !== "audio" ||
           !clip.audioUrl ||
+          attemptedUrls.has(clip.audioUrl) ||
           this.isClipMuted(clip.id) ||
           mutedOwners.has(clip.ownerId)
         ) {
           continue;
         }
         if (!this.ensureLoaded(clip)) {
+          attemptedUrls.add(clip.audioUrl);
           const loadPromise = this.bufferLoadPromises.get(clip.audioUrl);
           if (loadPromise) pendingSet.add(loadPromise);
         }
