@@ -142,8 +142,8 @@ JamSync has **no room host or central owner**—every contributor who joins a ro
 
 - **Every Peer's Browser (Local-First — GitHub Pages P2P & Server Modes):**
   - **Room state (`Y.Doc`):** Tracks, clips, MIDI notes, BPM, and loop length are saved locally per room in each member's browser via **IndexedDB** (`y-indexeddb`).
-  - **Audio takes (WAV / WebM):** Cached locally by SHA-256 content hash in the browser's **OPFS** (`audio/<hash>`, falling back to memory in private/restricted modes).
-  - **Peer handoff:** When new contributors join, **any online peer** syncs the full Yjs CRDT state and answers `want(hash)` audio requests from its own OPFS cache—it does not need to be the original recorder.
+  - **Audio takes (WAV / WebM):** Takes recorded locally or received over P2P are cached by SHA-256 content hash in the browser's **OPFS** (`audio/<hash>`, falling back to memory when OPFS is unavailable or writing fails). In server mode, takes played through an HTTP `audioUrl` are not automatically copied into OPFS.
+  - **Peer handoff:** Online peers sync the full Yjs CRDT state; any peer holding the requested audio hash in its local cache can answer `want(hash)` requests—it does not need to be the original recorder.
 - **Optional Backend Server (`apps/server`, not used on static GitHub Pages):**
   - Holds the room's `Y.Doc` in RAM while any client is connected, plus a **30-minute idle TTL** after the last client disconnects, and saves uploaded audio takes on disk (`data/uploads/`) for HTTP fallback.
   - Even after the 30-minute idle TTL or a server restart, the first returning browser automatically re-syncs its IndexedDB copy back into the server.
