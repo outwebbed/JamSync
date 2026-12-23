@@ -26,7 +26,7 @@ import { TimelineGrid } from "./components/TimelineGrid";
 import { TransportBar } from "./components/TransportBar";
 import { VirtualKeyboard } from "./components/VirtualKeyboard";
 import { useLocalStore } from "./store/useLocalStore";
-import { recordLocalRoom, sanitizeRoomId } from "./sync/roomHistory";
+import { normalizeExistingRoomId, recordLocalRoom } from "./sync/roomHistory";
 import { useSession } from "./sync/useSession";
 
 function createId(prefix: string): string {
@@ -37,7 +37,7 @@ function getInitialUrlRoom(): string | null {
   const params = new URLSearchParams(window.location.search);
   const raw = params.get("room")?.trim();
   if (!raw) return null;
-  const clean = sanitizeRoomId(raw);
+  const clean = normalizeExistingRoomId(raw);
   return clean || null;
 }
 
@@ -54,6 +54,7 @@ export default function App() {
   const [initialUrlRoom] = useState(getInitialUrlRoom);
   const [initialUrlRoomKey] = useState(getRoomKey);
   const [roomId, setRoomId] = useState(() => initialUrlRoom ?? "");
+  const [activeRoomKey, setActiveRoomKey] = useState(() => initialUrlRoomKey);
   const [userId] = useState(getOrCreateTabUserId);
   const [userName, setUserName] = useState(
     () => localStorage.getItem("jamsync_name") ?? ""
@@ -224,10 +225,11 @@ export default function App() {
       setUserName(name);
       setUserColor(color);
       setRoomId(room);
+      setActiveRoomKey(roomKey);
 
       const url = new URL(window.location.href);
       url.searchParams.set("room", room);
-      url.hash = roomKey ? `key=${encodeURIComponent(roomKey)}` : "";
+      url.hash = roomKey.length > 0 ? `key=${encodeURIComponent(roomKey)}` : "";
       window.history.replaceState({}, "", url.toString());
 
       recordLocalRoom(room, roomKey);
@@ -361,7 +363,8 @@ export default function App() {
    */
   const shareViaServer = useCallback(
     (clipId: string, blob: Blob) => {
-      if (!HAS_SERVER) return;
+      // Private `#key=` rooms stay strictly E2E P2P — never upload plaintext audio to an unauthenticated server.
+      if (!HAS_SERVER || getRoomKey().length > 0) return;
       uploadAudioBlob(clipId, blob).then(
         (res) => setClipAudioUrl(clipId, res.url),
         () =>
@@ -751,6 +754,7 @@ export default function App() {
 
       <TransportBar
         roomId={roomId}
+        isPrivateRoom={activeRoomKey.length > 0}
         bpm={meta.bpm}
         loopBars={meta.loopBars}
         syncStatus={syncStatus}

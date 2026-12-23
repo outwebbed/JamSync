@@ -1,9 +1,11 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { CONTRIBUTOR_COLORS } from "@jamsync/shared";
 import {
+  AlertTriangle,
   History,
   Link2,
   Lock,
+  LockOpen,
   Plus,
   Radio,
   RefreshCw,
@@ -17,15 +19,16 @@ import {
   generateUniqueRoomId,
   getStoredLocalRooms,
   hasUniqueSuffix,
+  normalizeExistingRoomId,
   parseRoomInput,
-  sanitizeRoomId,
+  sanitizeNewRoomSlug,
   type LocalRoomEntry,
 } from "../sync/roomHistory";
 
 interface JoinModalProps {
   /** Room ID explicitly provided in the URL (`?room=...`), or null if landing on root. */
   urlRoom: string | null;
-  /** Optional `#key=...` secret from the URL fragment. */
+  /** Optional `#key=...` secret from the URL fragment (exact string, untrimmed). */
   urlRoomKey: string;
   initialName: string;
   initialColor: string;
@@ -59,26 +62,29 @@ export function JoinModal({
     return getStoredLocalRooms().length > 0 ? "previous" : "new";
   });
 
-  const [selectedPreviousId, setSelectedPreviousId] = useState<string>(
-    () => getStoredLocalRooms()[0]?.roomId ?? ""
+  const [selectedStorageId, setSelectedStorageId] = useState<string>(
+    () => getStoredLocalRooms()[0]?.storageId ?? ""
   );
+  const [confirmOpenUnknown, setConfirmOpenUnknown] = useState(false);
+
+  const [inviteMakePrivate, setInviteMakePrivate] = useState(false);
 
   const [newRoomId, setNewRoomId] = useState<string>(() =>
     generateUniqueRoomId()
   );
   const [privateRoom, setPrivateRoom] = useState(true);
   const [pastedKey, setPastedKey] = useState<string | null>(null);
-  const [hasUserChangedMode, setHasUserChangedMode] = useState(false);
+  const [hasUserInteracted, setHasUserInteracted] = useState(false);
 
-  // Also discover any legacy rooms stored only in IndexedDB (`jamsync:<room>`)
+  // Also discover any rooms stored only in IndexedDB (`jamsync:<room>`)
   useEffect(() => {
     let cancelled = false;
     void discoverLocalRooms().then((rooms) => {
       if (cancelled) return;
       setLocalRooms(rooms);
       if (rooms.length > 0) {
-        setSelectedPreviousId((prev) => prev || rooms[0]?.roomId || "");
-        if (!urlRoom && !hasUserChangedMode) {
+        setSelectedStorageId((prev) => prev || rooms[0]?.storageId || "");
+        if (!urlRoom && !hasUserInteracted) {
           setMode((current) => (current === "new" ? "previous" : current));
         }
       }
@@ -86,26 +92,24 @@ export function JoinModal({
     return () => {
       cancelled = true;
     };
-  }, [hasUserChangedMode, urlRoom]);
+  }, [hasUserInteracted, urlRoom]);
 
   const selectedPrevious =
-    localRooms.find((r) => r.roomId === selectedPreviousId) ??
+    localRooms.find((r) => r.storageId === selectedStorageId) ??
     localRooms[0] ??
     null;
 
-  // If URL matched a room we already know locally and the URL omitted #key,
-  // don't overwrite a saved key unless needed — keep URL's explicit key as-is.
-  const invitedSavedEntry = urlRoom
-    ? localRooms.find((r) => r.roomId === sanitizeRoomId(urlRoom))
-    : undefined;
-  const effectiveInvitedKey = urlRoomKey || invitedSavedEntry?.roomKey || "";
+  const normalizedUrlRoom = urlRoom ? normalizeExistingRoomId(urlRoom) : null;
+  const hasExplicitUrlKey = urlRoomKey.length > 0;
 
   const handleSelectMode = (nextMode: RoomMode) => {
-    setHasUserChangedMode(true);
+    setHasUserInteracted(true);
+    setConfirmOpenUnknown(false);
     setMode(nextMode);
   };
 
   const handleNewRoomInput = (value: string) => {
+    setHasUserInteracted(true);
     const parsed = parseRoomInput(value);
     if (parsed.wasUrl) {
       setNewRoomId(parsed.roomId);
@@ -118,26 +122,45 @@ export function JoinModal({
   };
 
   const handleRegenerateId = () => {
+    setHasUserInteracted(true);
     setPastedKey(null);
     setNewRoomId(generateUniqueRoomId());
   };
 
   const handleAppendUniqueSuffix = () => {
+    setHasUserInteracted(true);
     setPastedKey(null);
     setNewRoomId(generateUniqueRoomId(newRoomId));
   };
 
+  const handleTogglePrivateRoom = (checked: boolean) => {
+    setHasUserInteracted(true);
+    setPrivateRoom(checked);
+  };
+
+  const cannotResumeSelected =
+    mode === "previous" &&
+    selectedPrevious !== null &&
+    (selectedPrevious.credentialState === "missing-key" ||
+      (selectedPrevious.credentialState === "unknown" && !confirmOpenUnknown));
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (cannotResumeSelected) return;
+
     const cleanName = name.trim() || "Musician";
 
-    if (mode === "invited" && urlRoom) {
-      const cleanRoom = sanitizeRoomId(urlRoom) || generateUniqueRoomId();
+    if (mode === "invited" && normalizedUrlRoom) {
+      const roomKey = hasExplicitUrlKey
+        ? urlRoomKey
+        : inviteMakePrivate
+          ? generateRoomKey()
+          : "";
       onJoin({
         name: cleanName,
         color,
-        room: cleanRoom,
-        roomKey: effectiveInvitedKey,
+        room: normalizedUrlRoom,
+        roomKey,
       });
       return;
     }
@@ -152,12 +175,11 @@ export function JoinModal({
       return;
     }
 
-    const cleanRoom = sanitizeRoomId(newRoomId) || generateUniqueRoomId();
-    const roomKey = pastedKey
-      ? pastedKey
-      : privateRoom
-        ? generateRoomKey()
-        : "";
+    const cleanRoom = pastedKey
+      ? normalizeExistingRoomId(newRoomId) || generateUniqueRoomId()
+      : sanitizeNewRoomSlug(newRoomId) || generateUniqueRoomId();
+    const roomKey =
+      pastedKey !== null ? pastedKey : privateRoom ? generateRoomKey() : "";
 
     onJoin({
       name: cleanName,
@@ -213,9 +235,9 @@ export function JoinModal({
           </label>
 
           {/* Session Mode Selector (shown when invite link or local sessions exist) */}
-          {(urlRoom || localRooms.length > 0) && (
+          {(normalizedUrlRoom || localRooms.length > 0) && (
             <div className="flex items-center gap-1 rounded-lg bg-zinc-950 p-1 border border-zinc-800">
-              {urlRoom && (
+              {normalizedUrlRoom && (
                 <button
                   type="button"
                   onClick={() => handleSelectMode("invited")}
@@ -259,29 +281,95 @@ export function JoinModal({
           )}
 
           {/* Mode 1: Invited via URL */}
-          {mode === "invited" && urlRoom && (
-            <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 p-3 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-sky-300 flex items-center gap-1.5">
-                  <Link2 className="h-3.5 w-3.5" />
-                  Joining room from invite link
-                </span>
-                {effectiveInvitedKey && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                    <Lock className="h-2.5 w-2.5" />
-                    Private key
+          {mode === "invited" && normalizedUrlRoom && (
+            <div className="space-y-2">
+              <div
+                className={`rounded-lg border p-3 space-y-1.5 ${
+                  hasExplicitUrlKey || inviteMakePrivate
+                    ? "border-emerald-500/30 bg-emerald-500/5"
+                    : "border-amber-500/30 bg-amber-500/5"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-zinc-200 flex items-center gap-1.5">
+                    <Link2 className="h-3.5 w-3.5 text-sky-400" />
+                    Room from URL
                   </span>
+                  {hasExplicitUrlKey ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                      <Lock className="h-2.5 w-2.5" />
+                      Private invite key
+                    </span>
+                  ) : inviteMakePrivate ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                      <Lock className="h-2.5 w-2.5" />
+                      New private key
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                      <LockOpen className="h-2.5 w-2.5" />
+                      Open room (no key)
+                    </span>
+                  )}
+                </div>
+
+                <div className="font-mono text-sm text-zinc-100 truncate">
+                  {normalizedUrlRoom}
+                </div>
+
+                {hasExplicitUrlKey ? (
+                  <p className="text-[11px] leading-snug text-zinc-400">
+                    End-to-end encrypted P2P room — only peers with this full
+                    invite link (including{" "}
+                    <code className="font-mono text-zinc-300">#key=</code>) can
+                    join.
+                  </p>
+                ) : inviteMakePrivate ? (
+                  <p className="text-[11px] leading-snug text-zinc-400">
+                    Generates a brand-new 128-bit{" "}
+                    <code className="font-mono text-zinc-300">#key=</code> for
+                    this room name — isolated from both open rooms and other
+                    private rooms sharing this name.
+                  </p>
+                ) : (
+                  <p className="text-[11px] leading-snug text-zinc-400">
+                    No <code className="font-mono text-zinc-300">#key=</code> in
+                    this URL. Anyone who enters this room name without a key
+                    joins this open room (isolated from any private keyed room
+                    with the same name). Invited to a private jam? Ask for the
+                    full link with{" "}
+                    <code className="font-mono text-zinc-300">#key=</code>.
+                  </p>
                 )}
               </div>
-              <div className="font-mono text-sm text-zinc-100 truncate">
-                {sanitizeRoomId(urlRoom)}
-              </div>
+
+              {!hasExplicitUrlKey && (
+                <label className="flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={inviteMakePrivate}
+                    onChange={(e) => setInviteMakePrivate(e.target.checked)}
+                    className="mt-0.5 accent-sky-400 cursor-pointer"
+                  />
+                  <span className="text-[11px] leading-snug text-zinc-300">
+                    <span className="font-medium text-zinc-100 inline-flex items-center gap-1">
+                      <Lock className="h-3 w-3 text-emerald-400" />
+                      Start as a new private room instead (generate{" "}
+                      <code className="font-mono text-zinc-300">#key=</code>)
+                    </span>
+                    <span className="block text-zinc-500 mt-0.5">
+                      Leave unchecked to join peers using this open link; check
+                      to mint a private invite link you can share.
+                    </span>
+                  </span>
+                </label>
+              )}
             </div>
           )}
 
           {/* Mode 2: Previous Local Sessions Dropdown */}
           {mode === "previous" && localRooms.length > 0 && (
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <label className="block">
                 <span className="text-xs font-medium text-zinc-300">
                   Previous Local Sessions
@@ -290,38 +378,92 @@ export function JoinModal({
                   <History className="h-4 w-4 text-sky-400 mr-2 shrink-0" />
                   <select
                     aria-label="Previous Local Sessions"
-                    value={selectedPrevious?.roomId ?? ""}
-                    onChange={(e) => setSelectedPreviousId(e.target.value)}
+                    value={selectedPrevious?.storageId ?? ""}
+                    onChange={(e) => {
+                      setSelectedStorageId(e.target.value);
+                      setConfirmOpenUnknown(false);
+                    }}
                     className="w-full bg-zinc-950 text-sm font-mono text-zinc-100 focus:outline-none cursor-pointer"
                   >
-                    {localRooms.map((entry) => (
-                      <option key={entry.roomId} value={entry.roomId}>
-                        {entry.roomId}
-                        {entry.roomKey ? " 🔒" : ""} —{" "}
-                        {formatLastVisited(entry.lastVisitedAt)}
-                      </option>
-                    ))}
+                    {localRooms.map((entry) => {
+                      const badge =
+                        entry.credentialState === "private"
+                          ? " 🔒"
+                          : entry.credentialState === "missing-key"
+                            ? " 🔒 (key needed)"
+                            : entry.credentialState === "unknown"
+                              ? " ⚠"
+                              : " 🔓";
+                      return (
+                        <option key={entry.storageId} value={entry.storageId}>
+                          {entry.roomId}
+                          {badge} — {formatLastVisited(entry.lastVisitedAt)}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               </label>
 
-              {selectedPrevious && (
-                <p className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-                  {selectedPrevious.roomKey ? (
-                    <>
-                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                      <span>
-                        Private invite key saved locally — bandmates need your
-                        shared link to join.
-                      </span>
-                    </>
-                  ) : (
-                    <span>
-                      Open room stored in this browser (no private{" "}
-                      <code className="font-mono text-zinc-300">#key</code>).
-                    </span>
-                  )}
+              {selectedPrevious?.credentialState === "private" && (
+                <p className="text-[11px] text-zinc-400 flex items-start gap-1.5">
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                  <span>
+                    Private room with saved{" "}
+                    <code className="font-mono text-zinc-300">#key=</code> —
+                    resumes end-to-end encrypted P2P sync and restores your
+                    shareable invite link.
+                  </span>
                 </p>
+              )}
+
+              {selectedPrevious?.credentialState === "open" && (
+                <p className="text-[11px] text-zinc-400 flex items-start gap-1.5">
+                  <LockOpen className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    Open room (no{" "}
+                    <code className="font-mono text-zinc-300">#key=</code>) —
+                    anyone who enters this room name without a key can join.
+                  </span>
+                </p>
+              )}
+
+              {selectedPrevious?.credentialState === "missing-key" && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    This saved private room&apos;s{" "}
+                    <code className="font-mono">#key=</code> is no longer in
+                    browser history. Reopen its original invite link (or paste
+                    the full link under <strong>New Room</strong>) to rejoin.
+                  </span>
+                </div>
+              )}
+
+              {selectedPrevious?.credentialState === "unknown" && (
+                <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
+                  <div className="flex items-start gap-1.5">
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      Found in browser IndexedDB without a saved key record. If
+                      this room was originally private, paste its full{" "}
+                      <code className="font-mono">#key=</code> invite link under{" "}
+                      <strong>New Room</strong> instead so you don&apos;t expose
+                      its data to keyless peers.
+                    </span>
+                  </div>
+                  <label className="flex items-start gap-2 cursor-pointer text-zinc-200">
+                    <input
+                      type="checkbox"
+                      checked={confirmOpenUnknown}
+                      onChange={(e) => setConfirmOpenUnknown(e.target.checked)}
+                      className="mt-0.5 accent-amber-400 cursor-pointer"
+                    />
+                    <span>
+                      Open without a key (publish/sync as an open room)
+                    </span>
+                  </label>
+                </div>
               )}
             </div>
           )}
@@ -380,7 +522,7 @@ export function JoinModal({
                   <input
                     type="checkbox"
                     checked={privateRoom}
-                    onChange={(e) => setPrivateRoom(e.target.checked)}
+                    onChange={(e) => handleTogglePrivateRoom(e.target.checked)}
                     className="mt-0.5 accent-sky-400 cursor-pointer"
                   />
                   <span className="text-[11px] leading-snug text-zinc-300">
@@ -389,9 +531,11 @@ export function JoinModal({
                       Private invite link (recommended)
                     </span>
                     <span className="block text-zinc-500 mt-0.5">
-                      Adds a 128-bit secret in the URL fragment (
-                      <code className="font-mono text-zinc-400">#key=</code>) so
-                      uninvited guests can&apos;t join or overwrite your jam.
+                      Generates a 128-bit secret in{" "}
+                      <code className="font-mono text-zinc-400">#key=</code>{" "}
+                      (never sent to a server). Bandmates join via your copied
+                      invite link; anyone without the key cannot join or
+                      overwrite your jam.
                     </span>
                   </span>
                 </label>
@@ -424,13 +568,24 @@ export function JoinModal({
 
         <button
           type="submit"
-          className="w-full rounded-xl bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold py-2.5 text-sm transition cursor-pointer shadow-lg shadow-sky-500/20"
+          disabled={cannotResumeSelected}
+          className={`w-full rounded-xl font-semibold py-2.5 text-sm transition shadow-lg ${
+            cannotResumeSelected
+              ? "bg-zinc-800 text-zinc-500 cursor-not-allowed shadow-none"
+              : "bg-sky-500 hover:bg-sky-400 text-zinc-950 cursor-pointer shadow-sky-500/20"
+          }`}
         >
           {mode === "previous"
             ? "Resume Session"
             : mode === "invited"
-              ? "Join Invited Room"
-              : "Start New Session"}
+              ? inviteMakePrivate && !hasExplicitUrlKey
+                ? "Start Private Session"
+                : hasExplicitUrlKey
+                  ? "Join Private Room"
+                  : "Join Open Room"
+              : privateRoom || pastedKey
+                ? "Start Private Session"
+                : "Start Open Session"}
         </button>
       </form>
     </div>

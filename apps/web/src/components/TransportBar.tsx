@@ -11,6 +11,8 @@ import {
   Circle,
   Copy,
   Keyboard,
+  Lock,
+  LockOpen,
   Pause,
   Play,
   Square,
@@ -26,6 +28,7 @@ import { VersionDialog } from "./VersionDialog";
 
 interface TransportBarProps {
   roomId: string;
+  isPrivateRoom?: boolean;
   bpm: number;
   loopBars: number;
   syncStatus: SyncStatus;
@@ -59,6 +62,7 @@ function describeStatus(s: SyncStatus): { label: string; color: string } {
 
 export function TransportBar({
   roomId,
+  isPrivateRoom = false,
   bpm,
   loopBars,
   syncStatus,
@@ -198,14 +202,32 @@ export function TransportBar({
         <button
           type="button"
           onClick={handleCopyRoomLink}
-          title="Copy shareable room link (includes #key if set)"
+          title={
+            isPrivateRoom
+              ? "Private room (E2E encrypted via #key) — click to copy full invite link"
+              : "Open room (no #key) — anyone with this room name can join. Click to copy link"
+          }
           className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-2.5 py-1 text-xs text-zinc-300 transition cursor-pointer"
         >
           <span className={`h-2 w-2 rounded-full ${statusColor}`} />
+          {isPrivateRoom ? (
+            <Lock
+              aria-label="Private room"
+              className="h-3 w-3 text-emerald-400 shrink-0"
+            />
+          ) : (
+            <LockOpen
+              aria-label="Open room"
+              className="h-3 w-3 text-amber-400 shrink-0"
+            />
+          )}
           <span className="font-mono text-zinc-200">{roomId}</span>
           <span className="text-zinc-500">{label}</span>
           {copiedLink ? (
-            <Check className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+              <Check className="h-3.5 w-3.5" />
+              <span>{isPrivateRoom ? "Copied invite" : "Copied"}</span>
+            </span>
           ) : (
             <Copy className="h-3.5 w-3.5 text-zinc-500" />
           )}

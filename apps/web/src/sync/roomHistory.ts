@@ -1,9 +1,18 @@
-import { PREVIEW_PREFIX } from "../config";
+import { PREVIEW_PREFIX, roomKeyFingerprint } from "../config";
 import { readPref, writePref } from "../prefs";
 
+export type RoomCredentialState =
+  | "private"
+  | "open"
+  | "unknown"
+  | "missing-key";
+
 export interface LocalRoomEntry {
+  /** Unique key distinguishing same-slug rooms with different keys. */
+  storageId: string;
   roomId: string;
   roomKey?: string;
+  credentialState: RoomCredentialState;
   lastVisitedAt: number;
   source: "history" | "indexeddb";
 }
@@ -11,7 +20,7 @@ export interface LocalRoomEntry {
 const STORAGE_KEY = PREVIEW_PREFIX
   ? `jamsync_rooms:${PREVIEW_PREFIX}`
   : "jamsync_rooms";
-const MAX_STORED_ROOMS = 50;
+const MAX_STORED_ROOMS = 200;
 
 // Unambiguous lowercase base32-like alphabet (excludes 0, o, 1, l, i)
 const ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -71,7 +80,23 @@ function randomFromAlphabet(length: number): string {
   return out;
 }
 
-export function sanitizeRoomId(raw: string): string {
+/**
+ * Backwards-compatible normalization for existing room IDs (invite links,
+ * IndexedDB names, stored history). Preserves legacy slugs such as
+ * `friday--jam` or `jam-` without rewriting them.
+ */
+export function normalizeExistingRoomId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]/g, "-")
+    .slice(0, 48);
+}
+
+/**
+ * Stricter slug formatting used only when creating a brand-new room ID.
+ */
+export function sanitizeNewRoomSlug(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
@@ -81,11 +106,17 @@ export function sanitizeRoomId(raw: string): string {
     .slice(0, 48);
 }
 
+export function makeRoomStorageId(roomId: string, roomKey?: string): string {
+  return roomKey && roomKey.length > 0
+    ? `${roomId}#${roomKeyFingerprint(roomKey)}`
+    : roomId;
+}
+
 /**
  * True when a room ID already carries a 6-char random collision-resistant suffix.
  */
 export function hasUniqueSuffix(roomId: string): boolean {
-  return UNIQUE_SUFFIX_REGEX.test(sanitizeRoomId(roomId));
+  return UNIQUE_SUFFIX_REGEX.test(sanitizeNewRoomSlug(roomId));
 }
 
 /**
@@ -96,7 +127,10 @@ export function hasUniqueSuffix(roomId: string): boolean {
 export function generateUniqueRoomId(customPrefix?: string): string {
   const suffix = randomFromAlphabet(6);
   if (customPrefix) {
-    const clean = sanitizeRoomId(customPrefix).replace(UNIQUE_SUFFIX_REGEX, "");
+    const clean = sanitizeNewRoomSlug(customPrefix).replace(
+      UNIQUE_SUFFIX_REGEX,
+      ""
+    );
     if (clean) {
       const base = clean.slice(0, 41).replace(/-+$/, "");
       return `${base}-${suffix}`;
@@ -123,6 +157,7 @@ export function generateRoomKey(): string {
 
 /**
  * Parses either a plain room ID or a full JamSync invite URL pasted into the Room ID field.
+ * Preserves exact legacy room IDs and exact non-empty `#key=` values when an invite URL is pasted.
  */
 export function parseRoomInput(raw: string): {
   roomId: string;
@@ -138,8 +173,8 @@ export function parseRoomInput(raw: string): {
         new URLSearchParams(parsed.hash.replace(/^#/, "")).get("key") ?? "";
       if (roomParam) {
         return {
-          roomId: sanitizeRoomId(roomParam),
-          roomKey: hashKey || undefined,
+          roomId: normalizeExistingRoomId(roomParam),
+          roomKey: hashKey.length > 0 ? hashKey : undefined,
           wasUrl: true,
         };
       }
@@ -147,11 +182,12 @@ export function parseRoomInput(raw: string): {
       // Fall through to plain room ID handling
     }
   }
-  return { roomId: sanitizeRoomId(trimmed), wasUrl: false };
+  return { roomId: normalizeExistingRoomId(trimmed), wasUrl: false };
 }
 
 /**
  * Synchronous read of locally recorded sessions from localStorage.
+ * Preserves exact non-empty keys (including whitespace if present in a `#key=` link).
  */
 export function getStoredLocalRooms(): LocalRoomEntry[] {
   const raw = readPref(STORAGE_KEY);
@@ -165,21 +201,27 @@ export function getStoredLocalRooms(): LocalRoomEntry[] {
       if (!item || typeof item !== "object") continue;
       const rec = item as Record<string, unknown>;
       const roomId =
-        typeof rec.roomId === "string" ? sanitizeRoomId(rec.roomId) : "";
-      if (!roomId || seen.has(roomId)) continue;
-      seen.add(roomId);
+        typeof rec.roomId === "string"
+          ? normalizeExistingRoomId(rec.roomId)
+          : "";
+      if (!roomId) continue;
       const roomKey =
-        typeof rec.roomKey === "string" && rec.roomKey.trim().length > 0
-          ? rec.roomKey.trim()
+        typeof rec.roomKey === "string" && rec.roomKey.length > 0
+          ? rec.roomKey
           : undefined;
+      const storageId = makeRoomStorageId(roomId, roomKey);
+      if (seen.has(storageId)) continue;
+      seen.add(storageId);
       const lastVisitedAt =
         typeof rec.lastVisitedAt === "number" &&
         Number.isFinite(rec.lastVisitedAt)
           ? rec.lastVisitedAt
           : 0;
       entries.push({
+        storageId,
         roomId,
         roomKey,
+        credentialState: roomKey ? "private" : "open",
         lastVisitedAt,
         source: "history",
       });
@@ -192,12 +234,17 @@ export function getStoredLocalRooms(): LocalRoomEntry[] {
 
 /**
  * Discovers all locally persisted rooms by merging localStorage history with
- * any pre-existing `jamsync:<room>` IndexedDB databases (scoped to PREVIEW_PREFIX).
+ * any `jamsync:<room>` IndexedDB databases (scoped to PREVIEW_PREFIX).
+ *
+ * IndexedDB-only databases (no recorded history entry) are never silently
+ * assumed to be public/open:
+ * - Key-fingerprinted DBs (`<room>#k_...`) are flagged `missing-key`
+ * - Legacy un-fingerprinted DBs (`<room>`) are flagged `unknown`
  */
 export async function discoverLocalRooms(): Promise<LocalRoomEntry[]> {
   const stored = getStoredLocalRooms();
-  const byId = new Map<string, LocalRoomEntry>(
-    stored.map((entry) => [entry.roomId, entry])
+  const byStorageId = new Map<string, LocalRoomEntry>(
+    stored.map((entry) => [entry.storageId, entry])
   );
 
   try {
@@ -216,20 +263,39 @@ export async function discoverLocalRooms(): Promise<LocalRoomEntry[]> {
         const remainder = name.slice(dbPrefix.length);
         // On main site (no PREVIEW_PREFIX), ignore PR preview DBs (`pr-N:...`)
         if (!PREVIEW_PREFIX && /^pr-\d+:/.test(remainder)) continue;
-        const roomId = sanitizeRoomId(remainder);
-        if (!roomId || byId.has(roomId)) continue;
-        byId.set(roomId, {
-          roomId,
-          lastVisitedAt: 0,
-          source: "indexeddb",
-        });
+
+        const hashIdx = remainder.indexOf("#");
+        if (hashIdx >= 0) {
+          const roomId = normalizeExistingRoomId(remainder.slice(0, hashIdx));
+          const fingerprint = remainder.slice(hashIdx + 1);
+          if (!roomId || !fingerprint) continue;
+          const storageId = `${roomId}#${fingerprint}`;
+          if (byStorageId.has(storageId)) continue;
+          byStorageId.set(storageId, {
+            storageId,
+            roomId,
+            credentialState: "missing-key",
+            lastVisitedAt: 0,
+            source: "indexeddb",
+          });
+        } else {
+          const roomId = normalizeExistingRoomId(remainder);
+          if (!roomId || byStorageId.has(roomId)) continue;
+          byStorageId.set(roomId, {
+            storageId: roomId,
+            roomId,
+            credentialState: "unknown",
+            lastVisitedAt: 0,
+            source: "indexeddb",
+          });
+        }
       }
     }
   } catch {
     // indexedDB.databases() unavailable or restricted; localStorage history still works
   }
 
-  return Array.from(byId.values()).sort((a, b) => {
+  return Array.from(byStorageId.values()).sort((a, b) => {
     if (b.lastVisitedAt !== a.lastVisitedAt) {
       return b.lastVisitedAt - a.lastVisitedAt;
     }
@@ -239,26 +305,28 @@ export async function discoverLocalRooms(): Promise<LocalRoomEntry[]> {
 
 /**
  * Upserts a room into the user's local room history (most recent first).
+ * Indexed by `(roomId, keyFingerprint)` so differently keyed rooms with the
+ * same slug never overwrite each other's saved credentials.
  */
 export function recordLocalRoom(roomId: string, roomKey?: string): void {
-  const cleanId = sanitizeRoomId(roomId);
+  const cleanId = normalizeExistingRoomId(roomId);
   if (!cleanId) return;
 
-  const existing = getStoredLocalRooms();
-  const prev = existing.find((e) => e.roomId === cleanId);
-  const resolvedKey =
-    roomKey !== undefined
-      ? roomKey.trim() || undefined
-      : prev?.roomKey;
+  const exactKey =
+    typeof roomKey === "string" && roomKey.length > 0 ? roomKey : undefined;
+  const storageId = makeRoomStorageId(cleanId, exactKey);
 
+  const existing = getStoredLocalRooms();
   const next: LocalRoomEntry[] = [
     {
+      storageId,
       roomId: cleanId,
-      roomKey: resolvedKey,
+      roomKey: exactKey,
+      credentialState: exactKey ? ("private" as const) : ("open" as const),
       lastVisitedAt: Date.now(),
       source: "history" as const,
     },
-    ...existing.filter((e) => e.roomId !== cleanId),
+    ...existing.filter((e) => e.storageId !== storageId),
   ].slice(0, MAX_STORED_ROOMS);
 
   writePref(
@@ -266,7 +334,7 @@ export function recordLocalRoom(roomId: string, roomKey?: string): void {
     JSON.stringify(
       next.map(({ roomId: id, roomKey: key, lastVisitedAt }) => ({
         roomId: id,
-        ...(key ? { roomKey: key } : {}),
+        ...(key !== undefined ? { roomKey: key } : {}),
         lastVisitedAt,
       }))
     )
