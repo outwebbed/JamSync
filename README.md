@@ -154,7 +154,7 @@ JamSync has **no room host or central owner**—every contributor who joins a ro
 |---|---|
 | **Creator leaves while others stay online** | Everything persists seamlessly. Remaining peers keep jamming and serve the full room state and cached audio blobs to newcomers. |
 | **Creator closes their tab *before* anyone else finishes downloading a new audio take** | The clip stays visible on the timeline as `fetching…` until the creator (or any peer that already received that hash) comes back online. |
-| **Everyone leaves, then any past member rejoins later (same browser)** | The room revives from that browser's **IndexedDB + OPFS** and automatically syncs out to subsequent joiners. |
+| **Everyone leaves, then a past member rejoins later (same browser with retained storage)** | The browser restores its saved room state from **IndexedDB** and cached takes from **OPFS**, then syncs them to subsequent joiners. Takes it never downloaded, or stored only in memory, remain unavailable until a peer holding them rejoins. |
 | **Everyone leaves, then a brand-new user (or Incognito tab) opens `?room=...` alone** | They see a fresh empty room until a prior member rejoins, at which point Yjs merges both states automatically. *(With `apps/server`, the server bridges up to 30 minutes of complete emptiness in memory.)* |
 
 ## Useful Scripts
