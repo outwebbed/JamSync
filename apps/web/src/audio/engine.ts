@@ -16,6 +16,8 @@ import {
   type PartnerMuteMode,
 } from "@jamsync/shared";
 
+const AUDIO_BUFFER_WAIT_TIMEOUT_MS = 2500;
+
 interface ScheduledMidiEvent {
   time: string;
   midi: MidiNote;
@@ -75,6 +77,9 @@ function clipSignature(clip: Clip): string {
  */
 class AudioEngine {
   private started = false;
+  private startPromise: Promise<void> | null = null;
+  private pendingSeekBeat: number | null = null;
+  private playRequestId = 0;
   private bpm = DEFAULT_BPM;
   private loopBars: number = DEFAULT_LOOP_BARS;
   private metronomeEnabled = true;
@@ -91,9 +96,13 @@ class AudioEngine {
   /** Clips muted mid-pass whose removal waits for the same boundary as their replacement. */
   private deferredMutes = new Map<string, number>();
   private latestClips = new Map<string, Clip>();
+  private lastMixerTracks: ContributorTrack[] = [];
+  private lastMixerOverrides: Record<string, Partial<MixerState>> = {};
   private allClips: Clip[] = [];
   /** Decoded audio by URL; null while loading. Players are only built from these. */
   private buffers = new Map<string, AudioBuffer | null>();
+  /** In-flight decode promises by URL so play()/preparePlayback() can await audible clips. */
+  private bufferLoadPromises = new Map<string, Promise<void>>();
   private pendingListener: PendingChangeListener | null = null;
   private partnerMute: {
     mode: PartnerMuteMode;
@@ -144,10 +153,12 @@ class AudioEngine {
       }
     }
 
-    const now = Tone.now();
-    for (const [clipId, entry] of this.scheduledClips) {
-      if (this.mutedClipIds.has(clipId) !== nextMuted.has(clipId)) {
-        entry.muteGain?.gain.rampTo(nextMuted.has(clipId) ? 0 : 1, 0.01, now);
+    if (this.started) {
+      const now = Tone.now();
+      for (const [clipId, entry] of this.scheduledClips) {
+        if (this.mutedClipIds.has(clipId) !== nextMuted.has(clipId)) {
+          entry.muteGain?.gain.rampTo(nextMuted.has(clipId) ? 0 : 1, 0.01, now);
+        }
       }
     }
 
@@ -191,10 +202,26 @@ class AudioEngine {
 
   async ensureStarted(): Promise<void> {
     if (!this.started) {
-      await Tone.start();
-      this.started = true;
-      this.configureTransport();
-      this.setupMetronomeSchedule();
+      if (!this.startPromise) {
+        this.startPromise = (async () => {
+          await Tone.start();
+          this.started = true;
+          this.configureTransport();
+          this.setupMetronomeSchedule();
+          this.applyMixer();
+          if (this.allClips.length > 0) {
+            this.syncClips(this.allClips);
+          }
+          if (this.pendingSeekBeat !== null) {
+            const seekBeat = this.pendingSeekBeat;
+            this.pendingSeekBeat = null;
+            this.applySeekBeat(seekBeat);
+          }
+        })().finally(() => {
+          this.startPromise = null;
+        });
+      }
+      await this.startPromise;
     } else if (Tone.getContext().state !== "running") {
       await Tone.start();
     }
@@ -249,6 +276,7 @@ class AudioEngine {
     const safeBpm = clampBpm(nextBpm);
     if (this.bpm === safeBpm) return;
     this.bpm = safeBpm;
+    if (!this.started) return;
     Tone.getTransport().bpm.value = safeBpm;
   }
 
@@ -260,6 +288,7 @@ class AudioEngine {
     const safeBars = Math.max(1, Math.round(nextLoopBars));
     if (this.loopBars === safeBars) return;
     this.loopBars = safeBars;
+    if (!this.started) return;
     const transport = Tone.getTransport();
     transport.loop = true;
     transport.loopStart = 0;
@@ -280,15 +309,97 @@ class AudioEngine {
     this.metronomeEnabled = enabled;
   }
 
-  async play(): Promise<void> {
+  private getEffectivelyMutedOwners(): Set<string> {
+    const resolved = this.lastMixerTracks.map((t) => {
+      const ov = this.lastMixerOverrides[t.id];
+      return {
+        id: t.id,
+        muted: ov?.muted ?? t.muted,
+        solo: ov?.solo ?? t.solo,
+      };
+    });
+    const anySolo = resolved.some((r) => r.solo);
+    const mutedOwners = new Set<string>();
+    for (const item of resolved) {
+      if (item.muted || (anySolo && !item.solo)) {
+        mutedOwners.add(item.id);
+      }
+    }
+    return mutedOwners;
+  }
+
+  private async waitForAudioBuffers(
+    requestId: number,
+    maxWaitMs = AUDIO_BUFFER_WAIT_TIMEOUT_MS
+  ): Promise<boolean> {
+    const deadline = Date.now() + maxWaitMs;
+    const attemptedUrls = new Set<string>();
+    while (true) {
+      if (requestId !== this.playRequestId) return false;
+      const mutedOwners = this.getEffectivelyMutedOwners();
+      const pendingSet = new Set<Promise<void>>();
+      for (const clip of this.latestClips.values()) {
+        if (
+          clip.type !== "audio" ||
+          !clip.audioUrl ||
+          attemptedUrls.has(clip.audioUrl) ||
+          this.isClipMuted(clip.id) ||
+          mutedOwners.has(clip.ownerId)
+        ) {
+          continue;
+        }
+        if (!this.ensureLoaded(clip)) {
+          attemptedUrls.add(clip.audioUrl);
+          const loadPromise = this.bufferLoadPromises.get(clip.audioUrl);
+          if (loadPromise) pendingSet.add(loadPromise);
+        }
+      }
+      const pending = Array.from(pendingSet);
+      if (pending.length === 0) return true;
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return true;
+
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<"timeout">((resolve) => {
+        timeoutId = setTimeout(() => resolve("timeout"), remaining);
+      });
+      const result = await Promise.race([
+        Promise.all(pending).then(() => "loaded" as const),
+        timeoutPromise,
+      ]);
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      if (requestId !== this.playRequestId) return false;
+      if (result === "timeout") return true;
+    }
+  }
+
+  async preparePlayback(): Promise<boolean> {
+    const requestId = ++this.playRequestId;
     await this.ensureStarted();
+    if (requestId !== this.playRequestId) return false;
+    return this.waitForAudioBuffers(requestId);
+  }
+
+  async play(options?: { waitForBuffers?: boolean }): Promise<boolean> {
+    const playRequestId = ++this.playRequestId;
+    await this.ensureStarted();
+    if (playRequestId !== this.playRequestId) return false;
+    if (options?.waitForBuffers !== false) {
+      const ready = await this.waitForAudioBuffers(playRequestId);
+      if (!ready) return false;
+    }
+    if (playRequestId !== this.playRequestId) return false;
     const transport = Tone.getTransport();
     if (transport.state !== "started") {
       transport.start();
     }
+    return true;
   }
 
   pause(): void {
+    this.playRequestId += 1;
+    if (!this.started) return;
     const transport = Tone.getTransport();
     if (transport.state === "started") {
       transport.pause();
@@ -298,6 +409,9 @@ class AudioEngine {
   }
 
   stop(): void {
+    this.playRequestId += 1;
+    this.pendingSeekBeat = null;
+    if (!this.started) return;
     const transport = Tone.getTransport();
     transport.stop();
     transport.seconds = 0;
@@ -311,6 +425,7 @@ class AudioEngine {
    * armed while stopped, so events scheduled at beat 0 are not missed).
    */
   startFromBeginning(leadSec: number): void | Promise<void> {
+    this.pendingSeekBeat = null;
     // Starts synchronously once audio is up, so a caller that already awaited
     // ensureStarted() has no gap in which its state could change.
     const go = () => {
@@ -354,11 +469,20 @@ class AudioEngine {
     };
   }
 
-  seekToBeat(beat: number): void {
+  private applySeekBeat(beat: number): void {
     const loopLen = totalLoopBeats(this.loopBars);
     const wrapped = ((beat % loopLen) + loopLen) % loopLen;
     this.stopActivePlayback();
     Tone.getTransport().seconds = beatsToSeconds(wrapped, this.bpm);
+  }
+
+  seekToBeat(beat: number): void {
+    if (!this.started) {
+      this.pendingSeekBeat = beat;
+      void this.ensureStarted().catch(() => undefined);
+      return;
+    }
+    this.applySeekBeat(beat);
   }
 
   /**
@@ -386,6 +510,7 @@ class AudioEngine {
   }
 
   isPlaying(): boolean {
+    if (!this.started) return false;
     return Tone.getTransport().state === "started";
   }
 
@@ -399,7 +524,11 @@ class AudioEngine {
    * Returns smooth floating-point beat in [0, loopBars * 4) for 60fps UI playhead.
    */
   getCurrentBeat(): number {
-    if (!this.started) return 0;
+    if (!this.started) {
+      if (this.pendingSeekBeat === null) return 0;
+      const loopLen = totalLoopBeats(this.loopBars);
+      return ((this.pendingSeekBeat % loopLen) + loopLen) % loopLen;
+    }
     return this.getBeatAtTransportTime();
   }
 
@@ -409,13 +538,21 @@ class AudioEngine {
 
   /**
    * Apply local-first mixer state (volume, mute, solo) to each contributor's Tone.Channel.
+   * Defers AudioNode creation until Tone.start() has unlocked the AudioContext.
    */
   syncMixer(
     tracks: ContributorTrack[],
     overrides: Record<string, Partial<MixerState>>
   ): void {
-    const resolved = tracks.map((t) => {
-      const ov = overrides[t.id];
+    this.lastMixerTracks = tracks;
+    this.lastMixerOverrides = overrides;
+    if (!this.started) return;
+    this.applyMixer();
+  }
+
+  private applyMixer(): void {
+    const resolved = this.lastMixerTracks.map((t) => {
+      const ov = this.lastMixerOverrides[t.id];
       return {
         id: t.id,
         volume: ov?.volume ?? t.volume,
@@ -446,7 +583,10 @@ class AudioEngine {
     this.allClips = allClips;
     const urls = new Set(allClips.map((c) => c.audioUrl));
     for (const url of Array.from(this.buffers.keys())) {
-      if (!urls.has(url)) this.buffers.delete(url);
+      if (!urls.has(url)) {
+        this.buffers.delete(url);
+        this.bufferLoadPromises.delete(url);
+      }
     }
     // Muted clips (older passes of a continuous recording) are simply not scheduled.
     const clips = allClips.filter((c) => !c.muted);
@@ -456,6 +596,9 @@ class AudioEngine {
     }
     this.latestClips = incomingMap;
     this.recomputeMutedClips();
+
+    // Defer Tone node creation and AudioBuffer decoding until first user gesture.
+    if (!this.started) return;
 
     const mutedIds = new Set(
       allClips.filter((c) => c.muted).map((c) => c.id)
@@ -555,17 +698,26 @@ class AudioEngine {
     if (this.buffers.get(url)) return true;
     if (!this.buffers.has(url)) {
       this.buffers.set(url, null);
-      Tone.ToneAudioBuffer.load(resolveAudioUrl(url)).then(
-        (buffer) => {
-          if (!this.buffers.has(url)) return; // clip gone meanwhile
-          this.buffers.set(url, buffer);
-          this.syncClips(this.allClips);
-        },
-        (err) => {
-          this.buffers.delete(url); // retried on the next sync
-          console.warn("JamSync: could not load take audio", err);
-        }
-      );
+      const loadPromise: Promise<void> = Tone.ToneAudioBuffer.load(
+        resolveAudioUrl(url)
+      )
+        .then(
+          (buffer) => {
+            if (!this.buffers.has(url)) return; // clip gone meanwhile
+            this.buffers.set(url, buffer);
+            this.syncClips(this.allClips);
+          },
+          (err) => {
+            this.buffers.delete(url); // retried on the next sync
+            console.warn("JamSync: could not load take audio", err);
+          }
+        )
+        .finally(() => {
+          if (this.bufferLoadPromises.get(url) === loadPromise) {
+            this.bufferLoadPromises.delete(url);
+          }
+        });
+      this.bufferLoadPromises.set(url, loadPromise);
     }
     return false;
   }
@@ -802,6 +954,7 @@ class AudioEngine {
   disposeAll(): void {
     this.allClips = [];
     this.buffers.clear();
+    this.bufferLoadPromises.clear();
     this.stop();
     for (const clipId of Array.from(this.scheduledClips.keys())) {
       this.disposeScheduledClip(clipId);

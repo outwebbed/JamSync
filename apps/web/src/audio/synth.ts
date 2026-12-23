@@ -200,10 +200,19 @@ class SynthManager {
     const sortedNotes = [...this.capturedNotes].sort(
       (a, b) => a.timeBeat - b.timeBeat
     );
-    const durationBeats = Math.max(
-      1,
-      Math.min(loopLen - this.captureStartBeat, loopLen)
-    );
+
+    const maxSpan = Math.max(1, loopLen - this.captureStartBeat);
+    let durationBeats = maxSpan;
+
+    if (endBeat !== undefined) {
+      const lastNoteEnd = sortedNotes.reduce(
+        (max, n) => Math.max(max, n.timeBeat + n.durationBeats),
+        0
+      );
+      const rawSpan = Math.max(lastNoteEnd, effectiveEnd - this.captureStartBeat);
+      const snappedSpan = Math.ceil(rawSpan * 2) / 2;
+      durationBeats = Math.min(maxSpan, Math.max(1, snappedSpan));
+    }
 
     return {
       startBeat: this.captureStartBeat,
