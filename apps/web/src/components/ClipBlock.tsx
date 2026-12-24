@@ -410,7 +410,7 @@ export function ClipBlock({
         {/* Top header strip */}
         <div
           style={{ backgroundColor: `${color}38` }}
-          className={`${clip.muted ? "h-4" : "h-5"} px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100`}
+          className={`${clip.muted ? "h-full" : "h-5"} px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100`}
         >
           <span className="inline-flex items-center gap-1 min-w-0 flex-1">
             {isOwner && (
@@ -444,7 +444,7 @@ export function ClipBlock({
                   }
                 }}
                 className={`w-full min-w-[60px] rounded bg-zinc-950/90 border border-sky-400/80 px-1 py-0 text-[10px] leading-none font-medium text-zinc-100 focus:outline-none ${
-                  clip.muted ? "h-3.5" : ""
+                  clip.muted ? "h-3" : ""
                 }`}
               />
             ) : (
