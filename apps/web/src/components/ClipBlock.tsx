@@ -443,7 +443,9 @@ export function ClipBlock({
                     cancelRename();
                   }
                 }}
-                className="w-full min-w-[60px] rounded bg-zinc-950/90 border border-sky-400/80 px-1 py-0 text-[10px] font-medium text-zinc-100 focus:outline-none"
+                className={`w-full min-w-[60px] rounded bg-zinc-950/90 border border-sky-400/80 px-1 py-0 text-[10px] leading-none font-medium text-zinc-100 focus:outline-none ${
+                  clip.muted ? "h-3.5" : ""
+                }`}
               />
             ) : (
               <span
