@@ -52,6 +52,12 @@ export interface MixerState {
 
 type PendingChangeListener = (clipId: string, pending: boolean) => void;
 
+function audioBufferKey(
+  clip: Pick<Clip, "audioHash" | "audioUrl">
+): string | null {
+  return clip.audioHash ?? clip.audioUrl ?? null;
+}
+
 function clipSignature(clip: Clip): string {
   const midiKey = clip.midiNotes
     ? clip.midiNotes
@@ -99,10 +105,12 @@ class AudioEngine {
   private lastMixerTracks: ContributorTrack[] = [];
   private lastMixerOverrides: Record<string, Partial<MixerState>> = {};
   private allClips: Clip[] = [];
-  /** Decoded audio by URL; null while loading. Players are only built from these. */
+  /** Decoded audio by content hash (or URL fallback); null while loading. */
   private buffers = new Map<string, AudioBuffer | null>();
-  /** In-flight decode promises by URL so play()/preparePlayback() can await audible clips. */
+  /** In-flight decode promises by buffer key so play()/preparePlayback() can await audible clips. */
   private bufferLoadPromises = new Map<string, Promise<void>>();
+  /** URL currently being decoded for each in-flight buffer key (lets faster blob: URLs supersede HTTP). */
+  private bufferLoadUrls = new Map<string, string>();
   private pendingListener: PendingChangeListener | null = null;
   private partnerMute: {
     mode: PartnerMuteMode;
@@ -352,24 +360,26 @@ class AudioEngine {
     maxWaitMs = AUDIO_BUFFER_WAIT_TIMEOUT_MS
   ): Promise<boolean> {
     const deadline = Date.now() + maxWaitMs;
-    const attemptedUrls = new Set<string>();
+    const attemptedKeys = new Set<string>();
     while (true) {
       if (requestId !== this.playRequestId) return false;
       const mutedOwners = this.getEffectivelyMutedOwners();
       const pendingSet = new Set<Promise<void>>();
       for (const clip of this.latestClips.values()) {
+        const key = audioBufferKey(clip);
         if (
           clip.type !== "audio" ||
           !clip.audioUrl ||
-          attemptedUrls.has(clip.audioUrl) ||
+          !key ||
+          attemptedKeys.has(key) ||
           this.isClipMuted(clip.id) ||
           mutedOwners.has(clip.ownerId)
         ) {
           continue;
         }
         if (!this.ensureLoaded(clip)) {
-          attemptedUrls.add(clip.audioUrl);
-          const loadPromise = this.bufferLoadPromises.get(clip.audioUrl);
+          attemptedKeys.add(key);
+          const loadPromise = this.bufferLoadPromises.get(key);
           if (loadPromise) pendingSet.add(loadPromise);
         }
       }
@@ -600,11 +610,16 @@ class AudioEngine {
    */
   syncClips(allClips: Clip[]): void {
     this.allClips = allClips;
-    const urls = new Set(allClips.map((c) => c.audioUrl));
-    for (const url of Array.from(this.buffers.keys())) {
-      if (!urls.has(url)) {
-        this.buffers.delete(url);
-        this.bufferLoadPromises.delete(url);
+    const keys = new Set(
+      allClips
+        .map((c) => audioBufferKey(c))
+        .filter((k): k is string => Boolean(k))
+    );
+    for (const key of Array.from(this.buffers.keys())) {
+      if (!keys.has(key)) {
+        this.buffers.delete(key);
+        this.bufferLoadPromises.delete(key);
+        this.bufferLoadUrls.delete(key);
       }
     }
     // Muted clips (older passes of a continuous recording) are simply not scheduled.
@@ -713,30 +728,36 @@ class AudioEngine {
   private ensureLoaded(clip: Clip): boolean {
     if (clip.type !== "audio") return true;
     const url = clip.audioUrl;
-    if (!url) return false;
-    if (this.buffers.get(url)) return true;
-    if (!this.buffers.has(url)) {
-      this.buffers.set(url, null);
+    const key = audioBufferKey(clip);
+    if (!url || !key) return false;
+    if (this.buffers.get(key)) return true;
+    if (!this.buffers.has(key) || this.bufferLoadUrls.get(key) !== url) {
+      this.buffers.set(key, null);
+      this.bufferLoadUrls.set(key, url);
       const loadPromise: Promise<void> = Tone.ToneAudioBuffer.load(
         resolveAudioUrl(url)
       )
         .then(
           (buffer) => {
-            if (!this.buffers.has(url)) return; // clip gone meanwhile
-            this.buffers.set(url, buffer);
+            if (!this.buffers.has(key)) return; // clip gone meanwhile
+            if (this.buffers.get(key)) return; // already decoded by a faster source
+            this.buffers.set(key, buffer);
             this.syncClips(this.allClips);
           },
           (err) => {
-            this.buffers.delete(url); // retried on the next sync
+            if (this.bufferLoadPromises.get(key) === loadPromise) {
+              this.buffers.delete(key); // retried on the next sync
+            }
             console.warn("JamSync: could not load take audio", err);
           }
         )
         .finally(() => {
-          if (this.bufferLoadPromises.get(url) === loadPromise) {
-            this.bufferLoadPromises.delete(url);
+          if (this.bufferLoadPromises.get(key) === loadPromise) {
+            this.bufferLoadPromises.delete(key);
+            this.bufferLoadUrls.delete(key);
           }
         });
-      this.bufferLoadPromises.set(url, loadPromise);
+      this.bufferLoadPromises.set(key, loadPromise);
     }
     return false;
   }
@@ -895,7 +916,8 @@ class AudioEngine {
     }
 
     // Audio clip scheduling
-    const buffer = clip.audioUrl ? this.buffers.get(clip.audioUrl) : null;
+    const key = audioBufferKey(clip);
+    const buffer = key ? this.buffers.get(key) : null;
     if (clip.type === "audio" && buffer) {
       const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
       const player = new Tone.Player({
@@ -980,6 +1002,7 @@ class AudioEngine {
     this.allClips = [];
     this.buffers.clear();
     this.bufferLoadPromises.clear();
+    this.bufferLoadUrls.clear();
     this.stop();
     for (const clipId of Array.from(this.scheduledClips.keys())) {
       this.disposeScheduledClip(clipId);
