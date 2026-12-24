@@ -1,4 +1,13 @@
 import { PREVIEW_PREFIX } from "../config";
+import {
+  DEFAULT_NOSTR_RELAYS,
+  P2P_LIMITS,
+  parseBooleanFlag,
+  parseNostrRelays,
+  parseTurnConfig,
+} from "./p2pConfig";
+
+export { DEFAULT_NOSTR_RELAYS };
 
 /**
  * Minimal peer transport used by the P2P Yjs provider and audio sync.
@@ -110,25 +119,92 @@ export function createBroadcastTransport(room: string): Transport {
 // Trystero (default Nostr strategy): relays are only used to find peers; data
 // then flows over end-to-end encrypted WebRTC data channels.
 //
-// Limitations: peers must be online at the same time to exchange anything, and
-// peers behind strict/symmetric NATs need a TURN relay. Trystero uses public
-// STUN only; pass `turnConfig: [{ urls, username, credential }]` to joinRoom
-// below once a TURN server is available.
+// Hardening applied here:
+// 1. Curated relay pool (`DEFAULT_NOSTR_RELAYS`) with `VITE_NOSTR_RELAYS`
+//    override, avoiding Trystero's opaque 30-relay shuffle and dead relays.
+// 2. Private `#key=` rooms derive an opaque signaling room ID from
+//    `SHA-256(roomId, password)` so `?room=`-only observers cannot compute the
+//    Nostr `#x` topic, monitor peer presence, or flood undecryptable offers.
+// 3. Optional TURN configuration (`VITE_TURN_URLS` / username / credential)
+//    and optional relay-only ICE (`VITE_ICE_RELAY_ONLY=true` or `?ice=relay`)
+//    to traverse strict NATs or conceal peer IP addresses when TURN is active.
+// 4. Hard `maxReceiveBytes` cap matching the 25 MB audio blob limit.
 // ---------------------------------------------------------------------------
+
+/**
+ * Derive an opaque Trystero signaling room ID when a `#key=` room secret is
+ * set so Nostr `#x` topic subscriptions require both `roomId` and `password`.
+ * Open rooms (`password === ""`) continue using `roomId` unchanged.
+ */
+export async function deriveSignalingRoomId(
+  roomId: string,
+  password: string
+): Promise<string> {
+  if (!password) return roomId;
+  const payload = new TextEncoder().encode(
+    `jamsync:signaling-room:v1\0${roomId}\0${password}`
+  );
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+  let binary = "";
+  for (let i = 0; i < digest.length; i++) {
+    binary += String.fromCharCode(digest[i]!);
+  }
+  const b64url = btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+  return `priv:${b64url}`;
+}
+
+function resolveIceRelayOnly(hasTurn: boolean): boolean {
+  const iceParam = new URLSearchParams(window.location.search)
+    .get("ice")
+    ?.trim()
+    .toLowerCase();
+  const requested =
+    iceParam === "relay"
+      ? true
+      : iceParam === "all"
+        ? false
+        : parseBooleanFlag(import.meta.env.VITE_ICE_RELAY_ONLY);
+
+  if (requested && !hasTurn) {
+    console.warn(
+      "JamSync: relay-only ICE mode requested without VITE_TURN_URLS; falling back to default ICE policy."
+    );
+    return false;
+  }
+  return requested;
+}
 
 export async function createTrysteroTransport(
   roomId: string,
   password: string
 ): Promise<Transport> {
   const { joinRoom } = await import("trystero");
+  const relayUrls = parseNostrRelays(import.meta.env.VITE_NOSTR_RELAYS);
+  const turnConfig = parseTurnConfig(
+    import.meta.env.VITE_TURN_URLS,
+    import.meta.env.VITE_TURN_USERNAME,
+    import.meta.env.VITE_TURN_CREDENTIAL
+  );
+  const relayOnlyIce = resolveIceRelayOnly(turnConfig.length > 0);
+  const signalingRoomId = await deriveSignalingRoomId(roomId, password);
+
   const room = joinRoom(
     // Previews get their own peer namespace so preview code never syncs with
     // rooms on the main site (whose doc/schema it might not match).
     {
       appId: PREVIEW_PREFIX ? `jamsync-${PREVIEW_PREFIX}` : "jamsync",
       ...(password ? { password } : {}),
+      maxReceiveBytes: P2P_LIMITS.MAX_RECEIVE_BYTES,
+      relayConfig: {
+        urls: relayUrls,
+      },
+      ...(turnConfig.length > 0 ? { turnConfig } : {}),
+      ...(relayOnlyIce ? { rtcConfig: { iceTransportPolicy: "relay" } } : {}),
     },
-    roomId
+    signalingRoomId
   );
   // One binary action; the message type travels as metadata.
   const action = room.makeAction<Uint8Array>("jam");
@@ -139,7 +215,15 @@ export async function createTrysteroTransport(
       super();
       action.onMessage((data, ctx) => {
         const t = (ctx.metadata as { t?: string } | undefined)?.t;
-        if (t) this.dispatch(t, toBytes(data), ctx.peerId);
+        if (typeof t !== "string" || t.length === 0) return;
+        const bytes = toBytes(data);
+        if (bytes.byteLength > P2P_LIMITS.MAX_RECEIVE_BYTES) {
+          console.warn(
+            `JamSync: dropped oversized "${t}" frame (${bytes.byteLength} bytes)`
+          );
+          return;
+        }
+        this.dispatch(t, bytes, ctx.peerId);
       });
       room.onPeerJoin(({ peerId }) => this.joinCbs.forEach((cb) => cb(peerId)));
       room.onPeerLeave(({ peerId }) => this.leaveCbs.forEach((cb) => cb(peerId)));

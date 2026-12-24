@@ -6,6 +6,7 @@ import {
   removeAwarenessStates,
 } from "y-protocols/awareness";
 import type { PeerId, Transport } from "./transports";
+import { P2P_LIMITS } from "./p2pConfig";
 
 /**
  * Yjs provider over a {@link Transport}.
@@ -15,6 +16,8 @@ import type { PeerId, Transport } from "./transports";
  * - Local doc updates are broadcast; updates this provider applied are not.
  * - Awareness (presence) rides on the same transport; a leaving peer's
  *   awareness states are removed.
+ * - Inbound frames are size-bounded and decoded defensively so a malformed or
+ *   oversized payload from one peer cannot disrupt local state or other peers.
  */
 export class P2PProvider {
   readonly peers = new Set<PeerId>();
@@ -32,19 +35,50 @@ export class P2PProvider {
     private readonly transport: Transport
   ) {
     transport.on("sv", (sv, peer) => {
-      transport.send("update", Y.encodeStateAsUpdate(doc, sv), peer);
+      if (sv.byteLength === 0 || sv.byteLength > P2P_LIMITS.MAX_STATE_VECTOR_BYTES) {
+        console.warn("JamSync: dropped invalid state vector from peer", peer);
+        return;
+      }
+      try {
+        transport.send("update", Y.encodeStateAsUpdate(doc, sv), peer);
+      } catch (err) {
+        console.warn("JamSync: failed to process peer state vector", err);
+      }
     });
     transport.on("update", (update, peer) => {
-      Y.applyUpdate(doc, update, this);
-      if (!this.synced && this.peers.has(peer)) {
-        this.synced = true;
-        this.onSynced?.();
+      if (
+        update.byteLength === 0 ||
+        update.byteLength > P2P_LIMITS.MAX_YJS_UPDATE_BYTES
+      ) {
+        console.warn("JamSync: dropped oversized/empty Yjs update from peer", peer);
+        return;
+      }
+      try {
+        Y.applyUpdate(doc, update, this);
+        if (!this.synced && this.peers.has(peer)) {
+          this.synced = true;
+          this.onSynced?.();
+        }
+      } catch (err) {
+        console.warn("JamSync: dropped malformed Yjs update from peer", err);
       }
     });
     transport.on("aw", (update, peer) => {
+      if (
+        update.byteLength === 0 ||
+        update.byteLength > P2P_LIMITS.MAX_AWARENESS_BYTES
+      ) {
+        console.warn("JamSync: dropped oversized/empty awareness frame from peer", peer);
+        return;
+      }
       this.rxPeer = peer;
-      applyAwarenessUpdate(awareness, update, this);
-      this.rxPeer = null;
+      try {
+        applyAwarenessUpdate(awareness, update, this);
+      } catch (err) {
+        console.warn("JamSync: dropped malformed awareness frame from peer", err);
+      } finally {
+        this.rxPeer = null;
+      }
     });
 
     transport.onPeerJoin((peer) => {

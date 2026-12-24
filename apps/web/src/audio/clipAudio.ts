@@ -1,6 +1,7 @@
 import type { Clip } from "@jamsync/shared";
 import { HAS_SERVER } from "../config";
-import { getBlob, putBlob, sha256Hex } from "./blobStore";
+import { P2P_LIMITS } from "../sync/p2pConfig";
+import { HASH_RE, getBlob, putBlob, sha256Hex } from "./blobStore";
 
 export type ClipAudioStatus = "none" | "ready" | "fetching";
 
@@ -70,7 +71,9 @@ class ClipAudioManager {
   }
 
   private ensure(hash: string): void {
+    if (!HASH_RE.test(hash)) return;
     if (this.urls.has(hash) || this.pending.has(hash)) return;
+    if (this.pending.size >= P2P_LIMITS.MAX_PENDING_AUDIO_HASHES) return;
     this.pending.add(hash);
     void getBlob(hash).then((blob) => {
       if (blob) this.setReady(hash, blob);
@@ -84,9 +87,16 @@ class ClipAudioManager {
     this.emit();
   }
 
-  /** Bytes from a peer: accepted only if requested and the SHA-256 matches. */
+  /** Bytes from a peer: accepted only if requested, within size bounds, and SHA-256 matches. */
   async receive(hash: string, bytes: Uint8Array): Promise<void> {
     if (!this.pending.has(hash)) return;
+    if (
+      bytes.byteLength === 0 ||
+      bytes.byteLength > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES
+    ) {
+      console.warn("JamSync: dropped audio from peer, invalid byte length");
+      return;
+    }
     if ((await sha256Hex(bytes)) !== hash) {
       console.warn("JamSync: dropped audio from peer, hash mismatch");
       return;

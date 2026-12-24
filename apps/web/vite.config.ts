@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { defineConfig } from "vite";
+import { fileURLToPath } from "node:url";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { parseNostrRelays } from "./src/sync/p2pConfig";
 
 const pkg = JSON.parse(
   readFileSync(new URL("./package.json", import.meta.url), "utf8")
@@ -216,27 +218,97 @@ function resolveReleaseInfo(appVersion: string): AppReleaseInfo {
 const APP_VERSION = resolveAppVersion();
 const RELEASE_INFO = resolveReleaseInfo(APP_VERSION);
 
-export default defineConfig({
-  // Relative asset URLs so the build works under any subpath
-  // (GitHub Pages site root and /pr-preview/pr-<N>/).
-  base: "./",
-  define: {
-    __APP_VERSION__: JSON.stringify(APP_VERSION),
-    __RELEASE_INFO__: JSON.stringify(RELEASE_INFO),
-  },
-  plugins: [react(), tailwindcss()],
-  server: {
-    port: 5173,
-    proxy: {
-      "/api": {
-        target: "http://localhost:4000",
-        changeOrigin: true,
-      },
-      "/yjs": {
-        target: "ws://localhost:4000",
-        ws: true,
-        changeOrigin: true,
+function buildProductionCsp(env: Record<string, string>): string {
+  const connectSources = new Set<string>(["'self'", "blob:", "data:"]);
+  const mediaSources = new Set<string>(["'self'", "blob:"]);
+
+  for (const relayUrl of parseNostrRelays(env.VITE_NOSTR_RELAYS)) {
+    try {
+      connectSources.add(new URL(relayUrl).origin);
+    } catch {
+      // Already validated by parseNostrRelays
+    }
+  }
+
+  const rawServerUrl = (env.VITE_SERVER_URL ?? "").trim();
+  if (rawServerUrl) {
+    try {
+      const serverUrl = new URL(rawServerUrl);
+      if (serverUrl.protocol === "https:" || serverUrl.protocol === "http:") {
+        connectSources.add(serverUrl.origin);
+        mediaSources.add(serverUrl.origin);
+        const wsProtocol = serverUrl.protocol === "https:" ? "wss:" : "ws:";
+        connectSources.add(`${wsProtocol}//${serverUrl.host}`);
+      }
+    } catch {
+      // Ignore malformed VITE_SERVER_URL
+    }
+  }
+
+  return [
+    "default-src 'self'",
+    // `blob:` is required for Tone.js clock Workers and JamSync's AudioWorklet module.
+    "script-src 'self' blob:",
+    // React dynamic style attributes (e.g. contributor color swatches) need inline styles.
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    `media-src ${[...mediaSources].join(" ")}`,
+    "worker-src 'self' blob:",
+    "child-src 'self' blob:",
+    "font-src 'self' data:",
+    `connect-src ${[...connectSources].join(" ")}`,
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join("; ");
+}
+
+function productionCspPlugin(env: Record<string, string>): Plugin {
+  const content = buildProductionCsp(env);
+  return {
+    name: "jamsync-production-csp",
+    apply: "build",
+    transformIndexHtml() {
+      return [
+        {
+          tag: "meta",
+          attrs: {
+            "http-equiv": "Content-Security-Policy",
+            content,
+          },
+          injectTo: "head-prepend",
+        },
+      ];
+    },
+  };
+}
+
+export default defineConfig(({ mode }) => {
+  const envDir = fileURLToPath(new URL(".", import.meta.url));
+  const env = loadEnv(mode, envDir, "VITE_");
+
+  return {
+    // Relative asset URLs so the build works under any subpath
+    // (GitHub Pages site root and /pr-preview/pr-<N>/).
+    base: "./",
+    define: {
+      __APP_VERSION__: JSON.stringify(APP_VERSION),
+      __RELEASE_INFO__: JSON.stringify(RELEASE_INFO),
+    },
+    plugins: [react(), tailwindcss(), productionCspPlugin(env)],
+    server: {
+      port: 5173,
+      proxy: {
+        "/api": {
+          target: "http://localhost:4000",
+          changeOrigin: true,
+        },
+        "/yjs": {
+          target: "ws://localhost:4000",
+          ws: true,
+          changeOrigin: true,
+        },
       },
     },
-  },
+  };
 });
