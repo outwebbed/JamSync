@@ -1,6 +1,7 @@
 # JamSync
 
-[![Latest Version](https://img.shields.io/github/v/tag/outwebbed/JamSync?label=version&sort=semver)](https://github.com/outwebbed/JamSync/tags)
+[![Latest Version](https://img.shields.io/github/v/tag/outwebbed/JamSync?label=version&sort=semver)](https://github.com/outwebbed/JamSync/releases)
+[![Live App](https://img.shields.io/badge/live%20app-outwebbed.github.io%2FJamSync-0ea5e9)](https://outwebbed.github.io/JamSync/)
 
 **JamSync** is a web-based, collaborative loop DAW that neutralizes internet latency by syncing musicians around a shared loop boundary rather than trying to stream live audio in lockstep.
 
@@ -14,10 +15,12 @@
 - [Tech Stack & Monorepo Layout](#tech-stack--monorepo-layout)
 - [Quick Start](#quick-start)
   - [Prerequisites](#prerequisites)
-  - [Install & Run (Single Command)](#install--run-single-command)
+  - [Install & Run (No Global `pnpm` Required)](#install--run-no-global-pnpm-required)
   - [Testing Real-Time Multiplayer Locally](#testing-real-time-multiplayer-locally)
 - [Recording](#recording)
+- [Session & Mixer Controls](#session--mixer-controls)
 - [Sync (peer-to-peer)](#sync-peer-to-peer)
+- [Security & Privacy](#security--privacy)
 - [Room Persistence & Lifecycle](#room-persistence--lifecycle)
 - [Useful Scripts](#useful-scripts)
 - [Deploy](#deploy)
@@ -105,7 +108,7 @@ This starts both services concurrently:
    *(Each tab maintains its own `sessionStorage` contributor ID so side-by-side tabs behave as separate musicians.)*
 3. Press **Play** (or **Spacebar**) on Window 1 to unlock Web Audio and start your local loop clock.
 4. Click **Riff** on a MIDI lane (or arm the MIDI lane, hit **Record**, and play notes using keys `A W S E D F T G Y H U J K` or a Web MIDI controller).
-5. Arm an **Audio** subtrack and click **Record** to record via microphone (1-bar audible & visual count-in, auto-stop at the loop boundary, instant canvas waveform rendering).
+5. Arm an **Audio** subtrack and click **Record** to record via microphone (Continuous mode punches in on the next bar line across loop wraps with stacked takes; switch to **Count-in** mode for a 1-bar count-in and single-pass auto-stop).
 6. Drag a clip horizontally during active playback:
    - Window 2 sees the dashed ghost outline and live moving clip in real time via `Awareness`.
    - On drop (`pointerup`), audio updates cleanly without clicks — immediately if ahead of the playhead, or on the next loop pass (`Next loop` shimmer) if behind.
@@ -121,6 +124,12 @@ Continuous audio takes are cut from a single mic stream and stored as 16-bit mon
 
 **Latency.** Takes are shifted earlier by `baseLatency + outputLatency` (reported by the browser) plus a per-browser offset. Use the gauge button in the transport bar to nudge the offset in ms (0-300) or press **Calibrate latency**: it plays clicks through the speakers, records them with the mic and sets the offset from the measured round trip. Calibration needs audible speakers and a quiet room.
 
+## Session & Mixer Controls
+
+- **Local 3-Tier Partner Mute Modes:** Use the **Partners** toggle in the presence bar (`Off` / `Mute All` / `Mute New` / `Mute Old`) to locally silence partner tracks or incoming clips without affecting other musicians' playback; toggling back restores clips cleanly.
+- **8-Color Contributor Avatars:** Each of the 8 contributor color swatches maps 1:1 to a distinct color-matched character avatar in `ParentTrack` headers that animates during count-in and active recording.
+- **In-App Version Changelog & Leave Protection:** Click the version badge in the transport bar to view the current release tag, diff stats, and commit changelog; active sessions also prompt before closing or reloading the tab.
+
 ## Sync (peer-to-peer)
 
 No server is required; every member keeps a full copy of what the room has made.
@@ -135,6 +144,34 @@ No server is required; every member keeps a full copy of what the room has made.
 - **Browser hardening:** production builds emit a strict `Content-Security-Policy` allowlisting only the configured Nostr relay origins (and `VITE_SERVER_URL` if set) alongside `Referrer-Policy: no-referrer`, and P2P handlers enforce strict frame size bounds and per-peer blob-serve cooldowns.
 
 Limitations: peers must be online at the same time to exchange takes (nobody is hosting), and peers behind strict NATs need a TURN relay (configured via `VITE_TURN_URLS` / `JAMSYNC_TURN_URLS`).
+
+## Security & Privacy
+
+### How Nostr Relays Are Used (Signaling Only)
+
+In serverless P2P mode, JamSync uses [Trystero](https://github.com/dmotz/trystero) to connect to a curated pool of 5 public Nostr relays (overridable via `VITE_NOSTR_RELAYS`):
+
+- `wss://bucket.coracle.social`
+- `wss://nostr.overmind.lol`
+- `wss://relay.ditto.pub`
+- `wss://relay.primal.net`
+- `wss://relay.snort.social`
+
+- **What crosses Nostr relays:** Only lightweight, ephemeral (`kind` 20000–29999) WebRTC matchmaking messages—hashed topic tags (`#x`), presence pings, and **AES-256-GCM encrypted** SDP offers, answers, and ICE candidates—signed by throwaway per-room keys.
+- **What never touches Nostr relays:** Zero DAW state (tracks, clips, MIDI notes, display names, live drags) and zero audio recordings ever pass through Nostr. Once peers complete ICE/DTLS negotiation (using public STUN servers `stun.l.google.com:19302` and `stun.cloudflare.com:3478`, plus optional TURN), all Yjs updates and audio blobs travel directly peer-to-peer over **DTLS-encrypted WebRTC DataChannels**.
+
+### Built-In Protections
+
+- **Private `#key=` rooms (default):** New sessions generate a collision-resistant room slug and a 128-bit `#key=` URL fragment that is never sent to HTTP servers. `#key=` both derives the PBKDF2-SHA256 + HKDF + AES-256-GCM signaling key **and** hashes with `roomId` (`priv:<base64url>`) to hide the Nostr `#x` topic from `?room=`-only observers. Private rooms also isolate local `IndexedDB`/`BroadcastChannel` storage by key fingerprint and bypass `apps/server` completely.
+- **Bounded P2P frames & abuse limits:** Trystero's `maxReceiveBytes` is capped at `25 MiB + 64 B` (matching `apps/server`), with per-channel limits (`64 KiB` state vectors/awareness, `4 MiB` single Yjs updates, `24 MiB` max chunked sync diffs across `2 MiB` chunks with a `48 MiB` global in-flight cap and 30s transfer expiry). Audio transfers enforce `1..25 MiB` bounds and SHA-256 digest checks before OPFS writes, decouple local OPFS lookups from the 256-slot remote fetch queue (with deferred promotion), and rate-limit blob serving via fail-closed per-peer cooldowns (`256`/peer, `512` global, 2s window) that never evict active entries.
+- **Browser headers:** Production builds inject a `Content-Security-Policy` allowlisting `'self'`, `blob:` (for Tone.js Workers and `AudioWorklet`), and strictly the configured Nostr relay origins (plus `VITE_SERVER_URL` when set), alongside `<meta name="referrer" content="no-referrer" />`.
+
+### Threat Model & Practical Caveats
+
+- **IP address visibility:** Direct WebRTC reveals participant IP addresses to other peers in the room unless TURN (`VITE_TURN_URLS` + `VITE_TURN_USERNAME` + `VITE_TURN_CREDENTIAL`) and `VITE_ICE_RELAY_ONLY=true` (or `?ice=relay`) are enabled. Public Nostr relays and STUN servers also observe connection IPs and timestamps; self-hosting a relay via `VITE_NOSTR_RELAYS` removes third-party relay visibility.
+- **Trusted-peer room model:** Track ownership checks in the UI are convenience guardrails rather than cryptographic ACLs—Yjs applies updates from any peer admitted to the room. Treat the full invite URL (`?room=...#key=...`) as a read/write capability link and share it only with trusted bandmates.
+- **Local key storage & PR previews:** Saved room `#key=` secrets are persisted in browser `localStorage` (`jamsync_rooms`) for the Previous Sessions dropdown. GitHub Pages PR previews (`/pr-preview/pr-<N>/`) namespace their own storage keys and rooms, but share the same `outwebbed.github.io` browser origin as the main site.
+- **Private-room version compatibility:** Because `v0.12.0` derives opaque `#key=` signaling topics (`priv:<hash>`), peers joining the same private `#key=` room must all run `v0.12.0` or newer (open rooms without `#key=` remain cross-version compatible).
 
 ## Room Persistence & Lifecycle
 
@@ -181,6 +218,7 @@ The web app is a static build deployed with GitHub Pages from the `gh-pages` bra
 - **PR previews:** every pull request gets a live preview at `https://outwebbed.github.io/JamSync/pr-preview/pr-<N>/`, removed when the PR closes (`.github/workflows/pr-preview.yml`). Previews share the site's origin, so browser storage is shared with the main site.
 - **Server & P2P deploy variables:** GitHub Pages can't run the Hono/Yjs server. Configure optional repository variables under *Settings → Secrets and variables → Actions → Variables*:
   - `JAMSYNC_SERVER_URL` → `VITE_SERVER_URL` (optional backend base URL; set `JAMSYNC_CORS_ORIGIN` on the server to restrict allowed origins, default `*`).
-  - `JAMSYNC_NOSTR_RELAYS` → `VITE_NOSTR_RELAYS` (optional comma-separated `wss://` relay list overriding the 5-relay default pool; also updates the production CSP `connect-src` allowlist automatically).
-  - `JAMSYNC_TURN_URLS`, `JAMSYNC_TURN_USERNAME`, `JAMSYNC_TURN_CREDENTIAL`, `JAMSYNC_ICE_RELAY_ONLY` → `VITE_TURN_*` / `VITE_ICE_RELAY_ONLY` (optional TURN relay for strict NATs or relay-only IP privacy; note that `VITE_*` values are embedded in the static bundle, so use rate-limited or scoped TURN credentials).
+  - `JAMSYNC_NOSTR_RELAYS` → `VITE_NOSTR_RELAYS` (optional comma-separated `wss://` relay list overriding the 5-relay default pool; rejects fragment-bearing URLs and updates the production CSP `connect-src` allowlist automatically).
+  - `JAMSYNC_TURN_URLS`, `JAMSYNC_TURN_USERNAME`, `JAMSYNC_TURN_CREDENTIAL`, `JAMSYNC_ICE_RELAY_ONLY` → `VITE_TURN_*` / `VITE_ICE_RELAY_ONLY` (optional RFC 7065 `turn:`/`turns:` relay without `//` for strict NATs or relay-only IP privacy; **both** username and credential are required or TURN is safely skipped to preserve the no-TURN fallback. Note that `VITE_*` values are embedded in the static bundle, so use rate-limited or scoped TURN credentials).
+- **URL query overrides:** `?room=<id>` joins a specific room (`#key=<secret>` enables E2E encryption & topic isolation), `?transport=bc|nostr` overrides P2P vs. same-browser `BroadcastChannel`, and `?ice=relay|all` overrides `VITE_ICE_RELAY_ONLY` when TURN is configured.
 - In local dev, leave `VITE_SERVER_URL` unset and the Vite proxy is used.
