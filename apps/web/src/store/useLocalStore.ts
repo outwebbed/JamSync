@@ -25,6 +25,7 @@ interface LocalState {
   recordingInputLevel: number;
   pendingNextLoopIds: Record<string, boolean>;
   localMixerOverrides: Record<string, LocalMixerOverride>;
+  localSubtrackMutes: Record<string, boolean>;
   partnerMuteMode: PartnerMuteMode;
   partnerMuteCutoffAt: number | null;
   partnerMuteBaselineClipIds: Record<string, boolean>;
@@ -50,6 +51,7 @@ interface LocalState {
     trackId: string,
     patch: Partial<LocalMixerOverride>
   ) => void;
+  setSubtrackMuted: (subtrackId: string, muted: boolean) => void;
   setPartnerMuteMode: (
     mode: PartnerMuteMode,
     currentPartnerClipIds?: string[]
@@ -75,6 +77,7 @@ export const useLocalStore = create<LocalState>((set) => ({
   recordingInputLevel: 0,
   pendingNextLoopIds: {},
   localMixerOverrides: {},
+  localSubtrackMutes: {},
   partnerMuteMode: "off",
   partnerMuteCutoffAt: null,
   partnerMuteBaselineClipIds: {},
@@ -121,6 +124,17 @@ export const useLocalStore = create<LocalState>((set) => ({
         },
       },
     })),
+
+  setSubtrackMuted: (subtrackId, muted) =>
+    set((state) => {
+      const next = { ...state.localSubtrackMutes };
+      if (muted) {
+        next[subtrackId] = true;
+      } else {
+        delete next[subtrackId];
+      }
+      return { localSubtrackMutes: next };
+    }),
 
   setPartnerMuteMode: (mode, currentPartnerClipIds) =>
     set((state) => {

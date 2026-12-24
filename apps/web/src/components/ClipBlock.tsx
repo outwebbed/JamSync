@@ -35,6 +35,7 @@ interface ClipBlockProps {
   color: string;
   loopBars: number;
   isOwner: boolean;
+  isSubtrackMuted?: boolean;
   laneRef: RefObject<HTMLDivElement | null>;
   remoteDrag?: RemoteDragInfo | null;
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
@@ -178,6 +179,7 @@ export function ClipBlock({
   color,
   loopBars,
   isOwner,
+  isSubtrackMuted = false,
   laneRef,
   remoteDrag = null,
   onDragPreview,
@@ -202,6 +204,13 @@ export function ClipBlock({
       partnerMuteMode,
       partnerMuteBaselineClipIds
     );
+  const isLocallyMuted = isMutedByPartner || isSubtrackMuted;
+  const localMuteTitle =
+    isMutedByPartner && isSubtrackMuted
+      ? "Muted by your local partner mute and subtrack mute settings"
+      : isSubtrackMuted
+        ? "Muted by your local subtrack mute"
+        : "Muted by your local partner mute setting";
   const audioStatus = useSyncExternalStore(clipAudio.subscribe, () =>
     clipAudio.status(clip)
   );
@@ -341,8 +350,8 @@ export function ClipBlock({
           isBeingDragged
             ? "z-20 shadow-xl ring-2 ring-white/40 opacity-95"
             : clip.muted
-              ? `z-30 ${isMutedByPartner ? "opacity-45 grayscale-[35%]" : "opacity-60"}`
-              : isMutedByPartner
+              ? `z-30 ${isLocallyMuted ? "opacity-45 grayscale-[35%]" : "opacity-60"}`
+              : isLocallyMuted
                 ? "z-10 opacity-45 grayscale-[35%]"
                 : "z-10"
         } ${
@@ -386,9 +395,9 @@ export function ClipBlock({
                 fetching…
               </span>
             )}
-            {isMutedByPartner && (
+            {isLocallyMuted && (
               <span
-                title="Muted by your local partner mute setting"
+                title={localMuteTitle}
                 className="inline-flex items-center gap-0.5 px-1 rounded bg-zinc-950/85 text-amber-300 font-semibold text-[9px] uppercase tracking-tight"
               >
                 <VolumeX className="h-2.5 w-2.5" />

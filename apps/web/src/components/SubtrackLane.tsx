@@ -44,6 +44,10 @@ export function SubtrackLane({
   const countInBeat = useLocalStore((s) => s.countInBeat);
   const armedStartBeat = useLocalStore((s) => s.armedStartBeat);
   const recordStarting = useLocalStore((s) => s.recordStarting);
+  const isSubtrackMuted = useLocalStore((s) =>
+    Boolean(s.localSubtrackMutes[subtrack.id])
+  );
+  const setSubtrackMuted = useLocalStore((s) => s.setSubtrackMuted);
 
   const isArmed = isOwner && armedSubtrackId === subtrack.id;
   const isActivelyRecording =
@@ -88,13 +92,22 @@ export function SubtrackLane({
   };
 
   return (
-    <div data-testid="subtrack-lane" style={{ minHeight: laneMinHeight }} className="flex border-t border-zinc-800/60 bg-zinc-950/60 hover:bg-zinc-900/30 transition-colors">
+    <div
+      data-testid="subtrack-lane"
+      data-subtrack-muted={isSubtrackMuted ? "true" : "false"}
+      style={{ minHeight: laneMinHeight }}
+      className="flex border-t border-zinc-800/60 bg-zinc-950/60 hover:bg-zinc-900/30 transition-colors"
+    >
       {/* Subtrack Left Header */}
       <div
         style={{ width: TRACK_HEADER_WIDTH_PX }}
-        className="shrink-0 border-r border-zinc-800 pl-5 pr-2.5 py-1.5 flex items-center justify-between gap-2 bg-zinc-900/35"
+        className="shrink-0 border-r border-zinc-800 pl-4 pr-2.5 py-1.5 flex items-center justify-between gap-2 bg-zinc-900/35"
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div
+          className={`flex items-center gap-2 min-w-0 transition-opacity ${
+            isSubtrackMuted ? "opacity-55" : ""
+          }`}
+        >
           <span
             style={{ color }}
             className="h-6 w-6 rounded-md bg-zinc-900 border border-zinc-800 flex items-center justify-center shrink-0"
@@ -149,6 +162,32 @@ export function SubtrackLane({
               <span className="relative inline-flex h-2 w-2 rounded-full bg-rose-500" />
             </span>
           )}
+          <button
+            type="button"
+            data-testid="subtrack-mute-btn"
+            aria-pressed={isSubtrackMuted}
+            aria-label={
+              isSubtrackMuted
+                ? `Unmute ${subtrack.name}`
+                : `Mute ${subtrack.name}`
+            }
+            title={
+              isSubtrackMuted
+                ? `Unmute ${subtrack.name} (local mix)`
+                : `Local Mute ${subtrack.name} (affects only your mix)`
+            }
+            onClick={() => setSubtrackMuted(subtrack.id, !isSubtrackMuted)}
+            onKeyDown={(e) => {
+              if (e.code === "Space") e.stopPropagation();
+            }}
+            className={`h-6 w-6 rounded text-[11px] font-bold transition cursor-pointer ${
+              isSubtrackMuted
+                ? "bg-amber-500 text-zinc-950"
+                : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            M
+          </button>
           {isOwner && (
             <button
               type="button"
@@ -206,6 +245,7 @@ export function SubtrackLane({
             color={color}
             loopBars={loopBars}
             isOwner={isOwner}
+            isSubtrackMuted={isSubtrackMuted}
             laneRef={laneRef}
             remoteDrag={remoteDragsByClipId[clip.id] ?? null}
             onDragPreview={onDragPreview}

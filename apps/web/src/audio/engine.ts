@@ -113,10 +113,24 @@ class AudioEngine {
     currentUserId: null,
     baselineClipIds: {},
   };
+  private mutedSubtrackIds = new Set<string>();
   private mutedClipIds = new Set<string>();
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
     this.pendingListener = listener;
+  }
+
+  /**
+   * Update local-only per-subtrack mute overrides and smoothly silence or
+   * restore any currently playing clips on those lanes (Invariant 1).
+   */
+  setMutedSubtracks(mutedSubtrackIds: Record<string, boolean>): void {
+    const next = new Set<string>();
+    for (const [id, muted] of Object.entries(mutedSubtrackIds)) {
+      if (muted) next.add(id);
+    }
+    this.mutedSubtrackIds = next;
+    this.recomputeMutedClips();
   }
 
   /**
@@ -139,15 +153,20 @@ class AudioEngine {
   private recomputeMutedClips(): void {
     const nextMuted = new Set<string>();
     const { mode, currentUserId, baselineClipIds } = this.partnerMute;
+    const hasPartnerMute = mode !== "off" && Boolean(currentUserId);
 
-    if (mode !== "off" && currentUserId) {
+    if (hasPartnerMute || this.mutedSubtrackIds.size > 0) {
       // Include outgoing takes still playing while their replacement loads.
       const audible = new Map(
         Array.from(this.scheduledClips.values(), (e) => [e.clipId, e.clip])
       );
       for (const [id, clip] of this.latestClips) audible.set(id, clip);
       for (const clip of audible.values()) {
-        if (isClipMutedByPartnerMode(clip, currentUserId, mode, baselineClipIds)) {
+        const mutedBySubtrack = this.mutedSubtrackIds.has(clip.subtrackId);
+        const mutedByPartner =
+          hasPartnerMute &&
+          isClipMutedByPartnerMode(clip, currentUserId, mode, baselineClipIds);
+        if (mutedBySubtrack || mutedByPartner) {
           nextMuted.add(clip.id);
         }
       }
@@ -742,11 +761,17 @@ class AudioEngine {
   }
 
   /** Test/debug snapshot of what is scheduled. */
-  debugState(): { scheduled: string[]; pending: string[]; deferredMutes: string[] } {
+  debugState(): {
+    scheduled: string[];
+    pending: string[];
+    deferredMutes: string[];
+    mutedClips: string[];
+  } {
     return {
       scheduled: Array.from(this.scheduledClips.keys()),
       pending: Array.from(this.pendingSwaps.keys()),
       deferredMutes: Array.from(this.deferredMutes.keys()),
+      mutedClips: Array.from(this.mutedClipIds),
     };
   }
 

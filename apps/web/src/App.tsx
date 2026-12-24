@@ -105,6 +105,7 @@ export default function App() {
   const showSynthKeyboard = useLocalStore((s) => s.showSynthKeyboard);
   const setShowSynthKeyboard = useLocalStore((s) => s.setShowSynthKeyboard);
   const localMixerOverrides = useLocalStore((s) => s.localMixerOverrides);
+  const localSubtrackMutes = useLocalStore((s) => s.localSubtrackMutes);
   const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
   const partnerMuteBaselineClipIds = useLocalStore(
     (s) => s.partnerMuteBaselineClipIds
@@ -199,6 +200,11 @@ export default function App() {
   useEffect(() => {
     audioEngine.syncMixer(tracks, localMixerOverrides);
   }, [tracks, localMixerOverrides]);
+
+  // Sync local-only per-subtrack mute overrides to AudioEngine
+  useEffect(() => {
+    audioEngine.setMutedSubtracks(localSubtrackMutes);
+  }, [localSubtrackMutes]);
 
   // Sync local-only 3-tiered partner mute rules to AudioEngine
   useEffect(() => {

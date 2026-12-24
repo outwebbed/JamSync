@@ -55,6 +55,7 @@ export function ParentTrack({
 }: ParentTrackProps) {
   const localMixer = useLocalStore((s) => s.localMixerOverrides[track.id]);
   const setLocalMixerOverride = useLocalStore((s) => s.setLocalMixerOverride);
+  const localSubtrackMutes = useLocalStore((s) => s.localSubtrackMutes);
   const localIsRecording = useLocalStore((s) => s.isRecording);
   const localCountInBeat = useLocalStore((s) => s.countInBeat);
   const localInputLevel = useLocalStore((s) => s.recordingInputLevel);
@@ -78,6 +79,10 @@ export function ParentTrack({
 
   const totalClips = subtracks.reduce(
     (sum, st) => sum + (clipsBySubtrack[st.id]?.length ?? 0),
+    0
+  );
+  const mutedSubtrackCount = subtracks.reduce(
+    (sum, st) => sum + (localSubtrackMutes[st.id] ? 1 : 0),
     0
   );
 
@@ -212,6 +217,18 @@ export function ParentTrack({
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-medium text-amber-300">
                 <VolumeX className="h-2.5 w-2.5" />
                 <span>{partnerMuteBadge}</span>
+              </span>
+            )}
+            {mutedSubtrackCount > 0 && (
+              <span
+                title="One or more subtracks are locally muted"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-medium text-amber-300"
+              >
+                <VolumeX className="h-2.5 w-2.5" />
+                <span>
+                  {mutedSubtrackCount} lane{mutedSubtrackCount === 1 ? "" : "s"}{" "}
+                  muted
+                </span>
               </span>
             )}
           </div>
