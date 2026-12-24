@@ -1,9 +1,29 @@
 import type { Clip } from "@jamsync/shared";
-import { HAS_SERVER } from "../config";
+import { HAS_SERVER, getRoomKey, resolveAudioUrl } from "../config";
 import { P2P_LIMITS } from "../sync/p2pConfig";
 import { HASH_RE, getBlob, putBlob, sha256Hex } from "./blobStore";
 
 export type ClipAudioStatus = "none" | "ready" | "fetching";
+
+const MAX_CONCURRENT_SERVER_FETCHES = 2;
+const SERVER_FETCH_TIMEOUT_MS = 15_000;
+const MAX_SERVER_RETRIES = 3;
+const SERVER_RETRY_BASE_MS = 5_000;
+const SERVER_RETRY_MAX_MS = 30_000;
+
+interface ServerCacheQueueEntry {
+  hash: string;
+  audioUrl: string;
+  /** 0 = audible take (prioritized), 1 = muted take. */
+  priority: number;
+}
+
+interface ActiveServerOp {
+  opId: number;
+  controller: AbortController | null;
+  timeoutId: number | null;
+  timedOut: boolean;
+}
 
 /**
  * Resolves content-addressed takes (`clip.audioHash`) to playable blob: URLs:
@@ -18,6 +38,18 @@ class ClipAudioManager {
   private pending = new Set<string>();
   /** Missing hashes waiting for a free slot in `pending`. */
   private deferred = new Set<string>();
+  /** Monotonic identity for server cache ops so stale completions never clobber replacements. */
+  private nextServerOpId = 0;
+  /** In-flight OPFS lookup / HTTP cache fills for server-backed audio clips. */
+  private activeServerOps = new Map<string, ActiveServerOp>();
+  /** Bounded-concurrency, audible-first queue of pending server cache fills. */
+  private serverQueue = new Map<string, ServerCacheQueueEntry>();
+  private inFlightServerFetches = 0;
+  /** Bounded retry counts and scheduled retry timers after transient HTTP errors. */
+  private serverRetryAttempts = new Map<string, number>();
+  private serverRetryTimers = new Map<string, number>();
+  /** Hashes whose server HTTP fetch failed/timed out and fell back to P2P hash transfer. */
+  private serverFallbackToP2P = new Set<string>();
   /** Takes recorded here: their bytes are in the local store. */
   private own = new Set<string>();
   private listeners = new Set<() => void>();
@@ -38,12 +70,19 @@ class ClipAudioManager {
 
   /**
    * True when the clip should play from the local store rather than a server
-   * URL: always without a server, and whenever the bytes are already here.
+   * URL: always without a server, whenever the bytes are already cached
+   * locally, or after a server HTTP fetch fell back to P2P.
    */
   private usesHash(clip: Clip): clip is Clip & { audioHash: string } {
     const hash = clip.audioHash;
     if (!hash) return false;
-    return !HAS_SERVER || !clip.audioUrl || this.own.has(hash) || this.urls.has(hash);
+    return (
+      !HAS_SERVER ||
+      !clip.audioUrl ||
+      this.own.has(hash) ||
+      this.urls.has(hash) ||
+      this.serverFallbackToP2P.has(hash)
+    );
   }
 
   status(clip: Clip): ClipAudioStatus {
@@ -58,7 +97,23 @@ class ClipAudioManager {
   /** Clips as the audio engine should see them: hash clips get their blob URL once ready. */
   playable(clips: Clip[]): Clip[] {
     return clips.map((clip) => {
-      if (clip.type !== "audio" || !this.usesHash(clip)) return clip;
+      if (clip.type !== "audio") return clip;
+      if (!this.usesHash(clip)) {
+        if (
+          HAS_SERVER &&
+          clip.audioHash &&
+          clip.audioUrl &&
+          clip.audioUrl.startsWith("/api/audio/") &&
+          getRoomKey().length === 0
+        ) {
+          this.enqueueServerCache(
+            clip.audioHash,
+            clip.audioUrl,
+            clip.muted ? 1 : 0
+          );
+        }
+        return clip;
+      }
       this.ensure(clip.audioHash);
       const url = this.urls.get(clip.audioHash);
       return { ...clip, audioUrl: url };
@@ -122,10 +177,226 @@ class ClipAudioManager {
       });
   }
 
+  private enqueueServerCache(
+    hash: string,
+    audioUrl: string,
+    priority: number
+  ): void {
+    if (!HASH_RE.test(hash)) return;
+    if (
+      this.urls.has(hash) ||
+      this.activeServerOps.has(hash) ||
+      this.serverRetryTimers.has(hash)
+    ) {
+      return;
+    }
+    if ((this.serverRetryAttempts.get(hash) ?? 0) > MAX_SERVER_RETRIES) {
+      return;
+    }
+
+    const existing = this.serverQueue.get(hash);
+    if (existing) {
+      // Upgrade priority if an unmuted take references the same queued hash.
+      if (priority < existing.priority) {
+        existing.priority = priority;
+      }
+      existing.audioUrl = audioUrl;
+      return;
+    }
+
+    this.serverQueue.set(hash, { hash, audioUrl, priority });
+    this.pumpServerQueue();
+  }
+
+  private dequeueNextServerEntry(): ServerCacheQueueEntry | null {
+    let chosen: ServerCacheQueueEntry | null = null;
+    for (const entry of this.serverQueue.values()) {
+      if (entry.priority === 0) {
+        chosen = entry;
+        break;
+      }
+      if (!chosen) chosen = entry;
+    }
+    if (!chosen) return null;
+    this.serverQueue.delete(chosen.hash);
+    return chosen;
+  }
+
+  private pumpServerQueue(): void {
+    while (
+      this.inFlightServerFetches < MAX_CONCURRENT_SERVER_FETCHES &&
+      this.serverQueue.size > 0
+    ) {
+      const next = this.dequeueNextServerEntry();
+      if (!next) break;
+      if (this.urls.has(next.hash) || this.activeServerOps.has(next.hash)) {
+        continue;
+      }
+      this.startServerCacheOp(next.hash, next.audioUrl, next.priority);
+    }
+  }
+
+  private startServerCacheOp(
+    hash: string,
+    audioUrl: string,
+    priority: number
+  ): void {
+    const opId = ++this.nextServerOpId;
+    const op: ActiveServerOp = {
+      opId,
+      controller: null,
+      timeoutId: null,
+      timedOut: false,
+    };
+    this.activeServerOps.set(hash, op);
+    this.inFlightServerFetches += 1;
+
+    let slotReleased = false;
+    const releaseSlot = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      this.inFlightServerFetches = Math.max(0, this.inFlightServerFetches - 1);
+      this.pumpServerQueue();
+    };
+    const isCurrentOp = () => this.activeServerOps.get(hash)?.opId === opId;
+
+    void (async () => {
+      try {
+        // 1. Check local OPFS first so reloads work seamlessly even if the server is offline.
+        const cached = await getBlob(hash).catch(() => null);
+        if (!isCurrentOp()) return;
+        if (cached && cached.size > 0) {
+          this.activeServerOps.delete(hash);
+          releaseSlot();
+          this.setReady(hash, cached);
+          return;
+        }
+
+        // 2. Fetch from the backend with a full-download deadline, verify bounds + SHA-256, and cache in OPFS.
+        const controller = new AbortController();
+        op.controller = controller;
+        op.timeoutId = window.setTimeout(() => {
+          op.timedOut = true;
+          controller.abort();
+        }, SERVER_FETCH_TIMEOUT_MS);
+
+        const res = await fetch(resolveAudioUrl(audioUrl), {
+          signal: controller.signal,
+        });
+        if (!isCurrentOp()) return;
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const contentLength = Number(res.headers.get("content-length") ?? "0");
+        if (
+          Number.isFinite(contentLength) &&
+          contentLength > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES
+        ) {
+          throw new Error("Server audio exceeds size limit");
+        }
+
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (!isCurrentOp()) return;
+        if (op.timeoutId !== null) {
+          window.clearTimeout(op.timeoutId);
+          op.timeoutId = null;
+        }
+        if (
+          bytes.byteLength === 0 ||
+          bytes.byteLength > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES
+        ) {
+          throw new Error("Invalid server audio byte length");
+        }
+        if ((await sha256Hex(bytes)) !== hash) {
+          console.warn(
+            "JamSync: dropped server audio during OPFS cache fill, hash mismatch"
+          );
+          throw new Error("Server audio hash mismatch");
+        }
+        if (!isCurrentOp()) return;
+
+        const contentType =
+          res.headers.get("content-type")?.trim() || "audio/webm";
+        const blob = new Blob([bytes as BlobPart], { type: contentType });
+        await putBlob(hash, blob);
+        if (!isCurrentOp()) return;
+
+        this.activeServerOps.delete(hash);
+        releaseSlot();
+        this.setReady(hash, blob);
+      } catch (err) {
+        if (!isCurrentOp()) return;
+        const deliberateCancel =
+          err instanceof DOMException &&
+          err.name === "AbortError" &&
+          !op.timedOut;
+        this.activeServerOps.delete(hash);
+        if (deliberateCancel) return;
+
+        // Server unreachable, timed out, or failed: fall back to P2P immediately
+        // while also scheduling bounded HTTP retries in case no peer holds the take.
+        this.serverFallbackToP2P.add(hash);
+        this.ensure(hash);
+        this.emit();
+
+        const attempts = (this.serverRetryAttempts.get(hash) ?? 0) + 1;
+        this.serverRetryAttempts.set(hash, attempts);
+        if (attempts <= MAX_SERVER_RETRIES) {
+          const delayMs = Math.min(
+            SERVER_RETRY_MAX_MS,
+            SERVER_RETRY_BASE_MS * 2 ** (attempts - 1)
+          );
+          const timerId = window.setTimeout(() => {
+            if (this.serverRetryTimers.get(hash) !== timerId) return;
+            this.serverRetryTimers.delete(hash);
+            if (this.urls.has(hash) || !this.serverFallbackToP2P.has(hash)) {
+              return;
+            }
+            this.enqueueServerCache(hash, audioUrl, priority);
+          }, delayMs);
+          this.serverRetryTimers.set(hash, timerId);
+        }
+      } finally {
+        if (op.timeoutId !== null) {
+          window.clearTimeout(op.timeoutId);
+          op.timeoutId = null;
+        }
+        if (isCurrentOp()) {
+          this.activeServerOps.delete(hash);
+        }
+        releaseSlot();
+      }
+    })();
+  }
+
+  private cancelServerTracking(hash: string): void {
+    this.serverQueue.delete(hash);
+    const retryTimer = this.serverRetryTimers.get(hash);
+    if (retryTimer !== undefined) {
+      window.clearTimeout(retryTimer);
+      this.serverRetryTimers.delete(hash);
+    }
+    this.serverRetryAttempts.delete(hash);
+    this.serverFallbackToP2P.delete(hash);
+
+    const active = this.activeServerOps.get(hash);
+    if (active) {
+      // Remove tracking before aborting so isCurrentOp() is immediately false.
+      this.activeServerOps.delete(hash);
+      if (active.timeoutId !== null) {
+        window.clearTimeout(active.timeoutId);
+        active.timeoutId = null;
+      }
+      active.controller?.abort();
+    }
+  }
+
   private setReady(hash: string, blob: Blob): void {
     this.localChecks.delete(hash);
     this.pending.delete(hash);
     this.deferred.delete(hash);
+    this.cancelServerTracking(hash);
     if (!this.urls.has(hash)) this.urls.set(hash, URL.createObjectURL(blob));
     this.promoteDeferred();
     this.emit();
@@ -167,7 +438,18 @@ class ClipAudioManager {
     for (const hash of Array.from(this.deferred)) {
       if (!live.has(hash)) this.deferred.delete(hash);
     }
+    const trackedServerHashes = new Set<string>([
+      ...this.activeServerOps.keys(),
+      ...this.serverQueue.keys(),
+      ...this.serverRetryTimers.keys(),
+      ...this.serverRetryAttempts.keys(),
+      ...this.serverFallbackToP2P.keys(),
+    ]);
+    for (const hash of trackedServerHashes) {
+      if (!live.has(hash)) this.cancelServerTracking(hash);
+    }
     this.promoteDeferred();
+    this.pumpServerQueue();
   }
 
   clear(): void {
