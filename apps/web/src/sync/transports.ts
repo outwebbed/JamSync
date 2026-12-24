@@ -110,11 +110,54 @@ export function createBroadcastTransport(room: string): Transport {
 // Trystero (default Nostr strategy): relays are only used to find peers; data
 // then flows over end-to-end encrypted WebRTC data channels.
 //
+// Trystero's built-in `defaultRelayUrls` shuffle for `appId: "jamsync"` hits
+// dead relays (e.g. `nostr.chaima.info` 404, `nostr-pub.wellorder.net` 503)
+// that reconnect indefinitely and spam WebSocket handshake errors in DevTools,
+// as well as relays that silently drop ephemeral events. We explicitly supply
+// a vetted pool of public relays verified for unauthenticated ephemeral
+// (`kind` 20000–29999, `#x` tag) signaling; optional `VITE_NOSTR_RELAYS`
+// (comma-separated `wss://` URLs) can override this list at build time.
+//
 // Limitations: peers must be online at the same time to exchange anything, and
 // peers behind strict/symmetric NATs need a TURN relay. Trystero uses public
 // STUN only; pass `turnConfig: [{ urls, username, credential }]` to joinRoom
 // below once a TURN server is available.
 // ---------------------------------------------------------------------------
+
+export const DEFAULT_NOSTR_RELAYS: readonly string[] = [
+  "wss://bucket.coracle.social",
+  "wss://nostr.overmind.lol",
+  "wss://relay.ditto.pub",
+  "wss://relay.primal.net",
+  "wss://relay.snort.social",
+];
+
+function resolveNostrRelays(): string[] {
+  const raw = (
+    (import.meta.env.VITE_NOSTR_RELAYS as string | undefined) ?? ""
+  ).trim();
+  if (!raw) return [...DEFAULT_NOSTR_RELAYS];
+
+  const valid = new Set<string>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    // WebSocket URLs forbid fragments (including an empty trailing `#`).
+    if (!trimmed || trimmed.includes("#")) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        (parsed.protocol === "wss:" || parsed.protocol === "ws:") &&
+        parsed.hostname.length > 0 &&
+        parsed.hash === ""
+      ) {
+        valid.add(trimmed);
+      }
+    } catch {
+      // Ignore malformed entries
+    }
+  }
+  return valid.size > 0 ? [...valid] : [...DEFAULT_NOSTR_RELAYS];
+}
 
 export async function createTrysteroTransport(
   roomId: string,
@@ -127,6 +170,9 @@ export async function createTrysteroTransport(
     {
       appId: PREVIEW_PREFIX ? `jamsync-${PREVIEW_PREFIX}` : "jamsync",
       ...(password ? { password } : {}),
+      relayConfig: {
+        urls: resolveNostrRelays(),
+      },
     },
     roomId
   );
