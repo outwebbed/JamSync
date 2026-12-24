@@ -1,6 +1,6 @@
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BEATS_PER_BAR, type Clip, type Subtrack } from "@jamsync/shared";
-import { CircleDot, Mic, Piano, Sparkles } from "lucide-react";
+import { CircleDot, Mic, Pencil, Piano, Sparkles, Trash2 } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 import { ClipBlock, type RemoteDragInfo } from "./ClipBlock";
 import { TakeSelector } from "./TakeSelector";
@@ -12,10 +12,14 @@ interface SubtrackLaneProps {
   color: string;
   loopBars: number;
   isOwner: boolean;
+  canDeleteSubtrack?: boolean;
   isRemoteRecordingOnLane?: boolean;
   remoteDragsByClipId?: Record<string, RemoteDragInfo>;
+  onRenameSubtrack?: (subtrackId: string, name: string) => void;
+  onDeleteSubtrack?: (subtrackId: string) => void;
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
   onCommitMoveClip?: (clipId: string, newStartBeat: number) => void;
+  onRenameClip?: (clipId: string, name: string) => void;
   onDeleteClip?: (clipId: string) => void;
   onToggleMuteClip?: (clipId: string, muted: boolean) => void;
   onSetClipsMuted?: (changes: Record<string, boolean>) => void;
@@ -28,16 +32,25 @@ export function SubtrackLane({
   color,
   loopBars,
   isOwner,
+  canDeleteSubtrack = false,
   isRemoteRecordingOnLane = false,
   remoteDragsByClipId = {},
+  onRenameSubtrack,
+  onDeleteSubtrack,
   onDragPreview,
   onCommitMoveClip,
+  onRenameClip,
   onDeleteClip,
   onToggleMuteClip,
   onSetClipsMuted,
   onAddSampleMidiClip,
 }: SubtrackLaneProps) {
   const laneRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelRenameRef = useRef(false);
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState(subtrack.name);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const armedSubtrackId = useLocalStore((s) => s.armedSubtrackId);
   const setArmedSubtrackId = useLocalStore((s) => s.setArmedSubtrackId);
   const isRecording = useLocalStore((s) => s.isRecording);
@@ -50,9 +63,67 @@ export function SubtrackLane({
   const setSubtrackMuted = useLocalStore((s) => s.setSubtrackMuted);
 
   const isArmed = isOwner && armedSubtrackId === subtrack.id;
+  const isBusyRecording =
+    recordStarting || isRecording || countInBeat !== null || armedStartBeat !== null;
   const isActivelyRecording =
     (isArmed && (isRecording || countInBeat !== null)) ||
     isRemoteRecordingOnLane;
+
+  useEffect(() => {
+    if (!editingName) setDraftName(subtrack.name);
+  }, [editingName, subtrack.name]);
+
+  useEffect(() => {
+    if (editingName) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [editingName]);
+
+  useEffect(() => {
+    if (!confirmingDelete) return;
+    const timer = window.setTimeout(() => setConfirmingDelete(false), 3500);
+    return () => window.clearTimeout(timer);
+  }, [confirmingDelete]);
+
+  const startRename = () => {
+    if (!isOwner || !onRenameSubtrack) return;
+    cancelRenameRef.current = false;
+    setConfirmingDelete(false);
+    setDraftName(subtrack.name);
+    setEditingName(true);
+  };
+
+  const commitRename = () => {
+    if (cancelRenameRef.current) {
+      cancelRenameRef.current = false;
+      return;
+    }
+    const clean = draftName.trim();
+    setEditingName(false);
+    if (clean.length > 0 && clean !== subtrack.name) {
+      onRenameSubtrack?.(subtrack.id, clean);
+    } else {
+      setDraftName(subtrack.name);
+    }
+  };
+
+  const cancelRename = () => {
+    cancelRenameRef.current = true;
+    setEditingName(false);
+    setDraftName(subtrack.name);
+  };
+
+  const handleDeleteClick = () => {
+    if (!canDeleteSubtrack || !onDeleteSubtrack) return;
+    if (isArmed && isBusyRecording) return;
+    if (clips.length > 0 && !confirmingDelete) {
+      setConfirmingDelete(true);
+      return;
+    }
+    setConfirmingDelete(false);
+    onDeleteSubtrack(subtrack.id);
+  };
 
   const bars = Array.from({ length: loopBars }, (_, i) => i);
 
@@ -101,10 +172,10 @@ export function SubtrackLane({
       {/* Subtrack Left Header */}
       <div
         style={{ width: TRACK_HEADER_WIDTH_PX }}
-        className="shrink-0 border-r border-zinc-800 pl-4 pr-2.5 py-1.5 flex items-center justify-between gap-2 bg-zinc-900/35"
+        className="group/lane shrink-0 border-r border-zinc-800 pl-4 pr-2.5 py-1.5 flex items-center justify-between gap-1.5 bg-zinc-900/35"
       >
         <div
-          className={`flex items-center gap-2 min-w-0 transition-opacity ${
+          className={`flex items-center gap-2 min-w-0 flex-1 transition-opacity ${
             isSubtrackMuted ? "opacity-55" : ""
           }`}
         >
@@ -118,10 +189,98 @@ export function SubtrackLane({
               <Piano className="h-3.5 w-3.5" />
             )}
           </span>
-          <div className="min-w-0">
-            <div className="text-xs font-medium text-zinc-200 truncate">
-              {subtrack.name}
-            </div>
+          <div className="min-w-0 flex-1">
+            {editingName ? (
+              <input
+                ref={renameInputRef}
+                type="text"
+                maxLength={32}
+                value={draftName}
+                aria-label={`Rename subtrack ${subtrack.name}`}
+                data-testid="subtrack-rename-input"
+                onChange={(e) => setDraftName(e.target.value)}
+                onBlur={commitRename}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitRename();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelRename();
+                  }
+                }}
+                className="w-full rounded border border-sky-500/70 bg-zinc-950 px-1.5 py-0.5 text-xs font-medium text-zinc-100 focus:outline-none"
+              />
+            ) : (
+              <div className="flex items-center gap-1 min-w-0">
+                <span
+                  onDoubleClick={startRename}
+                  title={
+                    isOwner && onRenameSubtrack
+                      ? `${subtrack.name} (double-click to rename)`
+                      : subtrack.name
+                  }
+                  className={`text-xs font-medium text-zinc-200 truncate ${
+                    isOwner && onRenameSubtrack ? "cursor-text" : ""
+                  }`}
+                >
+                  {subtrack.name}
+                </span>
+                {isOwner && onRenameSubtrack && (
+                  <button
+                    type="button"
+                    data-testid="subtrack-rename-btn"
+                    onClick={startRename}
+                    onKeyDown={(e) => {
+                      if (e.code === "Space") e.stopPropagation();
+                    }}
+                    title={`Rename ${subtrack.name}`}
+                    aria-label={`Rename ${subtrack.name}`}
+                    className="opacity-0 group-hover/lane:opacity-100 focus-visible:opacity-100 p-0.5 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition cursor-pointer shrink-0"
+                  >
+                    <Pencil className="h-2.5 w-2.5" />
+                  </button>
+                )}
+                {canDeleteSubtrack &&
+                  onDeleteSubtrack &&
+                  !(isArmed && isBusyRecording) && (
+                    <button
+                      type="button"
+                      data-testid="subtrack-delete-btn"
+                      onClick={handleDeleteClick}
+                      onKeyDown={(e) => {
+                        if (e.code === "Space") e.stopPropagation();
+                        if (e.key === "Escape" && confirmingDelete) {
+                          e.stopPropagation();
+                          setConfirmingDelete(false);
+                        }
+                      }}
+                      title={
+                        confirmingDelete
+                          ? `Confirm deleting ${subtrack.name} and its ${clips.length} clip${clips.length === 1 ? "" : "s"}`
+                          : `Delete ${subtrack.name}`
+                      }
+                      aria-label={
+                        confirmingDelete
+                          ? `Confirm delete ${subtrack.name}`
+                          : `Delete ${subtrack.name}`
+                      }
+                      className={`rounded transition cursor-pointer shrink-0 ${
+                        confirmingDelete
+                          ? "px-1 py-0.5 bg-rose-600 text-white text-[9px] font-bold uppercase tracking-tight"
+                          : "opacity-0 group-hover/lane:opacity-100 focus-visible:opacity-100 p-0.5 text-zinc-500 hover:text-rose-300 hover:bg-zinc-800"
+                      }`}
+                    >
+                      {confirmingDelete ? (
+                        "Del?"
+                      ) : (
+                        <Trash2 className="h-2.5 w-2.5" />
+                      )}
+                    </button>
+                  )}
+              </div>
+            )}
             <div className="text-[10px] uppercase tracking-wider text-zinc-500">
               {subtrack.type} •{" "}
               {isOwner && clips.length > 0 && onSetClipsMuted && onDeleteClip ? (
@@ -250,6 +409,7 @@ export function SubtrackLane({
             remoteDrag={remoteDragsByClipId[clip.id] ?? null}
             onDragPreview={onDragPreview}
             onCommitMove={onCommitMoveClip}
+            onRename={onRenameClip}
             onDelete={onDeleteClip}
             onToggleMute={onToggleMuteClip}
           />

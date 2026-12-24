@@ -74,10 +74,13 @@ export default function App() {
     setLoopBars,
     toggleTrackExpanded,
     addSubtrack,
+    renameSubtrack,
+    deleteSubtrack,
     addClip,
     setClipMuted,
     setClipsMuted,
     setClipAudioUrl,
+    renameClip,
     moveClip,
     deleteClip,
     updateAwareness,
@@ -106,6 +109,7 @@ export default function App() {
   const setShowSynthKeyboard = useLocalStore((s) => s.setShowSynthKeyboard);
   const localMixerOverrides = useLocalStore((s) => s.localMixerOverrides);
   const localSubtrackMutes = useLocalStore((s) => s.localSubtrackMutes);
+  const setSubtrackMuted = useLocalStore((s) => s.setSubtrackMuted);
   const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
   const partnerMuteBaselineClipIds = useLocalStore(
     (s) => s.partnerMuteBaselineClipIds
@@ -120,6 +124,30 @@ export default function App() {
   const activeRecordingSessionRef = useRef<number | null>(null);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
+  const pendingSavesBySubtrackRef = useRef<Record<string, number>>({});
+  const subtracksRef = useRef(subtracks);
+  subtracksRef.current = subtracks;
+
+  const beginPendingSave = useCallback((subtrackId: string) => {
+    pendingSavesBySubtrackRef.current[subtrackId] =
+      (pendingSavesBySubtrackRef.current[subtrackId] ?? 0) + 1;
+  }, []);
+
+  const endPendingSave = useCallback((subtrackId: string) => {
+    const next = (pendingSavesBySubtrackRef.current[subtrackId] ?? 0) - 1;
+    if (next <= 0) {
+      delete pendingSavesBySubtrackRef.current[subtrackId];
+    } else {
+      pendingSavesBySubtrackRef.current[subtrackId] = next;
+    }
+  }, []);
+
+  const getSubtrackName = useCallback(
+    (subtrackId: string, fallback: string) =>
+      subtracksRef.current.find((s) => s.id === subtrackId)?.name.trim() ||
+      fallback,
+    []
+  );
   // Revoke blob: URLs of takes that left the Yjs doc. The engine disposes the
   // Tone player synchronously when the clip leaves the doc, before this runs.
   useEffect(() => {
@@ -296,6 +324,39 @@ export default function App() {
     [addSubtrack, setArmedSubtrackId, userId]
   );
 
+  const handleDeleteSubtrack = useCallback(
+    (subtrackId: string) => {
+      const s = useLocalStore.getState();
+      const busy =
+        s.recordStarting ||
+        s.isRecording ||
+        s.armedStartBeat !== null ||
+        s.countInBeat !== null;
+      if (busy && s.armedSubtrackId === subtrackId) {
+        setStatusMessage("Stop recording before deleting the armed subtrack.");
+        return;
+      }
+      if ((pendingSavesBySubtrackRef.current[subtrackId] ?? 0) > 0) {
+        setStatusMessage(
+          "Wait for the recorded take to finish saving before deleting this subtrack."
+        );
+        return;
+      }
+
+      const deleted = deleteSubtrack(subtrackId);
+      if (!deleted) return;
+
+      setSubtrackMuted(subtrackId, false);
+      if (s.armedSubtrackId === subtrackId) {
+        const fallback = subtracksRef.current.find(
+          (st) => st.parentId === userId && st.id !== subtrackId
+        );
+        setArmedSubtrackId(fallback?.id ?? null);
+      }
+    },
+    [deleteSubtrack, setArmedSubtrackId, setStatusMessage, setSubtrackMuted, userId]
+  );
+
   const handleDragPreview = useCallback(
     (clipId: string, previewStartBeat: number | null) => {
       updateAwareness({
@@ -318,18 +379,19 @@ export default function App() {
         { note: "G4", timeBeat: 5, durationBeats: 0.75, velocity: 0.8 },
         { note: "E4", timeBeat: 6, durationBeats: 1.5, velocity: 0.82 },
       ];
+      const subName = getSubtrackName(subtrackId, "Synth");
       addClip({
         id: clipId,
         subtrackId,
         ownerId: userId,
-        name: "Sample Synth Riff",
+        name: `${subName} · Sample Riff`,
         startBeat: 0,
         durationBeats: Math.min(8, totalLoopBeats(meta.loopBars)),
         type: "midi",
         midiNotes: sampleNotes,
       });
     },
-    [addClip, meta.loopBars, userId]
+    [addClip, getSubtrackName, meta.loopBars, userId]
   );
 
   const finishMidiRecording = useCallback(
@@ -349,11 +411,12 @@ export default function App() {
       }
 
       const clipId = createId("clip");
+      const subName = getSubtrackName(subtrackId, "Synth");
       const newClip: Clip = {
         id: clipId,
         subtrackId,
         ownerId: userId,
-        name: `Synth Take (${recorded.midiNotes.length} notes)`,
+        name: `${subName} · Take (${recorded.midiNotes.length} notes)`,
         startBeat: recorded.startBeat,
         durationBeats: recorded.durationBeats,
         type: "midi",
@@ -361,7 +424,7 @@ export default function App() {
       };
       addClip(newClip);
     },
-    [addClip, meta.loopBars, setIsRecording, setStatusMessage, userId]
+    [addClip, getSubtrackName, meta.loopBars, setIsRecording, setStatusMessage, userId]
   );
 
   /**
@@ -385,6 +448,7 @@ export default function App() {
 
   const finishAudioRecording = useCallback(
     async (subtrackId: string) => {
+      beginPendingSave(subtrackId);
       activeRecordingSessionRef.current = null;
       if (recordTimerRef.current !== null) {
         window.clearTimeout(recordTimerRef.current);
@@ -420,27 +484,34 @@ export default function App() {
           )
         );
 
+        const subName = getSubtrackName(subtrackId, "Audio");
         const newClip: Clip = {
           id: clipId,
           subtrackId,
           ownerId: userId,
-          name: "Audio Take",
+          name: `${subName} · Take`,
           startBeat: 0,
           durationBeats,
           type: "audio",
           audioHash,
           peaks,
         };
-        addClip(newClip);
-        shareViaServer(clipId, take.blob);
+        if (addClip(newClip)) {
+          shareViaServer(clipId, take.blob);
+        }
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to save recorded audio";
         setStatusMessage(message);
+      } finally {
+        endPendingSave(subtrackId);
       }
     },
     [
       addClip,
+      beginPendingSave,
+      endPendingSave,
+      getSubtrackName,
       meta.bpm,
       meta.loopBars,
       setIsRecording,
@@ -462,47 +533,57 @@ export default function App() {
 
       const takeIds: string[] = [];
       const saveTake = async (take: ContinuousTake, signal: AbortSignal) => {
-        const clipId = createId("clip");
-        const n = takeIds.length + 1;
-        let clip: Clip;
-        let upload: Blob | null = null;
-        if (take.kind === "midi") {
-          clip = {
-            id: clipId,
+        beginPendingSave(subtrackId);
+        try {
+          const clipId = createId("clip");
+          const n = takeIds.length + 1;
+          const subName = getSubtrackName(
             subtrackId,
-            ownerId: userId,
-            name: `Synth Take ${n} (${take.midiNotes.length} notes)`,
-            startBeat: take.startBeat,
-            durationBeats: take.durationBeats,
-            type: "midi",
-            midiNotes: take.midiNotes,
-          };
-        } else {
-          const blob = encodeWavMono(take.pcm, take.sampleRate);
-          const buffer = new AudioBuffer({
-            length: take.pcm.length,
-            sampleRate: take.sampleRate,
-          });
-          buffer.copyToChannel(take.pcm, 0);
-          const audioHash = await clipAudio.addLocal(blob);
-          upload = blob;
-          clip = {
-            id: clipId,
-            subtrackId,
-            ownerId: userId,
-            name: `Take ${n}`,
-            startBeat: take.startBeat,
-            durationBeats: take.durationBeats,
-            type: "audio",
-            audioHash,
-            peaks: extractWaveformPeaks(buffer, 128),
-          };
+            take.kind === "midi" ? "Synth" : "Audio"
+          );
+          let clip: Clip;
+          let upload: Blob | null = null;
+          if (take.kind === "midi") {
+            clip = {
+              id: clipId,
+              subtrackId,
+              ownerId: userId,
+              name: `${subName} · Take ${n} (${take.midiNotes.length} notes)`,
+              startBeat: take.startBeat,
+              durationBeats: take.durationBeats,
+              type: "midi",
+              midiNotes: take.midiNotes,
+            };
+          } else {
+            const blob = encodeWavMono(take.pcm, take.sampleRate);
+            const buffer = new AudioBuffer({
+              length: take.pcm.length,
+              sampleRate: take.sampleRate,
+            });
+            buffer.copyToChannel(take.pcm, 0);
+            const audioHash = await clipAudio.addLocal(blob);
+            upload = blob;
+            clip = {
+              id: clipId,
+              subtrackId,
+              ownerId: userId,
+              name: `${subName} · Take ${n}`,
+              startBeat: take.startBeat,
+              durationBeats: take.durationBeats,
+              type: "audio",
+              audioHash,
+              peaks: extractWaveformPeaks(buffer, 128),
+            };
+          }
+          if (signal.aborted) return; // unmounted / room changed meanwhile
+          // Newest pass is active; earlier passes of this recording are muted.
+          if (addClip(clip, takeIds)) {
+            takeIds.push(clipId);
+            if (upload) shareViaServer(clipId, upload);
+          }
+        } finally {
+          endPendingSave(subtrackId);
         }
-        if (signal.aborted) return; // unmounted / room changed meanwhile
-        // Newest pass is active; earlier passes of this recording are muted.
-        addClip(clip, takeIds);
-        takeIds.push(clipId);
-        if (upload) shareViaServer(clipId, upload);
       };
 
       await continuousRecorder.start(kind, {
@@ -535,6 +616,9 @@ export default function App() {
     },
     [
       addClip,
+      beginPendingSave,
+      endPendingSave,
+      getSubtrackName,
       setArmedStartBeat,
       setAudioUnlocked,
       setIsPlaying,
@@ -814,8 +898,11 @@ export default function App() {
               remoteDragsByClipId={remoteDragsByClipId}
               onToggleExpand={toggleTrackExpanded}
               onAddSubtrack={handleAddSubtrack}
+              onRenameSubtrack={renameSubtrack}
+              onDeleteSubtrack={handleDeleteSubtrack}
               onDragPreview={handleDragPreview}
               onCommitMoveClip={moveClip}
+              onRenameClip={renameClip}
               onDeleteClip={deleteClip}
               onToggleMuteClip={setClipMuted}
               onSetClipsMuted={setClipsMuted}

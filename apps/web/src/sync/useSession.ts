@@ -271,13 +271,83 @@ export function useSession({
     [userId]
   );
 
+  const renameSubtrack = useCallback(
+    (subtrackId: string, name: string) => {
+      const client = clientRef.current;
+      const existing = client?.subtracksMap.get(subtrackId);
+      const clean = name.trim().slice(0, 32);
+      if (
+        !client ||
+        !existing ||
+        existing.parentId !== userId ||
+        clean.length === 0 ||
+        existing.name === clean
+      ) {
+        return;
+      }
+      client.doc.transact(() => {
+        client.subtracksMap.set(subtrackId, { ...existing, name: clean });
+      });
+    },
+    [userId]
+  );
+
+  const deleteSubtrack = useCallback(
+    (subtrackId: string): boolean => {
+      const client = clientRef.current;
+      const existing = client?.subtracksMap.get(subtrackId);
+      if (!client || !existing || existing.parentId !== userId) return false;
+      const track = client.tracksMap.get(userId);
+      if (!track || track.subtrackIds.length <= 1) return false;
+
+      const ownedAudioUrls: string[] = [];
+      client.doc.transact(() => {
+        const toDelete: string[] = [];
+        client.clipsMap.forEach((clip, clipId) => {
+          if (clip.subtrackId === subtrackId && clip.ownerId === userId) {
+            toDelete.push(clipId);
+            if (
+              clip.type === "audio" &&
+              clip.audioUrl &&
+              !clip.audioUrl.startsWith("blob:")
+            ) {
+              ownedAudioUrls.push(clip.audioUrl);
+            }
+          }
+        });
+        for (const clipId of toDelete) {
+          client.clipsMap.delete(clipId);
+        }
+        client.subtracksMap.delete(subtrackId);
+        client.tracksMap.set(userId, {
+          ...track,
+          subtrackIds: track.subtrackIds.filter((id) => id !== subtrackId),
+        });
+      });
+
+      if (HAS_SERVER && roomKey.length === 0) {
+        for (const audioUrl of ownedAudioUrls) {
+          void fetch(resolveAudioUrl(audioUrl), { method: "DELETE" }).catch(
+            () => undefined
+          );
+        }
+      }
+
+      return true;
+    },
+    [roomKey, userId]
+  );
+
   /** Add a clip; `muteClipIds` (own clips) are muted in the same transaction. */
-  const addClip = useCallback((clip: Clip, muteClipIds: string[] = []) => {
+  const addClip = useCallback((clip: Clip, muteClipIds: string[] = []): boolean => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client) return false;
     const stampedClip: Clip =
       clip.createdAt === undefined ? { ...clip, createdAt: Date.now() } : clip;
+    let added = false;
     client.doc.transact(() => {
+      const sub = client.subtracksMap.get(stampedClip.subtrackId);
+      if (!sub) return;
       for (const id of muteClipIds) {
         const prev = client.clipsMap.get(id);
         // Already-muted passes are left alone: no rewrite, no traffic.
@@ -286,14 +356,15 @@ export function useSession({
         }
       }
       client.clipsMap.set(stampedClip.id, stampedClip);
-      const sub = client.subtracksMap.get(stampedClip.subtrackId);
-      if (sub && !sub.clipIds.includes(stampedClip.id)) {
+      if (!sub.clipIds.includes(stampedClip.id)) {
         client.subtracksMap.set(sub.id, {
           ...sub,
           clipIds: [...sub.clipIds, stampedClip.id],
         });
       }
+      added = true;
     });
+    return added;
   }, []);
 
   const setClipMuted = useCallback(
@@ -333,6 +404,27 @@ export function useSession({
       if (!client || !existing || existing.ownerId !== userId) return;
       client.doc.transact(() => {
         client.clipsMap.set(clipId, { ...existing, audioUrl });
+      });
+    },
+    [userId]
+  );
+
+  const renameClip = useCallback(
+    (clipId: string, name: string) => {
+      const client = clientRef.current;
+      const existing = client?.clipsMap.get(clipId);
+      const clean = name.trim().slice(0, 48);
+      if (
+        !client ||
+        !existing ||
+        existing.ownerId !== userId ||
+        clean.length === 0 ||
+        existing.name === clean
+      ) {
+        return;
+      }
+      client.doc.transact(() => {
+        client.clipsMap.set(clipId, { ...existing, name: clean });
       });
     },
     [userId]
@@ -403,10 +495,13 @@ export function useSession({
     setLoopBars,
     toggleTrackExpanded,
     addSubtrack,
+    renameSubtrack,
+    deleteSubtrack,
     addClip,
     setClipMuted,
     setClipsMuted,
     setClipAudioUrl,
+    renameClip,
     moveClip,
     deleteClip,
     updateAwareness,

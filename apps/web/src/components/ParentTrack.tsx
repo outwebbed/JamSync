@@ -26,8 +26,11 @@ interface ParentTrackProps {
   remoteDragsByClipId?: Record<string, RemoteDragInfo>;
   onToggleExpand: (trackId: string) => void;
   onAddSubtrack: (trackId: string, type: "audio" | "midi") => void;
+  onRenameSubtrack?: (subtrackId: string, name: string) => void;
+  onDeleteSubtrack?: (subtrackId: string) => void;
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
   onCommitMoveClip: (clipId: string, newStartBeat: number) => void;
+  onRenameClip?: (clipId: string, name: string) => void;
   onDeleteClip: (clipId: string) => void;
   onToggleMuteClip?: (clipId: string, muted: boolean) => void;
   onSetClipsMuted?: (changes: Record<string, boolean>) => void;
@@ -46,8 +49,11 @@ export function ParentTrack({
   remoteDragsByClipId = {},
   onToggleExpand,
   onAddSubtrack,
+  onRenameSubtrack,
+  onDeleteSubtrack,
   onDragPreview,
   onCommitMoveClip,
+  onRenameClip,
   onDeleteClip,
   onToggleMuteClip,
   onSetClipsMuted,
@@ -261,12 +267,16 @@ export function ParentTrack({
               color={track.color}
               loopBars={loopBars}
               isOwner={isOwner}
+              canDeleteSubtrack={isOwner && subtracks.length > 1}
               isRemoteRecordingOnLane={
                 isRecordingRemote && remoteArmedSubtrackId === subtrack.id
               }
               remoteDragsByClipId={remoteDragsByClipId}
+              onRenameSubtrack={onRenameSubtrack}
+              onDeleteSubtrack={onDeleteSubtrack}
               onDragPreview={onDragPreview}
               onCommitMoveClip={onCommitMoveClip}
+              onRenameClip={onRenameClip}
               onDeleteClip={onDeleteClip}
               onToggleMuteClip={onToggleMuteClip}
               onSetClipsMuted={onSetClipsMuted}
