@@ -19,28 +19,65 @@ export function attachAudioSync(transport: Transport): () => void {
   const wantAll = () => clipAudio.hashesWanted().forEach((h) => want(h));
 
   // Cooldown per `(peer, hash)` prevents repeated OPFS reads / send amplification
-  // if a misbehaving peer spams `want` requests.
-  const recentServes = new Map<string, number>();
+  // if a misbehaving peer spams `want` requests. Active (unexpired) cooldowns
+  // are never evicted: if a peer or global table remains full after purging
+  // expired entries, new requests are rejected until cooldowns expire.
+  const recentServesByPeer = new Map<string, Map<string, number>>();
+  let totalRecentServes = 0;
+
+  const purgeExpiredForPeer = (peer: string, peerMap: Map<string, number>, now: number): void => {
+    for (const [h, ts] of peerMap) {
+      if (now - ts >= P2P_LIMITS.WANT_RESPONSE_COOLDOWN_MS) {
+        peerMap.delete(h);
+        totalRecentServes = Math.max(0, totalRecentServes - 1);
+      }
+    }
+    if (peerMap.size === 0) {
+      recentServesByPeer.delete(peer);
+    }
+  };
+
+  const purgeAllExpired = (now: number): void => {
+    for (const [p, peerMap] of Array.from(recentServesByPeer.entries())) {
+      purgeExpiredForPeer(p, peerMap, now);
+    }
+  };
 
   const shouldServe = (peer: string, hash: string): boolean => {
     const now = Date.now();
-    const key = `${peer}:${hash}`;
-    const last = recentServes.get(key);
-    if (last !== undefined && now - last < P2P_LIMITS.WANT_RESPONSE_COOLDOWN_MS) {
-      return false;
-    }
-    if (recentServes.size >= P2P_LIMITS.MAX_WANT_COOLDOWN_ENTRIES) {
-      for (const [k, ts] of recentServes) {
-        if (now - ts >= P2P_LIMITS.WANT_RESPONSE_COOLDOWN_MS) {
-          recentServes.delete(k);
+    let peerMap = recentServesByPeer.get(peer);
+    if (peerMap) {
+      const last = peerMap.get(hash);
+      if (last !== undefined) {
+        if (now - last < P2P_LIMITS.WANT_RESPONSE_COOLDOWN_MS) {
+          return false;
+        }
+        peerMap.delete(hash);
+        totalRecentServes = Math.max(0, totalRecentServes - 1);
+      }
+      if (peerMap.size >= P2P_LIMITS.MAX_WANT_COOLDOWN_ENTRIES_PER_PEER) {
+        purgeExpiredForPeer(peer, peerMap, now);
+        peerMap = recentServesByPeer.get(peer);
+        if (peerMap && peerMap.size >= P2P_LIMITS.MAX_WANT_COOLDOWN_ENTRIES_PER_PEER) {
+          return false;
         }
       }
-      if (recentServes.size >= P2P_LIMITS.MAX_WANT_COOLDOWN_ENTRIES) {
-        const oldest = recentServes.keys().next().value;
-        if (oldest !== undefined) recentServes.delete(oldest);
+    }
+
+    if (totalRecentServes >= P2P_LIMITS.MAX_WANT_COOLDOWN_ENTRIES) {
+      purgeAllExpired(now);
+      peerMap = recentServesByPeer.get(peer);
+      if (totalRecentServes >= P2P_LIMITS.MAX_WANT_COOLDOWN_ENTRIES) {
+        return false;
       }
     }
-    recentServes.set(key, now);
+
+    if (!peerMap) {
+      peerMap = new Map<string, number>();
+      recentServesByPeer.set(peer, peerMap);
+    }
+    peerMap.set(hash, now);
+    totalRecentServes += 1;
     return true;
   };
 
@@ -80,9 +117,10 @@ export function attachAudioSync(transport: Transport): () => void {
   clipAudio.setWantHandler((hash) => want(hash));
   transport.onPeerJoin(wantAll);
   transport.onPeerLeave((peer) => {
-    const prefix = `${peer}:`;
-    for (const key of recentServes.keys()) {
-      if (key.startsWith(prefix)) recentServes.delete(key);
+    const peerMap = recentServesByPeer.get(peer);
+    if (peerMap) {
+      totalRecentServes = Math.max(0, totalRecentServes - peerMap.size);
+      recentServesByPeer.delete(peer);
     }
   });
   // Retry while takes are missing (the holder may have joined after our first ask).
@@ -90,7 +128,8 @@ export function attachAudioSync(transport: Transport): () => void {
 
   return () => {
     window.clearInterval(timer);
-    recentServes.clear();
+    recentServesByPeer.clear();
+    totalRecentServes = 0;
     clipAudio.setWantHandler(null);
   };
 }

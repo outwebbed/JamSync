@@ -34,24 +34,36 @@ export const P2P_LIMITS = {
   AUDIO_HASH_HEADER_BYTES: 64,
   /** Max total Trystero action payload (`blob` header + max audio blob). */
   MAX_RECEIVE_BYTES: 25 * 1024 * 1024 + 64,
-  /** Max Yjs document update payload (4 MB). */
+  /** Max single Yjs incremental update payload (4 MiB). */
   MAX_YJS_UPDATE_BYTES: 4 * 1024 * 1024,
-  /** Max Yjs state vector payload (64 KB). */
+  /** Chunk payload size for multi-frame Yjs sync transfers (2 MiB). */
+  MAX_YJS_SYNC_CHUNK_BYTES: 2 * 1024 * 1024,
+  /** Binary header size for chunked Yjs sync frames (transferId + idx + count + totalBytes). */
+  YJS_SYNC_HEADER_BYTES: 12,
+  /** Max reassembled Yjs document sync transfer size (24 MiB). */
+  MAX_YJS_SYNC_BYTES: 24 * 1024 * 1024,
+  /** Global in-flight reassembly byte cap across all peers (48 MiB). */
+  MAX_TOTAL_INBOUND_SYNC_BYTES: 48 * 1024 * 1024,
+  /** Timeout for incomplete chunked Yjs sync transfers (30s). */
+  YJS_SYNC_TRANSFER_TIMEOUT_MS: 30_000,
+  /** Max Yjs state vector payload (64 KiB). */
   MAX_STATE_VECTOR_BYTES: 64 * 1024,
-  /** Max Yjs awareness presence payload (64 KB). */
+  /** Max Yjs awareness presence payload (64 KiB). */
   MAX_AWARENESS_BYTES: 64 * 1024,
   /** Max concurrent missing audio hashes tracked/broadcast per room. */
   MAX_PENDING_AUDIO_HASHES: 256,
   /** Cooldown per `(peer, hash)` before re-serving the same blob on `want`. */
   WANT_RESPONSE_COOLDOWN_MS: 2_000,
-  /** Max tracked `(peer, hash)` cooldown entries in memory. */
+  /** Max active `(peer, hash)` cooldown entries tracked per peer. */
+  MAX_WANT_COOLDOWN_ENTRIES_PER_PEER: 256,
+  /** Max active `(peer, hash)` cooldown entries tracked across all peers. */
   MAX_WANT_COOLDOWN_ENTRIES: 512,
 } as const;
 
 export interface TurnServerConfig {
   urls: string[];
-  username?: string;
-  credential?: string;
+  username: string;
+  credential: string;
 }
 
 /**
@@ -85,13 +97,90 @@ export function parseNostrRelays(raw?: string): string[] {
 }
 
 // RFC 7065 TURN URI pattern: turn[s]:<host>[:<port>][?transport=udp|tcp]
-// (WHATWG `new URL` treats `turn:` as a non-special scheme with an empty hostname.)
-const TURN_URI_RE =
-  /^turns?:(?:\/\/)?(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::\d{1,5})?(?:\?transport=(?:udp|tcp))?$/i;
+// Rejects `//` authority prefixes, paths, userinfo, and unsupported query params.
+const TURN_URI_STRUCTURE_RE =
+  /^(turns?):([^/?#@\s]+)(?:\?transport=(udp|tcp))?$/i;
+const IPV6_HOSTPORT_RE = /^\[([0-9a-fA-F:]+)\](?::(\d+))?$/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const DNS_LABEL_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+const VALID_PORT_RE = /^[1-9]\d{0,4}$/;
+
+function isValidPort(portStr: string | undefined): boolean {
+  if (portStr === undefined) return true;
+  if (!VALID_PORT_RE.test(portStr)) return false;
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function isValidTurnHost(host: string): boolean {
+  if (!host || host.length > 253) return false;
+
+  const ipv4Match = IPV4_RE.exec(host);
+  if (ipv4Match) {
+    return ipv4Match.slice(1).every((octet) => {
+      if (octet.length > 1 && octet.startsWith("0")) return false;
+      const num = Number(octet);
+      return Number.isInteger(num) && num >= 0 && num <= 255;
+    });
+  }
+
+  if (host.startsWith(".") || host.endsWith(".") || host.includes("..")) {
+    return false;
+  }
+  const labels = host.split(".");
+  if (!labels.every((label) => DNS_LABEL_RE.test(label))) return false;
+  // Reject numeric-only final labels (e.g. `12345` or invalid IPv4 `999.999.999.999`).
+  const lastLabel = labels[labels.length - 1]!;
+  return !/^\d+$/.test(lastLabel);
+}
+
+/**
+ * Strictly validate an RFC 7065 TURN URI (`turn:` or `turns:`) including
+ * host syntax, port range (1–65535), and absence of `//` or `#`.
+ */
+export function isValidTurnUri(uri: string): boolean {
+  if (!uri || uri.includes("#")) return false;
+  const match = TURN_URI_STRUCTURE_RE.exec(uri);
+  if (!match) return false;
+
+  const hostPort = match[2]!;
+  if (hostPort.startsWith("[")) {
+    const v6Match = IPV6_HOSTPORT_RE.exec(hostPort);
+    if (!v6Match) return false;
+    const [, ipv6, portStr] = v6Match;
+    if (!ipv6 || !ipv6.includes(":") || !isValidPort(portStr)) return false;
+    try {
+      const parsed = new URL(`http://${hostPort}`);
+      return parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]");
+    } catch {
+      return false;
+    }
+  }
+
+  if (hostPort.includes("[") || hostPort.includes("]")) return false;
+  const colonIdx = hostPort.indexOf(":");
+  if (colonIdx !== -1 && hostPort.indexOf(":", colonIdx + 1) !== -1) {
+    return false;
+  }
+
+  const host = colonIdx === -1 ? hostPort : hostPort.slice(0, colonIdx);
+  const portStr = colonIdx === -1 ? undefined : hostPort.slice(colonIdx + 1);
+  if (!isValidTurnHost(host) || !isValidPort(portStr)) return false;
+
+  try {
+    const parsed = new URL(`http://${hostPort}`);
+    return parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Parse optional TURN relay URLs and credentials from environment variables.
- * Returns an empty array when no valid `turn:` / `turns:` URLs are provided.
+ * Returns an empty array unless both valid `turn:` / `turns:` URLs and
+ * complete credentials (`username` + `credential`) are provided, because
+ * `RTCPeerConnection` rejects credential-less TURN entries with
+ * `InvalidAccessError`.
  */
 export function parseTurnConfig(
   rawUrls?: string,
@@ -104,15 +193,8 @@ export function parseTurnConfig(
   const valid = new Set<string>();
   for (const part of trimmedRaw.split(",")) {
     const trimmed = part.trim();
-    if (!trimmed || trimmed.includes("#")) continue;
-    if (!TURN_URI_RE.test(trimmed)) continue;
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === "turn:" || parsed.protocol === "turns:") {
-        valid.add(trimmed);
-      }
-    } catch {
-      // Ignore malformed TURN URIs
+    if (isValidTurnUri(trimmed)) {
+      valid.add(trimmed);
     }
   }
 
@@ -120,11 +202,18 @@ export function parseTurnConfig(
 
   const username = (rawUsername ?? "").trim();
   const credential = (rawCredential ?? "").trim();
+  if (!username || !credential) {
+    console.warn(
+      "JamSync: ignoring VITE_TURN_URLS because both VITE_TURN_USERNAME and VITE_TURN_CREDENTIAL are required."
+    );
+    return [];
+  }
+
   return [
     {
       urls: [...valid],
-      ...(username ? { username } : {}),
-      ...(credential ? { credential } : {}),
+      username,
+      credential,
     },
   ];
 }
