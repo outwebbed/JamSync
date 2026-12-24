@@ -156,9 +156,7 @@ export function SubtrackLane({
   const laneMinHeight = Math.max(64, (maxSlot + 1) * 17 + 34);
 
   const handleToggleArm = () => {
-    if (!isOwner) return;
-    if (recordStarting || isRecording || countInBeat !== null || armedStartBeat !== null)
-      return;
+    if (!isOwner || isBusyRecording) return;
     setArmedSubtrackId(isArmed ? null : subtrack.id);
   };
 
