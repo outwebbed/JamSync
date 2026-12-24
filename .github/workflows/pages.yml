@@ -66,6 +66,11 @@ jobs:
       cancel-in-progress: true
     env:
       VITE_SERVER_URL: ${{ vars.JAMSYNC_SERVER_URL }}
+      VITE_NOSTR_RELAYS: ${{ vars.JAMSYNC_NOSTR_RELAYS }}
+      VITE_TURN_URLS: ${{ vars.JAMSYNC_TURN_URLS }}
+      VITE_TURN_USERNAME: ${{ vars.JAMSYNC_TURN_USERNAME }}
+      VITE_TURN_CREDENTIAL: ${{ vars.JAMSYNC_TURN_CREDENTIAL }}
+      VITE_ICE_RELAY_ONLY: ${{ vars.JAMSYNC_ICE_RELAY_ONLY }}
     steps:
       - uses: actions/checkout@v4
         with:
