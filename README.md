@@ -128,9 +128,9 @@ No server is required; every member keeps a full copy of what the room has made.
 - **Data model:** a Yjs `Y.Doc` per room, saved in the browser with `y-indexeddb` (loads offline; keyed by room, and by PR number on PR previews).
 - **Peers:** [Trystero](https://github.com/dmotz/trystero) finds peers through public Nostr relays, then Yjs updates and presence (Awareness) flow over end-to-end encrypted WebRTC. On join, peers swap state vectors and send each other whatever is missing.
 - **Audio:** takes are content-addressed. The SHA-256 of the recorded blob is stored in OPFS (`audio/<hash>`) and referenced from the clip as `audioHash`. Missing takes are requested from peers by hash and verified before they are stored; the clip shows "fetching…" meanwhile.
-- **Optional server:** if `VITE_SERVER_URL` is set, `y-websocket` and audio upload run in addition to P2P.
+- **Optional server:** if `VITE_SERVER_URL` is set, `y-websocket` and audio upload run in addition to P2P for **open (unkeyed) rooms** only; private `#key=` rooms bypass the server and stay strictly end-to-end encrypted P2P with key-scoped local storage.
 - **Dev/tests:** `?transport=bc` syncs tabs of one browser over `BroadcastChannel` (default in `pnpm dev`; use `?transport=nostr` there for real P2P). It is also the fallback if Trystero fails to load.
-- **Private rooms:** add `#key=<secret>` to the URL (never sent to a server); it becomes the Trystero room password and the copy-link button keeps it. Without a key, anyone who knows the room name can join.
+- **Private rooms & local history:** New sessions automatically prefill a collision-resistant room ID (`<adjective>-<noun>-<6-char>`) and generate a 128-bit `#key=<secret>` URL fragment (never sent to a server; becomes the Trystero E2E room password and is preserved by the copy-link button). Returning visitors can pick from a dropdown of previously visited local sessions (discovered from `localStorage` and browser `IndexedDB`) or start a new room. Without a key, anyone who knows the room name can join.
 
 Limitations: peers must be online at the same time to exchange takes (nobody is hosting), and peers behind strict NATs need a TURN relay (not configured).
 

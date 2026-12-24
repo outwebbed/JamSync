@@ -49,25 +49,36 @@ export class JamSyncYjsClient {
   readonly subtracksMap: Y.Map<Subtrack>;
   readonly clipsMap: Y.Map<Clip>;
 
+  private readonly roomKey: string;
   private readonly persistence: IndexeddbPersistence | null = null;
   private readonly ws: WebsocketProvider | null = null;
   private p2p: P2PProvider | null = null;
   private detachAudioSync: (() => void) | null = null;
   private destroyed = false;
-  private status: SyncStatus = {
-    transport: "loading",
-    peers: 0,
-    server: HAS_SERVER ? "connecting" : "off",
-  };
+  private status: SyncStatus;
   private statusListeners = new Set<(s: SyncStatus) => void>();
   private markRemoteSynced: () => void = () => undefined;
 
   private localAwarenessState: UserAwareness;
   private lastLevelBroadcastMs = 0;
 
-  constructor(roomId: string, initialUser: UserAwareness) {
+  constructor(
+    roomId: string,
+    initialUser: UserAwareness,
+    roomKey = getRoomKey()
+  ) {
     this.roomId = roomId;
+    this.roomKey = roomKey;
     this.localAwarenessState = { ...initialUser };
+
+    // Private keyed rooms never connect to the unauthenticated WebSocket server
+    // so `#key=` secrets and encrypted room content never leak to a server.
+    const useServer = HAS_SERVER && this.roomKey.length === 0;
+    this.status = {
+      transport: "loading",
+      peers: 0,
+      server: useServer ? "connecting" : "off",
+    };
 
     this.doc = new Y.Doc();
     this.metaMap = this.doc.getMap<unknown>("meta");
@@ -83,11 +94,11 @@ export class JamSyncYjsClient {
       this.markRemoteSynced = resolve;
     });
 
-    // Every member keeps a full local copy of the doc, per room (and per PR
-    // preview, which shares this origin with the main site).
+    // Every member keeps a full local copy of the doc, scoped by room, preview,
+    // and (when set) a local fingerprint of the room key.
     try {
       this.persistence = new IndexeddbPersistence(
-        `jamsync:${localRoomKey(roomId)}`,
+        `jamsync:${localRoomKey(roomId, this.roomKey)}`,
         this.doc
       );
       this.ready = this.persistence.whenSynced.then(() => undefined);
@@ -95,8 +106,8 @@ export class JamSyncYjsClient {
       this.ready = Promise.resolve(); // IndexedDB unavailable: memory only
     }
 
-    // Optional server: just one more Yjs provider next to P2P.
-    if (HAS_SERVER) {
+    // Optional server (open/unkeyed rooms only): one more Yjs provider next to P2P.
+    if (useServer) {
       this.ws = new WebsocketProvider(serverWsUrl(), roomId, this.doc, {
         awareness: this.awareness,
       });
@@ -123,13 +134,15 @@ export class JamSyncYjsClient {
     let transport: Transport | null = null;
     if (!useBc) {
       try {
-        transport = await createTrysteroTransport(this.roomId, getRoomKey());
+        transport = await createTrysteroTransport(this.roomId, this.roomKey);
       } catch (err) {
         console.warn("JamSync: Trystero unavailable, using local tabs only", err);
       }
     }
     if (!transport && typeof BroadcastChannel !== "undefined") {
-      transport = createBroadcastTransport(localRoomKey(this.roomId));
+      transport = createBroadcastTransport(
+        localRoomKey(this.roomId, this.roomKey)
+      );
     }
     if (this.destroyed) {
       transport?.leave();

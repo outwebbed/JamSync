@@ -11,6 +11,8 @@ import {
   Circle,
   Copy,
   Keyboard,
+  Lock,
+  LockOpen,
   Pause,
   Play,
   Square,
@@ -18,7 +20,6 @@ import {
   VolumeX,
 } from "lucide-react";
 import { audioEngine } from "../audio/engine";
-import { getRoomKey } from "../config";
 import type { SyncStatus } from "../sync/yjsClient";
 import { useLocalStore } from "../store/useLocalStore";
 import { LatencyPopover } from "./LatencyPopover";
@@ -26,6 +27,7 @@ import { VersionDialog } from "./VersionDialog";
 
 interface TransportBarProps {
   roomId: string;
+  roomKey?: string;
   bpm: number;
   loopBars: number;
   syncStatus: SyncStatus;
@@ -59,6 +61,7 @@ function describeStatus(s: SyncStatus): { label: string; color: string } {
 
 export function TransportBar({
   roomId,
+  roomKey = "",
   bpm,
   loopBars,
   syncStatus,
@@ -69,6 +72,7 @@ export function TransportBar({
   onToggleRecord,
   canRecord = false,
 }: TransportBarProps) {
+  const isPrivateRoom = roomKey.length > 0;
   const isPlaying = useLocalStore((s) => s.isPlaying);
   const isRecording = useLocalStore((s) => s.isRecording);
   const countInBeat = useLocalStore((s) => s.countInBeat);
@@ -152,8 +156,7 @@ export function TransportBar({
     const url = new URL(window.location.href);
     url.searchParams.set("room", roomId);
     // The optional room key lives in the fragment, so it never reaches a server.
-    const key = getRoomKey();
-    url.hash = key ? `key=${encodeURIComponent(key)}` : "";
+    url.hash = roomKey.length > 0 ? `key=${encodeURIComponent(roomKey)}` : "";
     try {
       await navigator.clipboard.writeText(url.toString());
       setCopiedLink(true);
@@ -198,14 +201,32 @@ export function TransportBar({
         <button
           type="button"
           onClick={handleCopyRoomLink}
-          title="Copy shareable room link (includes #key if set)"
+          title={
+            isPrivateRoom
+              ? "Private room (E2E encrypted via #key) — click to copy full invite link"
+              : "Open room (no #key) — anyone with this room name can join. Click to copy link"
+          }
           className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-2.5 py-1 text-xs text-zinc-300 transition cursor-pointer"
         >
           <span className={`h-2 w-2 rounded-full ${statusColor}`} />
+          {isPrivateRoom ? (
+            <Lock
+              aria-label="Private room"
+              className="h-3 w-3 text-emerald-400 shrink-0"
+            />
+          ) : (
+            <LockOpen
+              aria-label="Open room"
+              className="h-3 w-3 text-amber-400 shrink-0"
+            />
+          )}
           <span className="font-mono text-zinc-200">{roomId}</span>
           <span className="text-zinc-500">{label}</span>
           {copiedLink ? (
-            <Check className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+              <Check className="h-3.5 w-3.5" />
+              <span>{isPrivateRoom ? "Copied invite" : "Copied"}</span>
+            </span>
           ) : (
             <Copy className="h-3.5 w-3.5 text-zinc-500" />
           )}

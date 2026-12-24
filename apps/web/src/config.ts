@@ -50,7 +50,32 @@ export function getRoomKey(): string {
   return new URLSearchParams(window.location.hash.replace(/^#/, "")).get("key") ?? "";
 }
 
-/** Local-only namespace for a room: preview prefix + room id. */
-export function localRoomKey(roomId: string): string {
-  return PREVIEW_PREFIX ? `${PREVIEW_PREFIX}:${roomId}` : roomId;
+/**
+ * Deterministic 64-bit fingerprint of a non-empty room key, used only locally
+ * (IndexedDB DB name, BroadcastChannel name, and local history deduplication)
+ * so differently keyed rooms with the same slug never share storage or local
+ * tab traffic. Never sent to any server.
+ */
+export function roomKeyFingerprint(roomKey: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < roomKey.length; i++) {
+    const ch = roomKey.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const part1 = (h1 >>> 0).toString(36).padStart(7, "0");
+  const part2 = (h2 >>> 0).toString(36).padStart(7, "0");
+  return `k_${part1}${part2}`;
+}
+
+/**
+ * Local-only namespace for a room: preview prefix + room id + optional key
+ * fingerprint so keyed and unkeyed rooms stay isolated locally.
+ */
+export function localRoomKey(roomId: string, roomKey = ""): string {
+  const base = PREVIEW_PREFIX ? `${PREVIEW_PREFIX}:${roomId}` : roomId;
+  return roomKey.length > 0 ? `${base}#${roomKeyFingerprint(roomKey)}` : base;
 }
