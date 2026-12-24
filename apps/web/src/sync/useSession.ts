@@ -17,6 +17,7 @@ import { JamSyncYjsClient, type SyncStatus } from "./yjsClient";
 
 interface UseSessionOptions {
   roomId: string;
+  roomKey: string;
   userId: string;
   userName: string;
   userColor: string;
@@ -29,6 +30,7 @@ function createId(prefix: string): string {
 
 export function useSession({
   roomId,
+  roomKey,
   userId,
   userName,
   userColor,
@@ -39,7 +41,7 @@ export function useSession({
   const [syncStatus, setSyncStatus] = useState<SyncStatus>({
     transport: "loading",
     peers: 0,
-    server: HAS_SERVER ? "connecting" : "off",
+    server: HAS_SERVER && roomKey.length === 0 ? "connecting" : "off",
   });
   const [meta, setMeta] = useState<SessionMeta>({
     id: roomId,
@@ -117,15 +119,19 @@ export function useSession({
     if (!enabled) return;
 
     requestPersistentStorage();
-    const client = new JamSyncYjsClient(roomId, {
-      userId,
-      name: userName,
-      color: userColor,
-      isRecording: false,
-      armedSubtrackId: null,
-      inputLevel: 0,
-      draggingClip: null,
-    });
+    const client = new JamSyncYjsClient(
+      roomId,
+      {
+        userId,
+        name: userName,
+        color: userColor,
+        isRecording: false,
+        armedSubtrackId: null,
+        inputLevel: 0,
+        draggingClip: null,
+      },
+      roomKey
+    );
     clientRef.current = client;
 
     const refreshStateFromDoc = () => {
@@ -194,7 +200,7 @@ export function useSession({
       client.destroy();
       clientRef.current = null;
     };
-  }, [enabled, ensureContributorTrackOnClient, roomId, userColor, userId, userName]);
+  }, [enabled, ensureContributorTrackOnClient, roomId, roomKey, userColor, userId, userName]);
 
   const setBpm = useCallback((nextBpm: number) => {
     const safe = clampBpm(nextBpm);
@@ -366,9 +372,10 @@ export function useSession({
         }
       });
 
-      // Best-effort server blob cleanup for audio clips
+      // Best-effort server blob cleanup for open-room audio clips only
       if (
         HAS_SERVER &&
+        roomKey.length === 0 &&
         existing.type === "audio" &&
         existing.audioUrl &&
         !existing.audioUrl.startsWith("blob:")
@@ -378,7 +385,7 @@ export function useSession({
         );
       }
     },
-    [userId]
+    [roomKey, userId]
   );
 
   const updateAwareness = useCallback((patch: Partial<UserAwareness>) => {

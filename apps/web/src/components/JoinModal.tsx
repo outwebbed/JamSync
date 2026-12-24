@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { CONTRIBUTOR_COLORS } from "@jamsync/shared";
 import {
   AlertTriangle,
@@ -74,7 +74,8 @@ export function JoinModal({
   );
   const [privateRoom, setPrivateRoom] = useState(true);
   const [pastedKey, setPastedKey] = useState<string | null>(null);
-  const [hasUserInteracted, setHasUserInteracted] = useState(false);
+  const [pastedFromUrl, setPastedFromUrl] = useState(false);
+  const hasUserInteractedRef = useRef(false);
 
   // Also discover any rooms stored only in IndexedDB (`jamsync:<room>`)
   useEffect(() => {
@@ -84,7 +85,7 @@ export function JoinModal({
       setLocalRooms(rooms);
       if (rooms.length > 0) {
         setSelectedStorageId((prev) => prev || rooms[0]?.storageId || "");
-        if (!urlRoom && !hasUserInteracted) {
+        if (!urlRoom && !hasUserInteractedRef.current) {
           setMode((current) => (current === "new" ? "previous" : current));
         }
       }
@@ -92,7 +93,7 @@ export function JoinModal({
     return () => {
       cancelled = true;
     };
-  }, [hasUserInteracted, urlRoom]);
+  }, [urlRoom]);
 
   const selectedPrevious =
     localRooms.find((r) => r.storageId === selectedStorageId) ??
@@ -103,38 +104,42 @@ export function JoinModal({
   const hasExplicitUrlKey = urlRoomKey.length > 0;
 
   const handleSelectMode = (nextMode: RoomMode) => {
-    setHasUserInteracted(true);
+    hasUserInteractedRef.current = true;
     setConfirmOpenUnknown(false);
     setMode(nextMode);
   };
 
   const handleNewRoomInput = (value: string) => {
-    setHasUserInteracted(true);
+    hasUserInteractedRef.current = true;
     const parsed = parseRoomInput(value);
     if (parsed.wasUrl) {
       setNewRoomId(parsed.roomId);
+      setPastedFromUrl(true);
       setPastedKey(parsed.roomKey ?? null);
       setPrivateRoom(Boolean(parsed.roomKey));
     } else {
       setNewRoomId(value);
+      setPastedFromUrl(false);
       setPastedKey(null);
     }
   };
 
   const handleRegenerateId = () => {
-    setHasUserInteracted(true);
+    hasUserInteractedRef.current = true;
+    setPastedFromUrl(false);
     setPastedKey(null);
     setNewRoomId(generateUniqueRoomId());
   };
 
   const handleAppendUniqueSuffix = () => {
-    setHasUserInteracted(true);
+    hasUserInteractedRef.current = true;
+    setPastedFromUrl(false);
     setPastedKey(null);
     setNewRoomId(generateUniqueRoomId(newRoomId));
   };
 
   const handleTogglePrivateRoom = (checked: boolean) => {
-    setHasUserInteracted(true);
+    hasUserInteractedRef.current = true;
     setPrivateRoom(checked);
   };
 
@@ -175,7 +180,7 @@ export function JoinModal({
       return;
     }
 
-    const cleanRoom = pastedKey
+    const cleanRoom = pastedFromUrl
       ? normalizeExistingRoomId(newRoomId) || generateUniqueRoomId()
       : sanitizeNewRoomSlug(newRoomId) || generateUniqueRoomId();
     const roomKey =
@@ -192,7 +197,7 @@ export function JoinModal({
   const showCustomSuffixHint =
     mode === "new" &&
     newRoomId.trim().length > 0 &&
-    !pastedKey &&
+    !pastedFromUrl &&
     !hasUniqueSuffix(newRoomId);
 
   return (
@@ -482,6 +487,9 @@ export function JoinModal({
                     required
                     maxLength={200}
                     value={newRoomId}
+                    onFocus={() => {
+                      hasUserInteractedRef.current = true;
+                    }}
                     onChange={(e) => handleNewRoomInput(e.target.value)}
                     placeholder="e.g., velvet-groove-k7m4x9 or paste invite URL"
                     className="w-full bg-transparent text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
@@ -518,27 +526,39 @@ export function JoinModal({
                   <span>Invite link detected — private key extracted.</span>
                 </div>
               ) : (
-                <label className="flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={privateRoom}
-                    onChange={(e) => handleTogglePrivateRoom(e.target.checked)}
-                    className="mt-0.5 accent-sky-400 cursor-pointer"
-                  />
-                  <span className="text-[11px] leading-snug text-zinc-300">
-                    <span className="font-medium text-zinc-100 inline-flex items-center gap-1">
-                      <Lock className="h-3 w-3 text-emerald-400" />
-                      Private invite link (recommended)
+                <>
+                  {pastedFromUrl && (
+                    <div className="flex items-center gap-1.5 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-md px-2.5 py-1.5">
+                      <LockOpen className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        Open invite link detected (no{" "}
+                        <code className="font-mono">#key=</code>) — exact room
+                        ID preserved.
+                      </span>
+                    </div>
+                  )}
+                  <label className="flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={privateRoom}
+                      onChange={(e) => handleTogglePrivateRoom(e.target.checked)}
+                      className="mt-0.5 accent-sky-400 cursor-pointer"
+                    />
+                    <span className="text-[11px] leading-snug text-zinc-300">
+                      <span className="font-medium text-zinc-100 inline-flex items-center gap-1">
+                        <Lock className="h-3 w-3 text-emerald-400" />
+                        Private invite link (recommended)
+                      </span>
+                      <span className="block text-zinc-500 mt-0.5">
+                        Generates a 128-bit secret in{" "}
+                        <code className="font-mono text-zinc-400">#key=</code>{" "}
+                        (never sent to a server). Bandmates join via your copied
+                        invite link; anyone without the key cannot join or
+                        overwrite your jam.
+                      </span>
                     </span>
-                    <span className="block text-zinc-500 mt-0.5">
-                      Generates a 128-bit secret in{" "}
-                      <code className="font-mono text-zinc-400">#key=</code>{" "}
-                      (never sent to a server). Bandmates join via your copied
-                      invite link; anyone without the key cannot join or
-                      overwrite your jam.
-                    </span>
-                  </span>
-                </label>
+                  </label>
+                </>
               )}
             </div>
           )}

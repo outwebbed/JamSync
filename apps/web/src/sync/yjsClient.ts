@@ -62,9 +62,13 @@ export class JamSyncYjsClient {
   private localAwarenessState: UserAwareness;
   private lastLevelBroadcastMs = 0;
 
-  constructor(roomId: string, initialUser: UserAwareness) {
+  constructor(
+    roomId: string,
+    initialUser: UserAwareness,
+    roomKey = getRoomKey()
+  ) {
     this.roomId = roomId;
-    this.roomKey = getRoomKey();
+    this.roomKey = roomKey;
     this.localAwarenessState = { ...initialUser };
 
     // Private keyed rooms never connect to the unauthenticated WebSocket server

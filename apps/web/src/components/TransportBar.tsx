@@ -20,7 +20,6 @@ import {
   VolumeX,
 } from "lucide-react";
 import { audioEngine } from "../audio/engine";
-import { getRoomKey } from "../config";
 import type { SyncStatus } from "../sync/yjsClient";
 import { useLocalStore } from "../store/useLocalStore";
 import { LatencyPopover } from "./LatencyPopover";
@@ -28,7 +27,7 @@ import { VersionDialog } from "./VersionDialog";
 
 interface TransportBarProps {
   roomId: string;
-  isPrivateRoom?: boolean;
+  roomKey?: string;
   bpm: number;
   loopBars: number;
   syncStatus: SyncStatus;
@@ -62,7 +61,7 @@ function describeStatus(s: SyncStatus): { label: string; color: string } {
 
 export function TransportBar({
   roomId,
-  isPrivateRoom = false,
+  roomKey = "",
   bpm,
   loopBars,
   syncStatus,
@@ -73,6 +72,7 @@ export function TransportBar({
   onToggleRecord,
   canRecord = false,
 }: TransportBarProps) {
+  const isPrivateRoom = roomKey.length > 0;
   const isPlaying = useLocalStore((s) => s.isPlaying);
   const isRecording = useLocalStore((s) => s.isRecording);
   const countInBeat = useLocalStore((s) => s.countInBeat);
@@ -156,8 +156,7 @@ export function TransportBar({
     const url = new URL(window.location.href);
     url.searchParams.set("room", roomId);
     // The optional room key lives in the fragment, so it never reaches a server.
-    const key = getRoomKey();
-    url.hash = key ? `key=${encodeURIComponent(key)}` : "";
+    url.hash = roomKey.length > 0 ? `key=${encodeURIComponent(roomKey)}` : "";
     try {
       await navigator.clipboard.writeText(url.toString());
       setCopiedLink(true);

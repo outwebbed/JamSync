@@ -83,6 +83,7 @@ export default function App() {
     updateAwareness,
   } = useSession({
     roomId,
+    roomKey: activeRoomKey,
     userId,
     userName: userName || "Musician",
     userColor,
@@ -364,7 +365,7 @@ export default function App() {
   const shareViaServer = useCallback(
     (clipId: string, blob: Blob) => {
       // Private `#key=` rooms stay strictly E2E P2P — never upload plaintext audio to an unauthenticated server.
-      if (!HAS_SERVER || getRoomKey().length > 0) return;
+      if (!HAS_SERVER || activeRoomKey.length > 0) return;
       uploadAudioBlob(clipId, blob).then(
         (res) => setClipAudioUrl(clipId, res.url),
         () =>
@@ -373,7 +374,7 @@ export default function App() {
           )
       );
     },
-    [setClipAudioUrl, setStatusMessage]
+    [activeRoomKey, setClipAudioUrl, setStatusMessage]
   );
 
   const finishAudioRecording = useCallback(
@@ -754,7 +755,7 @@ export default function App() {
 
       <TransportBar
         roomId={roomId}
-        isPrivateRoom={activeRoomKey.length > 0}
+        roomKey={activeRoomKey}
         bpm={meta.bpm}
         loopBars={meta.loopBars}
         syncStatus={syncStatus}
