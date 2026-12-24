@@ -13,7 +13,7 @@ import { AlertCircle, X } from "lucide-react";
 import { audioEngine } from "./audio/engine";
 import { clipAudio } from "./audio/clipAudio";
 import { continuousRecorder, type ContinuousTake } from "./audio/continuousRecord";
-import { HAS_SERVER } from "./config";
+import { getRoomKey, HAS_SERVER } from "./config";
 import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
 import { encodeWavMono } from "./audio/wav";
@@ -26,15 +26,19 @@ import { TimelineGrid } from "./components/TimelineGrid";
 import { TransportBar } from "./components/TransportBar";
 import { VirtualKeyboard } from "./components/VirtualKeyboard";
 import { useLocalStore } from "./store/useLocalStore";
+import { normalizeExistingRoomId, recordLocalRoom } from "./sync/roomHistory";
 import { useSession } from "./sync/useSession";
 
 function createId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
-function getInitialRoom(): string {
+function getInitialUrlRoom(): string | null {
   const params = new URLSearchParams(window.location.search);
-  return params.get("room")?.trim() || "friday-jam";
+  const raw = params.get("room")?.trim();
+  if (!raw) return null;
+  const clean = normalizeExistingRoomId(raw);
+  return clean || null;
 }
 
 function getOrCreateTabUserId(): string {
@@ -47,7 +51,10 @@ function getOrCreateTabUserId(): string {
 
 export default function App() {
   const [joined, setJoined] = useState(false);
-  const [roomId, setRoomId] = useState(getInitialRoom);
+  const [initialUrlRoom] = useState(getInitialUrlRoom);
+  const [initialUrlRoomKey] = useState(getRoomKey);
+  const [roomId, setRoomId] = useState(() => initialUrlRoom ?? "");
+  const [activeRoomKey, setActiveRoomKey] = useState(() => initialUrlRoomKey);
   const [userId] = useState(getOrCreateTabUserId);
   const [userName, setUserName] = useState(
     () => localStorage.getItem("jamsync_name") ?? ""
@@ -76,6 +83,7 @@ export default function App() {
     updateAwareness,
   } = useSession({
     roomId,
+    roomKey: activeRoomKey,
     userId,
     userName: userName || "Musician",
     userColor,
@@ -202,16 +210,30 @@ export default function App() {
   }, [partnerMuteBaselineClipIds, partnerMuteMode, userId]);
 
   const handleJoin = useCallback(
-    ({ name, color, room }: { name: string; color: string; room: string }) => {
+    ({
+      name,
+      color,
+      room,
+      roomKey,
+    }: {
+      name: string;
+      color: string;
+      room: string;
+      roomKey: string;
+    }) => {
       localStorage.setItem("jamsync_name", name);
       localStorage.setItem("jamsync_color", color);
       setUserName(name);
       setUserColor(color);
       setRoomId(room);
+      setActiveRoomKey(roomKey);
 
       const url = new URL(window.location.href);
       url.searchParams.set("room", room);
+      url.hash = roomKey.length > 0 ? `key=${encodeURIComponent(roomKey)}` : "";
       window.history.replaceState({}, "", url.toString());
+
+      recordLocalRoom(room, roomKey);
 
       autoArmedRef.current = false;
       setShowSynthKeyboard(true);
@@ -342,7 +364,8 @@ export default function App() {
    */
   const shareViaServer = useCallback(
     (clipId: string, blob: Blob) => {
-      if (!HAS_SERVER) return;
+      // Private `#key=` rooms stay strictly E2E P2P — never upload plaintext audio to an unauthenticated server.
+      if (!HAS_SERVER || activeRoomKey.length > 0) return;
       uploadAudioBlob(clipId, blob).then(
         (res) => setClipAudioUrl(clipId, res.url),
         () =>
@@ -351,7 +374,7 @@ export default function App() {
           )
       );
     },
-    [setClipAudioUrl, setStatusMessage]
+    [activeRoomKey, setClipAudioUrl, setStatusMessage]
   );
 
   const finishAudioRecording = useCallback(
@@ -722,7 +745,8 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
       {!joined && (
         <JoinModal
-          initialRoom={roomId}
+          urlRoom={initialUrlRoom}
+          urlRoomKey={initialUrlRoomKey}
           initialName={userName}
           initialColor={userColor}
           onJoin={handleJoin}
@@ -731,6 +755,7 @@ export default function App() {
 
       <TransportBar
         roomId={roomId}
+        roomKey={activeRoomKey}
         bpm={meta.bpm}
         loopBars={meta.loopBars}
         syncStatus={syncStatus}

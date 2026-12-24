@@ -35,9 +35,9 @@ interface ImportMetaEnv {
   readonly VITE_NOSTR_RELAYS?: string;
   /** Optional comma-separated TURN relay URLs (`turn:` / `turns:`) for strict NATs or IP privacy. */
   readonly VITE_TURN_URLS?: string;
-  /** Optional TURN server username (bundled client-side; use ephemeral/rate-limited credentials). */
+  /** Optional TURN server username (required with VITE_TURN_CREDENTIAL; bundled client-side — use ephemeral/rate-limited credentials). */
   readonly VITE_TURN_USERNAME?: string;
-  /** Optional TURN server credential (bundled client-side; use ephemeral/rate-limited credentials). */
+  /** Optional TURN server credential (required with VITE_TURN_USERNAME; bundled client-side — use ephemeral/rate-limited credentials). */
   readonly VITE_TURN_CREDENTIAL?: string;
   /** Set to `"true"` to force `iceTransportPolicy: "relay"` when TURN is configured (hides peer IPs). */
   readonly VITE_ICE_RELAY_ONLY?: string;

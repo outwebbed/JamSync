@@ -125,9 +125,10 @@ export function createBroadcastTransport(room: string): Transport {
 // 2. Private `#key=` rooms derive an opaque signaling room ID from
 //    `SHA-256(roomId, password)` so `?room=`-only observers cannot compute the
 //    Nostr `#x` topic, monitor peer presence, or flood undecryptable offers.
-// 3. Optional TURN configuration (`VITE_TURN_URLS` / username / credential)
-//    and optional relay-only ICE (`VITE_ICE_RELAY_ONLY=true` or `?ice=relay`)
-//    to traverse strict NATs or conceal peer IP addresses when TURN is active.
+// 3. Optional TURN configuration (`VITE_TURN_URLS` + `VITE_TURN_USERNAME` +
+//    `VITE_TURN_CREDENTIAL`) and optional relay-only ICE
+//    (`VITE_ICE_RELAY_ONLY=true` or `?ice=relay`) to traverse strict NATs or
+//    conceal peer IP addresses when TURN is active.
 // 4. Hard `maxReceiveBytes` cap matching the 25 MB audio blob limit.
 // ---------------------------------------------------------------------------
 
@@ -170,7 +171,7 @@ function resolveIceRelayOnly(hasTurn: boolean): boolean {
 
   if (requested && !hasTurn) {
     console.warn(
-      "JamSync: relay-only ICE mode requested without VITE_TURN_URLS; falling back to default ICE policy."
+      "JamSync: relay-only ICE mode requested without valid TURN config; falling back to default ICE policy."
     );
     return false;
   }
