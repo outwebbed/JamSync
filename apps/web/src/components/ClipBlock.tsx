@@ -10,6 +10,7 @@ import {
   AudioWaveform,
   GripVertical,
   Music,
+  Pencil,
   Trash2,
   Volume2,
   VolumeX,
@@ -40,6 +41,7 @@ interface ClipBlockProps {
   remoteDrag?: RemoteDragInfo | null;
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
   onCommitMove?: (clipId: string, newStartBeat: number) => void;
+  onRename?: (clipId: string, name: string) => void;
   onDelete?: (clipId: string) => void;
   onToggleMute?: (clipId: string, muted: boolean) => void;
   /** Muted clips shrink to a strip; overlapping ones stack upward by slot. */
@@ -184,6 +186,7 @@ export function ClipBlock({
   remoteDrag = null,
   onDragPreview,
   onCommitMove,
+  onRename,
   onDelete,
   onToggleMute,
   muteSlot = 0,
@@ -218,6 +221,50 @@ export function ClipBlock({
   const [localDragStartBeat, setLocalDragStartBeat] = useState<number | null>(
     null
   );
+  const clipDisplayName =
+    clip.name ?? (clip.type === "midi" ? "MIDI Take" : "Audio Take");
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState(clipDisplayName);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelRenameRef = useRef(false);
+
+  useEffect(() => {
+    if (!editingName) setDraftName(clipDisplayName);
+  }, [clipDisplayName, editingName]);
+
+  useEffect(() => {
+    if (editingName) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [editingName]);
+
+  const startRename = () => {
+    if (!isOwner || !onRename) return;
+    cancelRenameRef.current = false;
+    setDraftName(clipDisplayName);
+    setEditingName(true);
+  };
+
+  const commitRename = () => {
+    if (cancelRenameRef.current) {
+      cancelRenameRef.current = false;
+      return;
+    }
+    const clean = draftName.trim();
+    setEditingName(false);
+    if (clean.length > 0 && clean !== clipDisplayName) {
+      onRename?.(clip.id, clean);
+    } else {
+      setDraftName(clipDisplayName);
+    }
+  };
+
+  const cancelRename = () => {
+    cancelRenameRef.current = true;
+    setEditingName(false);
+    setDraftName(clipDisplayName);
+  };
 
   const dragOriginRef = useRef<{
     pointerId: number;
@@ -247,9 +294,9 @@ export function ClipBlock({
   const displayLeftPct = (displayStartBeat / totalBeats) * 100;
 
   const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (!isOwner || e.button !== 0) return;
-    // Ignore clicks on action buttons inside the clip header
-    if ((e.target as HTMLElement).closest("button")) return;
+    if (!isOwner || e.button !== 0 || editingName) return;
+    // Ignore clicks on action buttons or inline rename inputs inside the clip header
+    if ((e.target as HTMLElement).closest("button, input")) return;
 
     const laneEl = laneRef.current;
     if (!laneEl) return;
@@ -365,7 +412,7 @@ export function ClipBlock({
           style={{ backgroundColor: `${color}38` }}
           className={`${clip.muted ? "h-4" : "h-5"} px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100`}
         >
-          <span className="inline-flex items-center gap-1 truncate">
+          <span className="inline-flex items-center gap-1 min-w-0 flex-1">
             {isOwner && (
               <GripVertical className="h-2.5 w-2.5 opacity-60 shrink-0" />
             )}
@@ -374,9 +421,46 @@ export function ClipBlock({
             ) : (
               <AudioWaveform className="h-2.5 w-2.5 shrink-0" />
             )}
-            <span className="truncate">
-              {clip.name ?? (clip.type === "midi" ? "MIDI Take" : "Audio Take")}
-            </span>
+            {editingName ? (
+              <input
+                ref={renameInputRef}
+                type="text"
+                maxLength={48}
+                value={draftName}
+                aria-label={`Rename clip ${clipDisplayName}`}
+                data-testid="clip-rename-input"
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onChange={(e) => setDraftName(e.target.value)}
+                onBlur={commitRename}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitRename();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelRename();
+                  }
+                }}
+                className="w-full min-w-[60px] rounded bg-zinc-950/90 border border-sky-400/80 px-1 py-0 text-[10px] font-medium text-zinc-100 focus:outline-none"
+              />
+            ) : (
+              <span
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  startRename();
+                }}
+                title={
+                  isOwner && onRename
+                    ? `${clipDisplayName} (double-click to rename)`
+                    : clipDisplayName
+                }
+                className={`truncate ${isOwner && onRename ? "cursor-text" : ""}`}
+              >
+                {clipDisplayName}
+              </span>
+            )}
           </span>
 
           <div className="flex items-center gap-1 shrink-0">
@@ -408,6 +492,24 @@ export function ClipBlock({
               <span className="px-1 rounded bg-amber-400/90 text-zinc-950 font-bold text-[9px] uppercase tracking-tight">
                 Next loop
               </span>
+            )}
+            {isOwner && onRename && !clip.muted && !editingName && (
+              <button
+                type="button"
+                data-testid="clip-rename-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  startRename();
+                }}
+                onKeyDown={(e) => {
+                  if (e.code === "Space") e.stopPropagation();
+                }}
+                title={`Rename ${clipDisplayName}`}
+                aria-label={`Rename ${clipDisplayName}`}
+                className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-0.5 rounded hover:bg-black/40 text-zinc-200 transition cursor-pointer"
+              >
+                <Pencil className="h-2.5 w-2.5" />
+              </button>
             )}
             {isOwner && onToggleMute && (
               <button
