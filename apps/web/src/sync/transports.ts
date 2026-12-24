@@ -141,12 +141,14 @@ function resolveNostrRelays(): string[] {
   const valid = new Set<string>();
   for (const part of raw.split(",")) {
     const trimmed = part.trim();
-    if (!trimmed) continue;
+    // WebSocket URLs forbid fragments (including an empty trailing `#`).
+    if (!trimmed || trimmed.includes("#")) continue;
     try {
       const parsed = new URL(trimmed);
       if (
         (parsed.protocol === "wss:" || parsed.protocol === "ws:") &&
-        parsed.hostname.length > 0
+        parsed.hostname.length > 0 &&
+        parsed.hash === ""
       ) {
         valid.add(trimmed);
       }
