@@ -124,8 +124,23 @@ export default function App() {
   const activeRecordingSessionRef = useRef<number | null>(null);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
+  const pendingSavesBySubtrackRef = useRef<Record<string, number>>({});
   const subtracksRef = useRef(subtracks);
   subtracksRef.current = subtracks;
+
+  const beginPendingSave = useCallback((subtrackId: string) => {
+    pendingSavesBySubtrackRef.current[subtrackId] =
+      (pendingSavesBySubtrackRef.current[subtrackId] ?? 0) + 1;
+  }, []);
+
+  const endPendingSave = useCallback((subtrackId: string) => {
+    const next = (pendingSavesBySubtrackRef.current[subtrackId] ?? 0) - 1;
+    if (next <= 0) {
+      delete pendingSavesBySubtrackRef.current[subtrackId];
+    } else {
+      pendingSavesBySubtrackRef.current[subtrackId] = next;
+    }
+  }, []);
 
   const getSubtrackName = useCallback(
     (subtrackId: string, fallback: string) =>
@@ -321,6 +336,12 @@ export default function App() {
         setStatusMessage("Stop recording before deleting the armed subtrack.");
         return;
       }
+      if ((pendingSavesBySubtrackRef.current[subtrackId] ?? 0) > 0) {
+        setStatusMessage(
+          "Wait for the recorded take to finish saving before deleting this subtrack."
+        );
+        return;
+      }
 
       const deleted = deleteSubtrack(subtrackId);
       if (!deleted) return;
@@ -427,6 +448,7 @@ export default function App() {
 
   const finishAudioRecording = useCallback(
     async (subtrackId: string) => {
+      beginPendingSave(subtrackId);
       activeRecordingSessionRef.current = null;
       if (recordTimerRef.current !== null) {
         window.clearTimeout(recordTimerRef.current);
@@ -474,16 +496,21 @@ export default function App() {
           audioHash,
           peaks,
         };
-        addClip(newClip);
-        shareViaServer(clipId, take.blob);
+        if (addClip(newClip)) {
+          shareViaServer(clipId, take.blob);
+        }
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to save recorded audio";
         setStatusMessage(message);
+      } finally {
+        endPendingSave(subtrackId);
       }
     },
     [
       addClip,
+      beginPendingSave,
+      endPendingSave,
       getSubtrackName,
       meta.bpm,
       meta.loopBars,
@@ -506,51 +533,57 @@ export default function App() {
 
       const takeIds: string[] = [];
       const saveTake = async (take: ContinuousTake, signal: AbortSignal) => {
-        const clipId = createId("clip");
-        const n = takeIds.length + 1;
-        const subName = getSubtrackName(
-          subtrackId,
-          take.kind === "midi" ? "Synth" : "Audio"
-        );
-        let clip: Clip;
-        let upload: Blob | null = null;
-        if (take.kind === "midi") {
-          clip = {
-            id: clipId,
+        beginPendingSave(subtrackId);
+        try {
+          const clipId = createId("clip");
+          const n = takeIds.length + 1;
+          const subName = getSubtrackName(
             subtrackId,
-            ownerId: userId,
-            name: `${subName} · Take ${n} (${take.midiNotes.length} notes)`,
-            startBeat: take.startBeat,
-            durationBeats: take.durationBeats,
-            type: "midi",
-            midiNotes: take.midiNotes,
-          };
-        } else {
-          const blob = encodeWavMono(take.pcm, take.sampleRate);
-          const buffer = new AudioBuffer({
-            length: take.pcm.length,
-            sampleRate: take.sampleRate,
-          });
-          buffer.copyToChannel(take.pcm, 0);
-          const audioHash = await clipAudio.addLocal(blob);
-          upload = blob;
-          clip = {
-            id: clipId,
-            subtrackId,
-            ownerId: userId,
-            name: `${subName} · Take ${n}`,
-            startBeat: take.startBeat,
-            durationBeats: take.durationBeats,
-            type: "audio",
-            audioHash,
-            peaks: extractWaveformPeaks(buffer, 128),
-          };
+            take.kind === "midi" ? "Synth" : "Audio"
+          );
+          let clip: Clip;
+          let upload: Blob | null = null;
+          if (take.kind === "midi") {
+            clip = {
+              id: clipId,
+              subtrackId,
+              ownerId: userId,
+              name: `${subName} · Take ${n} (${take.midiNotes.length} notes)`,
+              startBeat: take.startBeat,
+              durationBeats: take.durationBeats,
+              type: "midi",
+              midiNotes: take.midiNotes,
+            };
+          } else {
+            const blob = encodeWavMono(take.pcm, take.sampleRate);
+            const buffer = new AudioBuffer({
+              length: take.pcm.length,
+              sampleRate: take.sampleRate,
+            });
+            buffer.copyToChannel(take.pcm, 0);
+            const audioHash = await clipAudio.addLocal(blob);
+            upload = blob;
+            clip = {
+              id: clipId,
+              subtrackId,
+              ownerId: userId,
+              name: `${subName} · Take ${n}`,
+              startBeat: take.startBeat,
+              durationBeats: take.durationBeats,
+              type: "audio",
+              audioHash,
+              peaks: extractWaveformPeaks(buffer, 128),
+            };
+          }
+          if (signal.aborted) return; // unmounted / room changed meanwhile
+          // Newest pass is active; earlier passes of this recording are muted.
+          if (addClip(clip, takeIds)) {
+            takeIds.push(clipId);
+            if (upload) shareViaServer(clipId, upload);
+          }
+        } finally {
+          endPendingSave(subtrackId);
         }
-        if (signal.aborted) return; // unmounted / room changed meanwhile
-        // Newest pass is active; earlier passes of this recording are muted.
-        addClip(clip, takeIds);
-        takeIds.push(clipId);
-        if (upload) shareViaServer(clipId, upload);
       };
 
       await continuousRecorder.start(kind, {
@@ -583,6 +616,8 @@ export default function App() {
     },
     [
       addClip,
+      beginPendingSave,
+      endPendingSave,
       getSubtrackName,
       setArmedStartBeat,
       setAudioUnlocked,

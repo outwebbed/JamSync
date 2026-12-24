@@ -339,12 +339,15 @@ export function useSession({
   );
 
   /** Add a clip; `muteClipIds` (own clips) are muted in the same transaction. */
-  const addClip = useCallback((clip: Clip, muteClipIds: string[] = []) => {
+  const addClip = useCallback((clip: Clip, muteClipIds: string[] = []): boolean => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client) return false;
     const stampedClip: Clip =
       clip.createdAt === undefined ? { ...clip, createdAt: Date.now() } : clip;
+    let added = false;
     client.doc.transact(() => {
+      const sub = client.subtracksMap.get(stampedClip.subtrackId);
+      if (!sub) return;
       for (const id of muteClipIds) {
         const prev = client.clipsMap.get(id);
         // Already-muted passes are left alone: no rewrite, no traffic.
@@ -353,14 +356,15 @@ export function useSession({
         }
       }
       client.clipsMap.set(stampedClip.id, stampedClip);
-      const sub = client.subtracksMap.get(stampedClip.subtrackId);
-      if (sub && !sub.clipIds.includes(stampedClip.id)) {
+      if (!sub.clipIds.includes(stampedClip.id)) {
         client.subtracksMap.set(sub.id, {
           ...sub,
           clipIds: [...sub.clipIds, stampedClip.id],
         });
       }
+      added = true;
     });
+    return added;
   }, []);
 
   const setClipMuted = useCallback(

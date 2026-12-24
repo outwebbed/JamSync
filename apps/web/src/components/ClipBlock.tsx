@@ -447,6 +447,9 @@ export function ClipBlock({
               />
             ) : (
               <span
+                onPointerDown={(e) => {
+                  if (isOwner && onRename) e.stopPropagation();
+                }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   startRename();
@@ -493,7 +496,7 @@ export function ClipBlock({
                 Next loop
               </span>
             )}
-            {isOwner && onRename && !clip.muted && !editingName && (
+            {isOwner && onRename && !editingName && (
               <button
                 type="button"
                 data-testid="clip-rename-btn"
