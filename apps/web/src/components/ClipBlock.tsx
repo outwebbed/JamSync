@@ -368,7 +368,7 @@ export function ClipBlock({
           className="pointer-events-none absolute top-1 bottom-1 rounded-md border-2 border-dashed bg-zinc-900/40 flex items-end justify-start p-1 z-0"
         >
           <span className="text-[10px] font-mono text-zinc-400 bg-zinc-950/85 px-1.5 py-0.5 rounded">
-            {isPlaying && !clip.muted ? "Playing" : "Was"} @{" "}
+            {isPlaying && !clip.muted && !isLocallyMuted ? "Playing" : "Was"} @{" "}
             {formatBarBeat(clip.startBeat)}
           </span>
         </div>

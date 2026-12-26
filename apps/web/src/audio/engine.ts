@@ -314,16 +314,21 @@ class AudioEngine {
   setLoopBars(nextLoopBars: number): void {
     const safeBars = Math.max(1, Math.round(nextLoopBars));
     if (this.loopBars === safeBars) return;
-    this.loopBars = safeBars;
-    if (!this.started) return;
+    if (!this.started) {
+      this.loopBars = safeBars;
+      return;
+    }
     const transport = Tone.getTransport();
+    // Read unwrapped transport position before updating loopBars/loopEnd so
+    // shortening the loop past the playhead is not masked by modulo wrapping.
+    const rawBeat = secondsToBeats(transport.seconds, this.bpm);
+    this.loopBars = safeBars;
     transport.loop = true;
     transport.loopStart = 0;
     transport.loopEnd = `${safeBars}:0:0`;
 
     // If transport is past the shortened loop boundary, wrap cleanly
-    const currentBeat = this.getCurrentBeat();
-    if (currentBeat >= totalLoopBeats(safeBars)) {
+    if (rawBeat >= totalLoopBeats(safeBars)) {
       transport.seconds = 0;
       this.stopActivePlayback();
       this.flushPendingSwapsImmediately();
