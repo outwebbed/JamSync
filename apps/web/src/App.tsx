@@ -16,7 +16,7 @@ import { continuousRecorder, type ContinuousTake } from "./audio/continuousRecor
 import { getRoomKey, HAS_SERVER } from "./config";
 import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
-import { encodeWavMono } from "./audio/wav";
+import { encodeWavMono, measurePcmPeak } from "./audio/wav";
 import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
 import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
@@ -116,6 +116,7 @@ export default function App() {
   );
   const setPendingNextLoop = useLocalStore((s) => s.setPendingNextLoop);
   const setRecordingInputLevel = useLocalStore((s) => s.setRecordingInputLevel);
+  const setRecordingInputMeter = useLocalStore((s) => s.setRecordingInputMeter);
   const statusMessage = useLocalStore((s) => s.statusMessage);
   const setStatusMessage = useLocalStore((s) => s.setStatusMessage);
 
@@ -202,17 +203,32 @@ export default function App() {
       }
     };
 
+    const handleMeter = ({
+      level,
+      peak,
+      clipped,
+    }: {
+      level: number;
+      peak: number;
+      clipped: boolean;
+    }) => {
+      setRecordingInputMeter(level, peak, clipped);
+      if (useLocalStore.getState().isRecording) {
+        updateAwareness({ inputLevel: level });
+      }
+    };
+
     synthManager.setInputLevelCallback(handleLevel);
-    audioRecorder.setInputLevelCallback(handleLevel);
+    audioRecorder.setInputMeterCallback(handleMeter);
 
     return () => {
       detach();
       synthManager.setInputLevelCallback(null);
-      audioRecorder.setInputLevelCallback(null);
+      audioRecorder.setInputMeterCallback(null);
       audioRecorder.cancel();
       continuousRecorder.abort();
     };
-  }, [joined, setRecordingInputLevel, updateAwareness]);
+  }, [joined, setRecordingInputLevel, setRecordingInputMeter, updateAwareness]);
 
   // Sync recording & armed status into Awareness (ephemeral presence)
   useEffect(() => {
@@ -473,6 +489,13 @@ export default function App() {
         ]);
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
+        let takePeak = 0;
+        for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+          takePeak = Math.max(
+            takePeak,
+            measurePcmPeak(audioBuffer.getChannelData(c))
+          );
+        }
         const loopLen = totalLoopBeats(meta.loopBars);
         const rawBeats = secondsToBeats(
           audioBuffer.duration || take.durationSec,
@@ -498,6 +521,11 @@ export default function App() {
         };
         if (addClip(newClip)) {
           shareViaServer(clipId, take.blob);
+          if (takePeak >= 0.99) {
+            setStatusMessage(
+              "Input clipped during take — consider lowering mic or interface gain."
+            );
+          }
         }
       } catch (err) {
         const message =
@@ -543,6 +571,7 @@ export default function App() {
           );
           let clip: Clip;
           let upload: Blob | null = null;
+          let takeClipped = false;
           if (take.kind === "midi") {
             clip = {
               id: clipId,
@@ -555,6 +584,7 @@ export default function App() {
               midiNotes: take.midiNotes,
             };
           } else {
+            takeClipped = measurePcmPeak(take.pcm) >= 0.99;
             const blob = encodeWavMono(take.pcm, take.sampleRate);
             const buffer = new AudioBuffer({
               length: take.pcm.length,
@@ -580,6 +610,11 @@ export default function App() {
           if (addClip(clip, takeIds)) {
             takeIds.push(clipId);
             if (upload) shareViaServer(clipId, upload);
+            if (takeClipped) {
+              setStatusMessage(
+                "Input clipped during take — consider lowering mic or interface gain."
+              );
+            }
           }
         } finally {
           endPendingSave(subtrackId);

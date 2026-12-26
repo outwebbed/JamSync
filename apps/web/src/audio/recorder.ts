@@ -9,6 +9,15 @@ export interface RecordedAudioTake {
   latencyCompensationSec: number;
 }
 
+export interface InputMeterReading {
+  level: number;
+  peak: number;
+  clipped: boolean;
+}
+
+const CLIP_PEAK_THRESHOLD = 0.99;
+const CLIP_HOLD_MS = 1500;
+
 const PREFERRED_MIME_TYPES = [
   "audio/webm;codecs=opus",
   "audio/webm",
@@ -43,11 +52,17 @@ class AudioRecorderManager {
   private meterSource: MediaStreamAudioSourceNode | null = null;
   private analyser: AnalyserNode | null = null;
   private meterRafId = 0;
+  private clipHoldUntilMs = 0;
   private onLevelChange: ((level: number) => void) | null = null;
+  private onMeterChange: ((reading: InputMeterReading) => void) | null = null;
   private stopResolver: ((take: RecordedAudioTake | null) => void) | null = null;
 
   setInputLevelCallback(cb: ((level: number) => void) | null): void {
     this.onLevelChange = cb;
+  }
+
+  setInputMeterCallback(cb: ((reading: InputMeterReading) => void) | null): void {
+    this.onMeterChange = cb;
   }
 
   private leases = new Set<object>();
@@ -166,19 +181,41 @@ class AudioRecorderManager {
       this.analyser.fftSize = 256;
       this.meterSource.connect(this.analyser);
 
-      const samples = new Uint8Array(this.analyser.fftSize);
+      const floatSamples = new Float32Array(this.analyser.fftSize);
+      const byteSamples = new Uint8Array(this.analyser.fftSize);
+      const hasFloatRead = typeof this.analyser.getFloatTimeDomainData === "function";
       const tick = () => {
         if (!this.analyser) return;
-        this.analyser.getByteTimeDomainData(samples);
         let sumSq = 0;
-        for (let i = 0; i < samples.length; i++) {
-          const centered = ((samples[i] ?? 128) - 128) / 128;
-          sumSq += centered * centered;
+        let peak = 0;
+        if (hasFloatRead) {
+          this.analyser.getFloatTimeDomainData(floatSamples);
+          for (let i = 0; i < floatSamples.length; i++) {
+            const sample = floatSamples[i] ?? 0;
+            const abs = Math.abs(sample);
+            if (abs > peak) peak = abs;
+            sumSq += sample * sample;
+          }
+        } else {
+          this.analyser.getByteTimeDomainData(byteSamples);
+          for (let i = 0; i < byteSamples.length; i++) {
+            const centered = ((byteSamples[i] ?? 128) - 128) / 128;
+            const abs = Math.abs(centered);
+            if (abs > peak) peak = abs;
+            sumSq += centered * centered;
+          }
         }
-        const rms = Math.sqrt(sumSq / samples.length);
+        const rms = Math.sqrt(sumSq / floatSamples.length);
         // Scale gently so normal speech/instrument sits nicely in 0.1..0.95
-        const normalized = Math.min(1, rms * 3.2);
-        this.onLevelChange?.(Number(normalized.toFixed(3)));
+        const normalized = Number(Math.min(1, rms * 3.2).toFixed(3));
+        const clampedPeak = Number(Math.min(2, peak).toFixed(3));
+        const nowMs = performance.now();
+        if (peak >= CLIP_PEAK_THRESHOLD) {
+          this.clipHoldUntilMs = nowMs + CLIP_HOLD_MS;
+        }
+        const clipped = nowMs < this.clipHoldUntilMs;
+        this.onLevelChange?.(normalized);
+        this.onMeterChange?.({ level: normalized, peak: clampedPeak, clipped });
         this.meterRafId = requestAnimationFrame(tick);
       };
       this.meterRafId = requestAnimationFrame(tick);
@@ -203,7 +240,9 @@ class AudioRecorderManager {
       void this.meterCtx.close().catch(() => undefined);
       this.meterCtx = null;
     }
+    this.clipHoldUntilMs = 0;
     this.onLevelChange?.(0);
+    this.onMeterChange?.({ level: 0, peak: 0, clipped: false });
   }
 
   startRecording(): void {

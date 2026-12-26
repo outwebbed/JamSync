@@ -61,6 +61,8 @@ export function SubtrackLane({
     Boolean(s.localSubtrackMutes[subtrack.id])
   );
   const setSubtrackMuted = useLocalStore((s) => s.setSubtrackMuted);
+  const recordingInputLevel = useLocalStore((s) => s.recordingInputLevel);
+  const recordingInputClipped = useLocalStore((s) => s.recordingInputClipped);
 
   const isArmed = isOwner && armedSubtrackId === subtrack.id;
   const isBusyRecording =
@@ -314,12 +316,46 @@ export function SubtrackLane({
             )}
           {isActivelyRecording && (
             <span
-              className="relative mx-1.5 inline-flex h-2 w-2 shrink-0 items-center justify-center"
+              className="relative mx-1 inline-flex h-2 w-2 shrink-0 items-center justify-center"
               aria-hidden="true"
             >
               <span className="absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75 animate-ping" />
               <span className="relative inline-flex h-2 w-2 rounded-full bg-rose-500" />
             </span>
+          )}
+          {isOwner && subtrack.type === "audio" && isArmed && isRecording && (
+            <div
+              data-testid="lane-input-meter"
+              title={
+                recordingInputClipped
+                  ? "Input clipping (>= 0 dBFS) — lower mic gain"
+                  : `Live input level: ${Math.round(recordingInputLevel * 100)}%`
+              }
+              className="flex items-center gap-1 shrink-0"
+            >
+              <div className="w-8 h-1.5 rounded-full bg-zinc-900 border border-zinc-800 overflow-hidden">
+                <div
+                  style={{
+                    width: `${Math.min(100, Math.max(6, recordingInputLevel * 100))}%`,
+                  }}
+                  className={`h-full transition-[width] duration-75 ${
+                    recordingInputClipped
+                      ? "bg-rose-500"
+                      : recordingInputLevel >= 0.75
+                        ? "bg-amber-400"
+                        : "bg-emerald-400"
+                  }`}
+                />
+              </div>
+              {recordingInputClipped && (
+                <span
+                  data-testid="lane-clip-indicator"
+                  className="px-1 rounded bg-rose-600 text-white text-[8px] font-bold uppercase tracking-tight"
+                >
+                  CLIP
+                </span>
+              )}
+            </div>
           )}
           <button
             type="button"
