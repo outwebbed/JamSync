@@ -191,6 +191,7 @@ export function ClipBlock({
   onToggleMute,
   muteSlot = 0,
 }: ClipBlockProps) {
+  const isPlaying = useLocalStore((s) => s.isPlaying);
   const isPendingNextLoop = useLocalStore(
     (s) => Boolean(s.pendingNextLoopIds[clip.id])
   );
@@ -367,7 +368,8 @@ export function ClipBlock({
           className="pointer-events-none absolute top-1 bottom-1 rounded-md border-2 border-dashed bg-zinc-900/40 flex items-end justify-start p-1 z-0"
         >
           <span className="text-[10px] font-mono text-zinc-400 bg-zinc-950/85 px-1.5 py-0.5 rounded">
-            Playing @ {formatBarBeat(clip.startBeat)}
+            {isPlaying && !clip.muted ? "Playing" : "Was"} @{" "}
+            {formatBarBeat(clip.startBeat)}
           </span>
         </div>
       )}
@@ -379,6 +381,8 @@ export function ClipBlock({
         onPointerUp={(e) => finishDrag(e, true)}
         onPointerCancel={(e) => finishDrag(e, false)}
         data-clip-id={clip.id}
+        data-start-beat={clip.startBeat}
+        data-duration-beats={clip.durationBeats}
         data-audio={audioStatus}
         data-audio-hash={clip.audioHash}
         data-muted={clip.muted ? "true" : "false"}
