@@ -489,13 +489,6 @@ export default function App() {
         ]);
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
-        let takePeak = 0;
-        for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
-          takePeak = Math.max(
-            takePeak,
-            measurePcmPeak(audioBuffer.getChannelData(c))
-          );
-        }
         const loopLen = totalLoopBeats(meta.loopBars);
         const rawBeats = secondsToBeats(
           audioBuffer.duration || take.durationSec,
@@ -521,7 +514,7 @@ export default function App() {
         };
         if (addClip(newClip)) {
           shareViaServer(clipId, take.blob);
-          if (takePeak >= 0.99) {
+          if (take.clipped) {
             setStatusMessage(
               "Input clipped during take — consider lowering mic or interface gain."
             );
