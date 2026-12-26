@@ -37,6 +37,7 @@ interface ClipBlockProps {
   loopBars: number;
   isOwner: boolean;
   isSubtrackMuted?: boolean;
+  isMutedBySubtrackSolo?: boolean;
   laneRef: RefObject<HTMLDivElement | null>;
   remoteDrag?: RemoteDragInfo | null;
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
@@ -182,6 +183,7 @@ export function ClipBlock({
   loopBars,
   isOwner,
   isSubtrackMuted = false,
+  isMutedBySubtrackSolo = false,
   laneRef,
   remoteDrag = null,
   onDragPreview,
@@ -207,13 +209,16 @@ export function ClipBlock({
       partnerMuteMode,
       partnerMuteBaselineClipIds
     );
-  const isLocallyMuted = isMutedByPartner || isSubtrackMuted;
+  const isLocallyMuted =
+    isMutedByPartner || isSubtrackMuted || isMutedBySubtrackSolo;
   const localMuteTitle =
-    isMutedByPartner && isSubtrackMuted
-      ? "Muted by your local partner mute and subtrack mute settings"
+    isMutedByPartner && (isSubtrackMuted || isMutedBySubtrackSolo)
+      ? "Muted by your local partner mute and subtrack mixer settings"
       : isSubtrackMuted
         ? "Muted by your local subtrack mute"
-        : "Muted by your local partner mute setting";
+        : isMutedBySubtrackSolo
+          ? "Muted because another subtrack is locally soloed"
+          : "Muted by your local partner mute setting";
   const audioStatus = useSyncExternalStore(clipAudio.subscribe, () =>
     clipAudio.status(clip)
   );
