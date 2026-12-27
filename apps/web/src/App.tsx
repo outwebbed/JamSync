@@ -211,6 +211,7 @@ export default function App() {
       audioRecorder.setInputLevelCallback(null);
       audioRecorder.cancel();
       continuousRecorder.abort();
+      pendingSavesBySubtrackRef.current = {};
     };
   }, [joined, setRecordingInputLevel, updateAwareness]);
 
