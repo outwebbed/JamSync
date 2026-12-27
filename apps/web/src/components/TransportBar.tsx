@@ -227,7 +227,7 @@ export function TransportBar({
             />
           )}
           <span className="font-mono text-zinc-200 truncate max-w-[9.5rem] sm:max-w-none">{roomId}</span>
-          <span className="text-zinc-500 whitespace-nowrap hidden sm:inline">{label}</span>
+          <span className="text-zinc-500 whitespace-nowrap sr-only sm:not-sr-only sm:inline">{label}</span>
           {copiedLink ? (
             <span className="inline-flex items-center gap-1 text-emerald-400 font-medium whitespace-nowrap shrink-0">
               <Check className="h-3.5 w-3.5" />
