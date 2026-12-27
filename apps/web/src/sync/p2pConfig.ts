@@ -52,8 +52,20 @@ export const P2P_LIMITS = {
   MAX_AWARENESS_BYTES: 64 * 1024,
   /** Max concurrent missing audio hashes tracked/broadcast per room. */
   MAX_PENDING_AUDIO_HASHES: 256,
-  /** Cooldown per `(peer, hash)` before re-serving the same blob on `want`. */
+  /** Base cooldown per `(peer, hash)` before re-serving the same blob on `want`. */
   WANT_RESPONSE_COOLDOWN_MS: 2_000,
+  /** Upper bound for size-adaptive `(peer, hash)` send cooldown (30s). */
+  WANT_RESPONSE_MAX_COOLDOWN_MS: 30_000,
+  /** Max concurrent outbound audio blob reads/sends per client. */
+  MAX_CONCURRENT_AUDIO_SENDS: 2,
+  /** Max queued outbound `(peer, hash)` audio sends under bursty joins. */
+  MAX_QUEUED_AUDIO_SENDS: 64,
+  /** Max missing audio hashes requested per periodic retry cycle. */
+  MAX_WANTS_PER_CYCLE: 8,
+  /** Initial retry delay for a missing audio hash (8s). */
+  WANT_RETRY_BASE_MS: 8_000,
+  /** Maximum backoff delay for a missing audio hash (30s). */
+  WANT_RETRY_MAX_MS: 30_000,
   /** Max active `(peer, hash)` cooldown entries tracked per peer. */
   MAX_WANT_COOLDOWN_ENTRIES_PER_PEER: 256,
   /** Max active `(peer, hash)` cooldown entries tracked across all peers. */
