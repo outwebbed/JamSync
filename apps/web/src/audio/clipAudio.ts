@@ -154,13 +154,32 @@ class ClipAudioManager {
   }
 
   hashesWanted(): string[] {
-    return Array.from(this.pending).sort(
-      (a, b) => (this.hashPriority.get(a) ?? 1) - (this.hashPriority.get(b) ?? 1)
-    );
+    return this.hashesWantedWithPriority().map((item) => item.hash);
+  }
+
+  hashesWantedWithPriority(): Array<{ hash: string; priority: number }> {
+    return Array.from(this.pending)
+      .map((hash) => ({ hash, priority: this.hashPriority.get(hash) ?? 1 }))
+      .sort((a, b) => a.priority - b.priority);
   }
 
   /** Clips as the audio engine should see them: hash clips get their blob URL once ready. */
   playable(clips: Clip[]): Clip[] {
+    // Recompute priority from all current clips so muting an older take demotes
+    // its hash immediately (taking the minimum priority across shared hashes).
+    const nextPriority = new Map<string, number>();
+    for (const clip of clips) {
+      if (clip.type !== "audio" || !clip.audioHash || !HASH_RE.test(clip.audioHash)) {
+        continue;
+      }
+      const p = clip.muted ? 1 : 0;
+      const prev = nextPriority.get(clip.audioHash);
+      if (prev === undefined || p < prev) {
+        nextPriority.set(clip.audioHash, p);
+      }
+    }
+    this.hashPriority = nextPriority;
+
     return clips.map((clip) => {
       if (clip.type !== "audio") return clip;
       if (!this.usesHash(clip)) {
@@ -179,7 +198,7 @@ class ClipAudioManager {
         }
         return clip;
       }
-      this.ensure(clip.audioHash, clip.muted ? 1 : 0);
+      this.ensure(clip.audioHash, this.hashPriority.get(clip.audioHash) ?? 1);
       const url = this.urls.get(clip.audioHash);
       return { ...clip, audioUrl: url };
     });
@@ -219,10 +238,9 @@ class ClipAudioManager {
     }
   }
 
-  private ensure(hash: string, priority = 0): void {
+  private ensure(hash: string, priority = 1): void {
     if (!HASH_RE.test(hash)) return;
-    const prevPriority = this.hashPriority.get(hash);
-    if (prevPriority === undefined || priority < prevPriority) {
+    if (!this.hashPriority.has(hash)) {
       this.hashPriority.set(hash, priority);
     }
     if (
@@ -415,7 +433,7 @@ class ClipAudioManager {
 
         // Server unreachable, timed out, or failed: fall back to P2P immediately.
         this.serverFallbackToP2P.add(hash);
-        this.ensure(hash);
+        this.ensure(hash, priority);
         this.emit();
 
         // Only retry transient failures; oversized/corrupt/4xx responses stay on P2P.

@@ -93,12 +93,12 @@ export function attachAudioSync(transport: Transport): () => void {
   const wantRetryState = new Map<string, WantRetryEntry>();
 
   const sendWant = (hash: string, peer?: string): void => {
-    transport.send("want", enc.encode(hash), peer);
+    void transport.send("want", enc.encode(hash), peer);
   };
 
   const requestMissingBatch = (forceReset = false): void => {
-    const wanted = clipAudio.hashesWanted();
-    const wantedSet = new Set(wanted);
+    const wanted = clipAudio.hashesWantedWithPriority();
+    const wantedSet = new Set(wanted.map((w) => w.hash));
     for (const hash of Array.from(wantRetryState.keys())) {
       if (!wantedSet.has(hash)) wantRetryState.delete(hash);
     }
@@ -111,12 +111,24 @@ export function attachAudioSync(transport: Transport): () => void {
       }
     }
 
-    let sent = 0;
-    for (const hash of wanted) {
-      if (sent >= P2P_LIMITS.MAX_WANTS_PER_CYCLE) break;
-      const state = wantRetryState.get(hash);
-      if (state && now < state.nextAt) continue;
+    // Order by priority tier (audible first, muted second), and within each
+    // tier by earliest retry deadline (`nextAt`) so unserved/older overdue
+    // hashes rotate fairly and are never starved by earlier unavailable takes.
+    const due = wanted
+      .map(({ hash, priority }) => ({
+        hash,
+        priority,
+        state: wantRetryState.get(hash),
+      }))
+      .filter(({ state }) => !state || now >= state.nextAt)
+      .sort((a, b) => {
+        if (a.priority !== b.priority) return a.priority - b.priority;
+        return (a.state?.nextAt ?? 0) - (b.state?.nextAt ?? 0);
+      });
 
+    let sent = 0;
+    for (const { hash, state } of due) {
+      if (sent >= P2P_LIMITS.MAX_WANTS_PER_CYCLE) break;
       const attempts = (state?.attempts ?? 0) + 1;
       const delay = Math.min(
         P2P_LIMITS.WANT_RETRY_MAX_MS,
@@ -234,13 +246,16 @@ export function attachAudioSync(transport: Transport): () => void {
           if (detached || !blob) return;
           const frame = await packAudioFrame(item.hash, blob);
           if (detached || !frame) return;
-          // Extend cooldown proportionally to payload size so large WAVs aren't resent mid-flight.
-          extendCooldown(
-            item.peer,
-            item.hash,
-            computeSendCooldownMs(blob.size)
-          );
-          transport.send("blob", frame, item.peer);
+          // Hold the concurrency slot & dedup key until transport send completes,
+          // then start the size-adaptive cooldown.
+          await transport.send("blob", frame, item.peer);
+          if (!detached) {
+            extendCooldown(
+              item.peer,
+              item.hash,
+              computeSendCooldownMs(blob.size)
+            );
+          }
         } finally {
           inFlightSends.delete(item.key);
           activeSends = Math.max(0, activeSends - 1);
@@ -280,7 +295,8 @@ export function attachAudioSync(transport: Transport): () => void {
     }
     const hash = dec.decode(data.subarray(0, headerLen));
     if (HASH_RE.test(hash)) {
-      wantRetryState.delete(hash);
+      // Leave retry state intact until clipAudio.receive() validates the SHA-256
+      // and removes the hash from pending (so corrupt frames cannot bypass backoff).
       void clipAudio.receive(hash, data.subarray(headerLen));
     }
   });
