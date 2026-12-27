@@ -78,6 +78,12 @@ class SynthManager {
   private captureStartTime = 0;
   /** Every note currently down (note -> velocity), capturing or not. */
   private heldNotes = new Map<string, number>();
+  /** Monotonic per-press token used to cancel/resolve async audio-unlock races. */
+  private noteSeq = 0;
+  private noteTokens = new Map<string, number>();
+  private startedTokens = new Set<number>();
+  private releasedBeforeStart = new Set<number>();
+  private releaseAllEpoch = 0;
   private activeCaptureNotes = new Map<string, ActiveCaptureNote>();
   private capturedNotes: MidiNote[] = [];
   private onLevelChange: ((level: number) => void) | null = null;
@@ -103,13 +109,70 @@ class SynthManager {
   }
 
   async noteOn(note: string, velocity = 0.82): Promise<void> {
+    const token = ++this.noteSeq;
+    const epoch = this.releaseAllEpoch;
+    const prevToken = this.noteTokens.get(note);
+    if (prevToken !== undefined) {
+      this.startedTokens.delete(prevToken);
+    }
     this.heldNotes.set(note, velocity);
-    await audioEngine.ensureStarted();
+    this.noteTokens.set(note, token);
+    useLocalStore.getState().addActiveMidiNote(note);
+
+    // Stay synchronous when AudioContext is already unlocked to avoid microtask
+    // races with quick taps and minimize touch-to-sound latency.
+    if (Tone.getContext().state !== "running") {
+      try {
+        await audioEngine.ensureStarted();
+      } catch {
+        this.releasedBeforeStart.delete(token);
+        if (this.noteTokens.get(note) === token) {
+          this.noteTokens.delete(note);
+          this.heldNotes.delete(note);
+          useLocalStore.getState().removeActiveMidiNote(note);
+        }
+        return;
+      }
+    }
     useLocalStore.getState().setAudioUnlocked(true);
 
+    // Aborted by blur, visibility change, or dispose while unlocking audio.
+    if (epoch !== this.releaseAllEpoch) {
+      this.releasedBeforeStart.delete(token);
+      return;
+    }
+
+    // Released while awaiting initial AudioContext unlock (common on first quick
+    // mobile tap): play a short finite note instead of leaving a stuck sustain.
+    if (this.releasedBeforeStart.delete(token)) {
+      if (!this.noteTokens.has(note)) {
+        const synth = this.ensureSynth();
+        synth.triggerAttackRelease(note, 0.18, Tone.now(), velocity);
+        if (this.capturing && Tone.immediate() >= this.captureStartTime) {
+          const startBeat = Math.max(
+            0,
+            audioEngine.getCurrentBeat() - this.captureStartBeat
+          );
+          this.capturedNotes.push({
+            note,
+            timeBeat: Number(startBeat.toFixed(4)),
+            durationBeats: 0.25,
+            velocity: Number(velocity.toFixed(2)),
+          });
+          this.onLevelChange?.(Math.min(1, velocity));
+        }
+      }
+      return;
+    }
+
+    // Superseded by a newer press or already released.
+    if (this.noteTokens.get(note) !== token) {
+      return;
+    }
+
+    this.startedTokens.add(token);
     const synth = this.ensureSynth();
     synth.triggerAttack(note, Tone.now(), velocity);
-    useLocalStore.getState().addActiveMidiNote(note);
 
     if (this.capturing) {
       const currentBeat = audioEngine.getCurrentBeat();
@@ -127,6 +190,16 @@ class SynthManager {
   }
 
   noteOff(note: string): void {
+    const pendingToken = this.noteTokens.get(note);
+    if (pendingToken !== undefined) {
+      if (!this.startedTokens.has(pendingToken)) {
+        // Released before async AudioContext unlock finished.
+        this.releasedBeforeStart.add(pendingToken);
+      } else {
+        this.startedTokens.delete(pendingToken);
+      }
+      this.noteTokens.delete(note);
+    }
     this.heldNotes.delete(note);
     if (this.synth) {
       this.synth.triggerRelease(note, Tone.now());
@@ -158,6 +231,26 @@ class SynthManager {
         this.onLevelChange?.(0.08);
       }
     }
+  }
+
+  /** Release every active note across QWERTY, touch/pointer, and Web MIDI. */
+  releaseAllNotes(): void {
+    const notesToRelease = new Set<string>([
+      ...this.heldNotes.keys(),
+      ...this.noteTokens.keys(),
+      ...this.activeCaptureNotes.keys(),
+    ]);
+    for (const note of notesToRelease) {
+      this.noteOff(note);
+    }
+    this.releaseAllEpoch += 1;
+    this.heldKeys.clear();
+    this.heldNotes.clear();
+    this.noteTokens.clear();
+    this.startedTokens.clear();
+    this.releasedBeforeStart.clear();
+    this.synth?.releaseAll(Tone.now());
+    useLocalStore.getState().clearActiveMidiNotes();
   }
 
   /** Notes already held are included from the start of the capture. */
@@ -297,11 +390,13 @@ class SynthManager {
   };
 
   private handleWindowBlur = (): void => {
-    for (const key of Array.from(this.heldKeys)) {
-      const note = KEY_TO_NOTE.get(key);
-      if (note) this.noteOff(note);
+    this.releaseAllNotes();
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (document.hidden) {
+      this.releaseAllNotes();
     }
-    this.heldKeys.clear();
   };
 
   attachKeyboardListeners(): () => void {
@@ -312,13 +407,18 @@ class SynthManager {
     window.addEventListener("keydown", this.handleKeyDown);
     window.addEventListener("keyup", this.handleKeyUp);
     window.addEventListener("blur", this.handleWindowBlur);
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
 
     return () => {
       this.keyboardAttached = false;
       window.removeEventListener("keydown", this.handleKeyDown);
       window.removeEventListener("keyup", this.handleKeyUp);
       window.removeEventListener("blur", this.handleWindowBlur);
-      this.handleWindowBlur();
+      document.removeEventListener(
+        "visibilitychange",
+        this.handleVisibilityChange
+      );
+      this.releaseAllNotes();
     };
   }
 
@@ -367,7 +467,7 @@ class SynthManager {
   }
 
   dispose(): void {
-    this.synth?.releaseAll();
+    this.releaseAllNotes();
     this.synth?.dispose();
     this.synth = null;
   }

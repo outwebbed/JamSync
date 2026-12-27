@@ -63,6 +63,7 @@ interface LocalState {
   ) => void;
   addActiveMidiNote: (note: string) => void;
   removeActiveMidiNote: (note: string) => void;
+  clearActiveMidiNotes: () => void;
   setMidiDeviceName: (name: string | null) => void;
   setStatusMessage: (msg: string | null) => void;
 }
@@ -208,6 +209,8 @@ export const useLocalStore = create<LocalState>((set) => ({
     set((state) => ({
       activeMidiNotes: state.activeMidiNotes.filter((n) => n !== note),
     })),
+
+  clearActiveMidiNotes: () => set({ activeMidiNotes: [] }),
 
   setMidiDeviceName: (midiDeviceName) => set({ midiDeviceName }),
   setStatusMessage: (statusMessage) => set({ statusMessage }),
