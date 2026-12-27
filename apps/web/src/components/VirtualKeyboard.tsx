@@ -22,6 +22,16 @@ export function VirtualKeyboard() {
     synthManager.noteOff(note);
   }, []);
 
+  const releaseAllPointers = useCallback(() => {
+    const active = activePointersRef.current;
+    if (active.size === 0) return;
+    const notesToRelease = new Set(active.values());
+    active.clear();
+    for (const note of notesToRelease) {
+      synthManager.noteOff(note);
+    }
+  }, []);
+
   const pressPointer = useCallback(
     (e: PointerEvent<HTMLButtonElement>, note: string) => {
       if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -30,28 +40,41 @@ export function VirtualKeyboard() {
       if (active.has(e.pointerId)) {
         releasePointer(e.pointerId);
       }
+      let alreadyHeld = false;
+      for (const heldNote of active.values()) {
+        if (heldNote === note) {
+          alreadyHeld = true;
+          break;
+        }
+      }
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
         // Synthetic or already-ended pointers can reject capture; release handlers still fire.
       }
       active.set(e.pointerId, note);
-      void synthManager.noteOn(note, 0.85);
+      if (!alreadyHeld) {
+        void synthManager.noteOn(note, 0.85);
+      }
     },
     [releasePointer]
   );
 
-  // Release any held touch/pointer notes if the keyboard is hidden or unmounted.
+  // Release all held touch/pointer entries on blur, tab hide, or unmount so no
+  // stale pointer ID can later suppress noteOff() after returning to the app.
   useEffect(() => {
-    const active = activePointersRef.current;
-    return () => {
-      const notesToRelease = new Set(active.values());
-      active.clear();
-      for (const note of notesToRelease) {
-        synthManager.noteOff(note);
-      }
+    const onBlur = () => releaseAllPointers();
+    const onVisibilityChange = () => {
+      if (document.hidden) releaseAllPointers();
     };
-  }, []);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      releaseAllPointers();
+    };
+  }, [releaseAllPointers]);
 
   const whiteKeys = KEYBOARD_MAP.filter((k) => !k.isSharp);
   const blackKeyPositions: Record<string, number> = {

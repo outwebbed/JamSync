@@ -1,7 +1,9 @@
 import * as Tone from "tone";
-import { totalLoopBeats, type MidiNote } from "@jamsync/shared";
+import { secondsToBeats, totalLoopBeats, type MidiNote } from "@jamsync/shared";
 import { audioEngine } from "./engine";
 import { useLocalStore } from "../store/useLocalStore";
+
+const QUICK_TAP_PLUCK_SEC = 0.18;
 
 export interface KeyboardKeySpec {
   key: string;
@@ -147,19 +149,24 @@ class SynthManager {
     if (this.releasedBeforeStart.delete(token)) {
       if (!this.noteTokens.has(note)) {
         const synth = this.ensureSynth();
-        synth.triggerAttackRelease(note, 0.18, Tone.now(), velocity);
+        synth.triggerAttackRelease(note, QUICK_TAP_PLUCK_SEC, Tone.now(), velocity);
         if (this.capturing && Tone.immediate() >= this.captureStartTime) {
           const startBeat = Math.max(
             0,
             audioEngine.getCurrentBeat() - this.captureStartBeat
           );
+          const durationBeats = Number(
+            Math.max(
+              0.125,
+              secondsToBeats(QUICK_TAP_PLUCK_SEC, audioEngine.getBpm())
+            ).toFixed(4)
+          );
           this.capturedNotes.push({
             note,
             timeBeat: Number(startBeat.toFixed(4)),
-            durationBeats: 0.25,
+            durationBeats,
             velocity: Number(velocity.toFixed(2)),
           });
-          this.onLevelChange?.(Math.min(1, velocity));
         }
       }
       return;
