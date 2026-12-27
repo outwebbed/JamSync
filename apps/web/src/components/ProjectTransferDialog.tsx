@@ -222,9 +222,9 @@ export function ProjectTransferDialog({
       {...lightDismissAttr}
       aria-labelledby="project-transfer-title"
       onKeyDown={(e) => e.stopPropagation()}
-      className="m-auto w-[min(92vw,34rem)] max-h-[85vh] rounded-2xl border border-zinc-800 bg-zinc-900 p-0 text-zinc-100 shadow-2xl shadow-black/70 overflow-hidden"
+      className="m-auto w-[min(94dvw,34rem)] max-h-[90dvh] rounded-2xl border border-zinc-800 bg-zinc-900 p-0 text-zinc-100 shadow-2xl shadow-black/70 overflow-hidden"
     >
-      <div className="flex flex-col max-h-[85vh]">
+      <div className="flex flex-col max-h-[90dvh]">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-zinc-800 px-5 py-4 bg-zinc-950/60">
           <div className="flex items-center gap-2.5">

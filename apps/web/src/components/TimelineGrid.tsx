@@ -60,7 +60,7 @@ export function TimelineGrid({
   const bars = Array.from({ length: loopBars }, (_, i) => i);
 
   return (
-    <div className="flex-1 flex flex-col overflow-auto bg-zinc-950">
+    <div className="w-full max-w-full flex-1 flex flex-col overflow-auto bg-zinc-950">
       <div className="min-w-[820px] flex-1 flex flex-col">
         {/* Sticky Ruler Row */}
         <div className="sticky top-0 z-20 flex border-b border-zinc-800 bg-zinc-900/95 backdrop-blur">

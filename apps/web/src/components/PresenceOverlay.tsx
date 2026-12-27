@@ -77,7 +77,7 @@ export function PresenceOverlay({
   const cutoffLabel = formatCutoffTime(partnerMuteCutoffAt);
 
   return (
-    <div className="border-b border-zinc-800/80 bg-zinc-900/50 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+    <div className="w-full max-w-full border-b border-zinc-800/80 bg-zinc-900/50 px-3 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
       <div className="flex items-center gap-2 flex-wrap">
         <span className="inline-flex items-center gap-1.5 text-zinc-400 font-medium mr-1">
           <Users className="h-3.5 w-3.5 text-sky-400" />
@@ -128,9 +128,9 @@ export function PresenceOverlay({
       </div>
 
       {/* Right: Local-only 3-tiered Partner Mute toggle */}
-      <div className="flex items-center gap-2 flex-wrap">
+      <div className="flex items-center gap-2 flex-wrap max-w-full">
         <div
-          className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 p-0.5"
+          className="inline-flex flex-wrap items-center gap-1 max-w-full rounded-md border border-zinc-800 bg-zinc-950/80 p-0.5"
           role="group"
           aria-label="Partner mute mode"
         >

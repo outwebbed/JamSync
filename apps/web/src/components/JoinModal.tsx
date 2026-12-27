@@ -201,10 +201,10 @@ export function JoinModal({
     !hasUniqueSuffix(newRoomId);
 
   return (
-    <div className="fixed inset-0 z-50 bg-zinc-950/90 backdrop-blur-sm flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-zinc-950/90 backdrop-blur-sm overflow-y-auto overscroll-contain flex items-start sm:items-center justify-center p-3 sm:p-4">
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl p-6 space-y-5"
+        className="w-full max-w-md min-w-0 my-auto rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl p-4 sm:p-6 space-y-4 sm:space-y-5"
       >
         <div className="flex items-center gap-3">
           <img
@@ -235,52 +235,52 @@ export function JoinModal({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g., Mike, Pablo, Raph"
-              className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+              className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-base sm:text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
             />
           </label>
 
           {/* Session Mode Selector (shown when invite link or local sessions exist) */}
           {(normalizedUrlRoom || localRooms.length > 0) && (
-            <div className="flex items-center gap-1 rounded-lg bg-zinc-950 p-1 border border-zinc-800">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-zinc-950 p-1 border border-zinc-800">
               {normalizedUrlRoom && (
                 <button
                   type="button"
                   onClick={() => handleSelectMode("invited")}
-                  className={`flex-1 flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition cursor-pointer ${
+                  className={`flex-1 min-w-0 flex items-center justify-center gap-1 sm:gap-1.5 rounded-md px-1.5 sm:px-2 py-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap transition cursor-pointer ${
                     mode === "invited"
                       ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
                       : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  <Link2 className="h-3.5 w-3.5" />
-                  <span>Invite Link</span>
+                  <Link2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">Invite Link</span>
                 </button>
               )}
               {localRooms.length > 0 && (
                 <button
                   type="button"
                   onClick={() => handleSelectMode("previous")}
-                  className={`flex-1 flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition cursor-pointer ${
+                  className={`flex-1 min-w-0 flex items-center justify-center gap-1 sm:gap-1.5 rounded-md px-1.5 sm:px-2 py-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap transition cursor-pointer ${
                     mode === "previous"
                       ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
                       : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  <History className="h-3.5 w-3.5" />
-                  <span>Previous ({localRooms.length})</span>
+                  <History className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">Previous ({localRooms.length})</span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => handleSelectMode("new")}
-                className={`flex-1 flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition cursor-pointer ${
+                className={`flex-1 min-w-0 flex items-center justify-center gap-1 sm:gap-1.5 rounded-md px-1.5 sm:px-2 py-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap transition cursor-pointer ${
                   mode === "new"
                     ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
                     : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
-                <Plus className="h-3.5 w-3.5" />
-                <span>New Room</span>
+                <Plus className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">New Room</span>
               </button>
             </div>
           )}
@@ -295,7 +295,7 @@ export function JoinModal({
                     : "border-amber-500/30 bg-amber-500/5"
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <span className="text-[11px] font-medium text-zinc-200 flex items-center gap-1.5">
                     <Link2 className="h-3.5 w-3.5 text-sky-400" />
                     Room from URL
@@ -379,7 +379,7 @@ export function JoinModal({
                 <span className="text-xs font-medium text-zinc-300">
                   Previous Local Sessions
                 </span>
-                <div className="mt-1 flex items-center rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2">
+                <div className="mt-1 flex items-center min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2">
                   <History className="h-4 w-4 text-sky-400 mr-2 shrink-0" />
                   <select
                     aria-label="Previous Local Sessions"
@@ -388,7 +388,7 @@ export function JoinModal({
                       setSelectedStorageId(e.target.value);
                       setConfirmOpenUnknown(false);
                     }}
-                    className="w-full bg-zinc-950 text-sm font-mono text-zinc-100 focus:outline-none cursor-pointer"
+                    className="w-full min-w-0 bg-zinc-950 text-base sm:text-sm font-mono text-zinc-100 focus:outline-none cursor-pointer truncate"
                   >
                     {localRooms.map((entry) => {
                       const badge =
@@ -480,7 +480,7 @@ export function JoinModal({
                 <span className="text-xs font-medium text-zinc-300">
                   New Room ID
                 </span>
-                <div className="mt-1 flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 focus-within:border-sky-500">
+                <div className="mt-1 flex items-center min-w-0 gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 focus-within:border-sky-500">
                   <Radio className="h-4 w-4 text-sky-400 shrink-0" />
                   <input
                     type="text"
@@ -492,7 +492,7 @@ export function JoinModal({
                     }}
                     onChange={(e) => handleNewRoomInput(e.target.value)}
                     placeholder="e.g., velvet-groove-k7m4x9 or paste invite URL"
-                    className="w-full bg-transparent text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
+                    className="w-full min-w-0 bg-transparent text-base sm:text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
                   />
                   <button
                     type="button"

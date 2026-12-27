@@ -18,15 +18,15 @@ export function VirtualKeyboard() {
   const blackKeys = KEYBOARD_MAP.filter((k) => k.isSharp);
 
   return (
-    <div className="border-t border-zinc-800 bg-zinc-900/95 backdrop-blur px-4 py-3">
+    <div className="w-full max-w-full border-t border-zinc-800 bg-zinc-900/95 backdrop-blur px-3 sm:px-4 py-3">
       <div className="max-w-3xl mx-auto">
-        <div className="flex items-center justify-between mb-2">
-          <div className="flex items-center gap-3 text-xs">
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0 text-xs">
             <span className="inline-flex items-center gap-1.5 font-semibold text-violet-300">
-              <Piano className="h-3.5 w-3.5" />
+              <Piano className="h-3.5 w-3.5 shrink-0" />
               Built-in PolySynth (C4–C5)
             </span>
-            <span className="inline-flex items-center gap-1 text-zinc-400">
+            <span className="hidden sm:inline-flex items-center gap-1 text-zinc-400">
               <Keyboard className="h-3.5 w-3.5" />
               Keys: <span className="font-mono text-zinc-300">A W S E D F T G Y H U J K</span>
             </span>
@@ -47,7 +47,7 @@ export function VirtualKeyboard() {
         </div>
 
         {/* Piano Keyboard */}
-        <div className="relative h-28 select-none">
+        <div className="relative h-28 select-none touch-none">
           {/* White keys */}
           <div className="grid grid-cols-8 h-full gap-1">
             {whiteKeys.map((spec) => {

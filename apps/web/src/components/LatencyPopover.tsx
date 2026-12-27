@@ -56,7 +56,7 @@ export function LatencyPopover() {
         <span data-testid="latency-offset">{offsetMs}ms</span>
       </button>
       {open && (
-        <div className="absolute right-0 top-11 z-40 w-64 rounded-lg border border-zinc-700 bg-zinc-900 p-3 shadow-xl text-xs text-zinc-300 space-y-2.5">
+        <div className="absolute left-0 sm:left-auto sm:right-0 top-11 z-40 w-[min(16rem,calc(100dvw-1.5rem))] rounded-lg border border-zinc-700 bg-zinc-900 p-3 shadow-xl text-xs text-zinc-300 space-y-2.5">
           <div className="font-semibold text-zinc-100">Recording latency</div>
           <div className="text-zinc-500">
             Browser reports {reportedMs} ms. Recorded audio is shifted earlier
