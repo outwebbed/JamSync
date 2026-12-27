@@ -36,6 +36,18 @@ export interface ContributorTrack {
 
 export type SubtrackType = "audio" | "midi";
 
+export const MIDI_QUANTIZE_GRIDS = ["1/4", "1/8", "1/16"] as const;
+export type MidiQuantizeGrid = (typeof MIDI_QUANTIZE_GRIDS)[number];
+
+export const MIDI_QUANTIZE_BEATS: Record<MidiQuantizeGrid, number> = {
+  "1/4": 1,
+  "1/8": 0.5,
+  "1/16": 0.25,
+};
+
+export const MIN_QUANTIZE_SWING = 0;
+export const MAX_QUANTIZE_SWING = 75;
+
 /**
  * Local-only partner mute tier (Invariant 1: never mutates remote session state).
  * - "off": All partner clips are audible.
@@ -89,6 +101,12 @@ export interface Clip {
   audioHash?: string;   // SHA-256 hex of the take's bytes; peers fetch it by hash (P2P)
   peaks?: number[];     // Pre-computed 0..1 amplitude peaks for fast canvas draw
   midiNotes?: MidiNote[];
+  /** Active non-destructive MIDI quantization grid ("1/4", "1/8", "1/16"), if applied. */
+  quantizeGrid?: MidiQuantizeGrid;
+  /** Optional swing amount (0–75%) delaying odd grid subdivisions for human feel. */
+  quantizeSwing?: number;
+  /** Snapshot of original unquantized MIDI notes so grid/swing changes are lossless & reversible. */
+  originalMidiNotes?: MidiNote[];
   createdAt?: number;   // Local epoch ms when the take was created (metadata)
 }
 

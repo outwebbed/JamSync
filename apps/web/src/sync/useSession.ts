@@ -3,8 +3,11 @@ import {
   DEFAULT_BPM,
   DEFAULT_LOOP_BARS,
   clampBpm,
+  clampQuantizeSwing,
+  quantizeMidiNotes,
   type Clip,
   type ContributorTrack,
+  type MidiQuantizeGrid,
   type SessionMeta,
   type Subtrack,
   type UserAwareness,
@@ -466,6 +469,76 @@ export function useSession({
     [userId]
   );
 
+  const quantizeClip = useCallback(
+    (clipId: string, grid: MidiQuantizeGrid | null, swingPct?: number) => {
+      const client = clientRef.current;
+      if (!client) return;
+      const existing = client.clipsMap.get(clipId);
+      if (
+        !existing ||
+        existing.ownerId !== userId ||
+        existing.type !== "midi" ||
+        !existing.midiNotes ||
+        existing.midiNotes.length === 0
+      ) {
+        return;
+      }
+
+      if (grid === null) {
+        if (
+          !existing.quantizeGrid &&
+          !existing.quantizeSwing &&
+          !existing.originalMidiNotes
+        ) {
+          return;
+        }
+        const restored = existing.originalMidiNotes ?? existing.midiNotes;
+        const {
+          quantizeGrid: _g,
+          quantizeSwing: _s,
+          originalMidiNotes: _o,
+          ...rest
+        } = existing;
+        client.doc.transact(() => {
+          client.clipsMap.set(clipId, {
+            ...rest,
+            midiNotes: restored,
+          });
+        });
+        return;
+      }
+
+      const nextSwing = clampQuantizeSwing(
+        swingPct !== undefined ? swingPct : (existing.quantizeSwing ?? 0)
+      );
+      if (
+        existing.quantizeGrid === grid &&
+        (existing.quantizeSwing ?? 0) === nextSwing
+      ) {
+        return;
+      }
+
+      const sourceNotes = existing.originalMidiNotes ?? existing.midiNotes;
+      const quantized = quantizeMidiNotes(
+        sourceNotes,
+        grid,
+        existing.durationBeats,
+        nextSwing
+      );
+      const { quantizeSwing: _prevSwing, ...base } = existing;
+      client.doc.transact(() => {
+        client.clipsMap.set(clipId, {
+          ...base,
+          midiNotes: quantized,
+          quantizeGrid: grid,
+          ...(nextSwing > 0 ? { quantizeSwing: nextSwing } : {}),
+          originalMidiNotes: sourceNotes,
+        });
+      });
+    },
+    [userId]
+  );
+
   const deleteClip = useCallback(
     (clipId: string) => {
       const client = clientRef.current;
@@ -695,6 +768,7 @@ export function useSession({
     setImportedClipAudioUrl,
     renameClip,
     moveClip,
+    quantizeClip,
     deleteClip,
     importProject,
     updateAwareness,

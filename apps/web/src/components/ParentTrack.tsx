@@ -1,4 +1,9 @@
-import type { Clip, ContributorTrack, Subtrack } from "@jamsync/shared";
+import type {
+  Clip,
+  ContributorTrack,
+  MidiQuantizeGrid,
+  Subtrack,
+} from "@jamsync/shared";
 import {
   ChevronDown,
   ChevronRight,
@@ -30,6 +35,11 @@ interface ParentTrackProps {
   onDeleteSubtrack?: (subtrackId: string) => void;
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
   onCommitMoveClip: (clipId: string, newStartBeat: number) => void;
+  onQuantizeClip?: (
+    clipId: string,
+    grid: MidiQuantizeGrid | null,
+    swingPct?: number
+  ) => void;
   onRenameClip?: (clipId: string, name: string) => void;
   onDeleteClip: (clipId: string) => void;
   onToggleMuteClip?: (clipId: string, muted: boolean) => void;
@@ -53,6 +63,7 @@ export function ParentTrack({
   onDeleteSubtrack,
   onDragPreview,
   onCommitMoveClip,
+  onQuantizeClip,
   onRenameClip,
   onDeleteClip,
   onToggleMuteClip,
@@ -320,6 +331,7 @@ export function ParentTrack({
               onDeleteSubtrack={onDeleteSubtrack}
               onDragPreview={onDragPreview}
               onCommitMoveClip={onCommitMoveClip}
+              onQuantizeClip={onQuantizeClip}
               onRenameClip={onRenameClip}
               onDeleteClip={onDeleteClip}
               onToggleMuteClip={onToggleMuteClip}

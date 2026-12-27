@@ -2,12 +2,15 @@ import { strFromU8, strToU8, unzip, zip, type AsyncZippable } from "fflate";
 import {
   ALLOWED_LOOP_BARS,
   CONTRIBUTOR_COLORS,
+  MIDI_QUANTIZE_GRIDS,
   clampBpm,
+  clampQuantizeSwing,
   totalLoopBeats,
   type Clip,
   type ContributorTrack,
   type LoopBars,
   type MidiNote,
+  type MidiQuantizeGrid,
   type SessionMeta,
   type Subtrack,
 } from "@jamsync/shared";
@@ -759,6 +762,26 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
     if (type === "midi" && (!midiNotes || midiNotes.length === 0)) continue;
     if (type === "audio" && !audioHash) continue;
 
+    const quantizeGrid: MidiQuantizeGrid | undefined =
+      type === "midi" &&
+      typeof c.quantizeGrid === "string" &&
+      (MIDI_QUANTIZE_GRIDS as readonly string[]).includes(c.quantizeGrid)
+        ? (c.quantizeGrid as MidiQuantizeGrid)
+        : undefined;
+    const rawSwing = Number(c.quantizeSwing);
+    const quantizeSwing =
+      quantizeGrid && Number.isFinite(rawSwing) && clampQuantizeSwing(rawSwing) > 0
+        ? clampQuantizeSwing(rawSwing)
+        : undefined;
+    const sanitizedOriginals =
+      quantizeGrid && Array.isArray(c.originalMidiNotes)
+        ? sanitizeMidiNotes(c.originalMidiNotes, maxGeometryBeats)
+        : undefined;
+    const originalMidiNotes =
+      sanitizedOriginals && sanitizedOriginals.length > 0
+        ? sanitizedOriginals
+        : undefined;
+
     const clip: Clip = {
       id,
       subtrackId: sub.id,
@@ -774,6 +797,9 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
       audioHash,
       peaks: type === "audio" ? sanitizePeaks(c.peaks) : undefined,
       midiNotes,
+      ...(quantizeGrid ? { quantizeGrid } : {}),
+      ...(quantizeSwing ? { quantizeSwing } : {}),
+      ...(originalMidiNotes ? { originalMidiNotes } : {}),
       createdAt:
         typeof c.createdAt === "number" && Number.isFinite(c.createdAt)
           ? c.createdAt

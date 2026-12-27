@@ -21,9 +21,11 @@ import {
   isClipMutedByPartnerMode,
   totalLoopBeats,
   type Clip,
+  type MidiQuantizeGrid,
 } from "@jamsync/shared";
 import { clipAudio } from "../audio/clipAudio";
 import { useLocalStore } from "../store/useLocalStore";
+import { QuantizePopover } from "./QuantizePopover";
 
 export interface RemoteDragInfo {
   previewStartBeat: number;
@@ -42,6 +44,11 @@ interface ClipBlockProps {
   remoteDrag?: RemoteDragInfo | null;
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
   onCommitMove?: (clipId: string, newStartBeat: number) => void;
+  onQuantize?: (
+    clipId: string,
+    grid: MidiQuantizeGrid | null,
+    swingPct?: number
+  ) => void;
   onRename?: (clipId: string, name: string) => void;
   onDelete?: (clipId: string) => void;
   onToggleMute?: (clipId: string, muted: boolean) => void;
@@ -188,6 +195,7 @@ export function ClipBlock({
   remoteDrag = null,
   onDragPreview,
   onCommitMove,
+  onQuantize,
   onRename,
   onDelete,
   onToggleMute,
@@ -391,6 +399,8 @@ export function ClipBlock({
         data-audio={audioStatus}
         data-audio-hash={clip.audioHash}
         data-muted={clip.muted ? "true" : "false"}
+        data-quantize-grid={clip.quantizeGrid ?? "off"}
+        data-quantize-swing={clip.quantizeSwing ?? 0}
         style={{
           left: `${displayLeftPct}%`,
           width: `${Math.min(100 - displayLeftPct, widthPct)}%`,
@@ -507,6 +517,29 @@ export function ClipBlock({
                 Next loop
               </span>
             )}
+            {clip.type === "midi" &&
+              (clip.midiNotes?.length ?? 0) > 0 &&
+              (isOwner && onQuantize ? (
+                <QuantizePopover
+                  clipId={clip.id}
+                  clipName={clipDisplayName}
+                  noteCount={clip.midiNotes?.length ?? 0}
+                  activeGrid={clip.quantizeGrid}
+                  activeSwing={clip.quantizeSwing ?? 0}
+                  compact={Boolean(clip.muted)}
+                  onQuantize={onQuantize}
+                />
+              ) : (
+                clip.quantizeGrid && (
+                  <span
+                    title={`Quantized to ${clip.quantizeGrid}${clip.quantizeSwing ? ` · ${clip.quantizeSwing}% swing` : ""}`}
+                    className="px-1 rounded bg-zinc-950/75 border border-sky-400/30 text-sky-300 font-mono text-[9px]"
+                  >
+                    {clip.quantizeGrid}
+                    {clip.quantizeSwing ? ` ~${clip.quantizeSwing}%` : ""}
+                  </span>
+                )
+              ))}
             {isOwner && onRename && !editingName && (
               <button
                 type="button"
