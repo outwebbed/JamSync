@@ -38,6 +38,7 @@ export function useSession({
   enabled,
 }: UseSessionOptions) {
   const clientRef = useRef<JamSyncYjsClient | null>(null);
+  const importedClipIdsRef = useRef<Set<string>>(new Set());
 
   const [syncStatus, setSyncStatus] = useState<SyncStatus>({
     transport: "loading",
@@ -200,6 +201,7 @@ export function useSession({
       client.awareness.off("change", refreshAwareness);
       client.destroy();
       clientRef.current = null;
+      importedClipIdsRef.current.clear();
     };
   }, [enabled, ensureContributorTrackOnClient, roomId, roomKey, userColor, userId, userName]);
 
@@ -408,6 +410,23 @@ export function useSession({
       });
     },
     [userId]
+  );
+
+  /**
+   * Attach a server URL specifically to a clip created by `importProject()` in
+   * this tab (supporting preserve-mode imports without weakening edit ownership).
+   */
+  const setImportedClipAudioUrl = useCallback(
+    (clipId: string, audioUrl: string) => {
+      if (!importedClipIdsRef.current.has(clipId)) return;
+      const client = clientRef.current;
+      const existing = client?.clipsMap.get(clipId);
+      if (!client || !existing) return;
+      client.doc.transact(() => {
+        client.clipsMap.set(clipId, { ...existing, audioUrl });
+      });
+    },
+    []
   );
 
   const renameClip = useCallback(
@@ -641,13 +660,10 @@ export function useSession({
           });
           importedClips += 1;
 
-          if (
-            newClip.type === "audio" &&
-            newClip.audioHash &&
-            newClip.ownerId === userId
-          ) {
+          if (newClip.type === "audio" && newClip.audioHash) {
             const blob = bundle.audioBlobs.get(newClip.audioHash);
             if (blob) {
+              importedClipIdsRef.current.add(newClipId);
               uploadedAudioClips.push({ clipId: newClipId, blob });
             }
           }
@@ -676,6 +692,7 @@ export function useSession({
     setClipMuted,
     setClipsMuted,
     setClipAudioUrl,
+    setImportedClipAudioUrl,
     renameClip,
     moveClip,
     deleteClip,

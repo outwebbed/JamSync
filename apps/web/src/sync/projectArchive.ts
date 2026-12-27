@@ -12,6 +12,7 @@ import {
   type Subtrack,
 } from "@jamsync/shared";
 import { HASH_RE, getBlob, sha256Hex } from "../audio/blobStore";
+import { HAS_SERVER, resolveAudioUrl } from "../config";
 import { P2P_LIMITS } from "./p2pConfig";
 
 export const PROJECT_SCHEMA_VERSION = 1 as const;
@@ -25,6 +26,10 @@ const MAX_SUBTRACKS = 128;
 const MAX_CLIPS = 512;
 const MAX_MIDI_NOTES_PER_CLIP = 4096;
 const MAX_PEAKS_PER_CLIP = 512;
+const LEGACY_FETCH_TIMEOUT_MS = 15_000;
+const MAX_SUPPORTED_LOOP_BEATS = totalLoopBeats(
+  Math.max(...ALLOWED_LOOP_BARS)
+);
 
 export interface ProjectManifestAudioEntry {
   hash: string;
@@ -50,6 +55,7 @@ export interface ProjectManifest {
 
 export interface ExportProjectOptions {
   roomId: string;
+  isPrivateRoom: boolean;
   meta: SessionMeta;
   tracks: ContributorTrack[];
   subtracks: Subtrack[];
@@ -262,6 +268,76 @@ export function triggerBlobDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
+async function fetchLegacyServerAudio(
+  audioUrl: string
+): Promise<{ bytes: Uint8Array; mimeType: string }> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(
+    () => controller.abort(),
+    LEGACY_FETCH_TIMEOUT_MS
+  );
+  try {
+    const res = await fetch(resolveAudioUrl(audioUrl), {
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const contentLength = Number(res.headers.get("content-length") ?? "0");
+    if (
+      Number.isFinite(contentLength) &&
+      contentLength > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES
+    ) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error("Legacy audio exceeds 25 MiB limit");
+    }
+
+    let bytes: Uint8Array;
+    if (!res.body) {
+      bytes = new Uint8Array(await res.arrayBuffer());
+      if (
+        bytes.byteLength === 0 ||
+        bytes.byteLength > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES
+      ) {
+        throw new Error("Legacy audio payload outside allowed size bounds");
+      }
+    } else {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error("Legacy audio exceeds 25 MiB limit");
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (total === 0) {
+        throw new Error("Empty legacy audio payload");
+      }
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    }
+
+    const mimeType = res.headers.get("content-type")?.trim() || "audio/webm";
+    return { bytes, mimeType };
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
 /**
  * Export the current JamSync session into a self-contained `.jamsync` ZIP
  * archive (Store mode for audio) or a lightweight `.jamsync.json` manifest.
@@ -271,6 +347,7 @@ export async function exportProjectArchive(
 ): Promise<ExportProjectResult> {
   const {
     roomId,
+    isPrivateRoom,
     meta,
     tracks,
     subtracks,
@@ -279,13 +356,67 @@ export async function exportProjectArchive(
     includeAudio,
   } = options;
 
-  const selectedClips: Clip[] = clips
-    .filter((c) => includeMutedTakes || !c.muted)
-    .map((c) => {
-      // Never embed ephemeral server URLs in portable project exports
-      const { audioUrl: _dropUrl, ...portable } = c;
-      return portable;
-    });
+  const filteredClips = clips.filter((c) => includeMutedTakes || !c.muted);
+
+  if (tracks.length > MAX_TRACKS) {
+    throw new Error(
+      `Project has ${tracks.length} tracks, exceeding the ${MAX_TRACKS}-track archive limit.`
+    );
+  }
+  if (subtracks.length > MAX_SUBTRACKS) {
+    throw new Error(
+      `Project has ${subtracks.length} lanes, exceeding the ${MAX_SUBTRACKS}-lane archive limit.`
+    );
+  }
+  if (filteredClips.length > MAX_CLIPS) {
+    throw new Error(
+      `Project has ${filteredClips.length} selected clips, exceeding the ${MAX_CLIPS}-clip archive limit.`
+    );
+  }
+
+  const resolvedLegacyAudio = new Map<
+    string,
+    { hash: string; bytes: Uint8Array; mimeType: string }
+  >();
+  const selectedClips: Clip[] = [];
+
+  for (const c of filteredClips) {
+    const { audioUrl, ...portable } = c;
+    if (
+      portable.type === "audio" &&
+      (!portable.audioHash || !HASH_RE.test(portable.audioHash))
+    ) {
+      if (
+        includeAudio &&
+        !isPrivateRoom &&
+        HAS_SERVER &&
+        audioUrl &&
+        audioUrl.startsWith("/api/audio/")
+      ) {
+        let resolved = resolvedLegacyAudio.get(audioUrl);
+        if (!resolved) {
+          try {
+            const fetched = await fetchLegacyServerAudio(audioUrl);
+            const hash = await sha256Hex(fetched.bytes);
+            resolved = { hash, bytes: fetched.bytes, mimeType: fetched.mimeType };
+            resolvedLegacyAudio.set(audioUrl, resolved);
+          } catch (err) {
+            throw new Error(
+              `Cannot export legacy audio clip "${c.name ?? c.id}": failed to fetch and hash recording (${
+                err instanceof Error ? err.message : "fetch error"
+              }).`
+            );
+          }
+        }
+        selectedClips.push({ ...portable, audioHash: resolved.hash });
+        continue;
+      }
+      throw new Error(
+        `Cannot export legacy audio clip "${c.name ?? c.id}" without a content hash. Enable "Bundle microphone audio recordings" while connected to the server to migrate it.`
+      );
+    }
+    selectedClips.push(portable);
+  }
 
   const clipIdsBySubtrack = new Map<string, string[]>();
   for (const clip of selectedClips) {
@@ -318,8 +449,20 @@ export async function exportProjectArchive(
   const audioFiles: ProjectManifestAudioEntry[] = [];
   const missingAudioHashes: string[] = [];
   const zipEntries: AsyncZippable = {};
+  let totalAudioBytes = 0;
 
   if (includeAudio) {
+    const legacyByHash = new Map<
+      string,
+      { bytes: Uint8Array; mimeType: string }
+    >();
+    for (const entry of resolvedLegacyAudio.values()) {
+      legacyByHash.set(entry.hash, {
+        bytes: entry.bytes,
+        mimeType: entry.mimeType,
+      });
+    }
+
     const uniqueAudioHashes = new Set<string>();
     for (const clip of selectedClips) {
       if (clip.type === "audio" && clip.audioHash && HASH_RE.test(clip.audioHash)) {
@@ -327,20 +470,38 @@ export async function exportProjectArchive(
       }
     }
 
+    if (1 + uniqueAudioHashes.size > MAX_ARCHIVE_ENTRIES) {
+      throw new Error(
+        `Project contains ${uniqueAudioHashes.size} unique audio takes, exceeding the ${MAX_ARCHIVE_ENTRIES - 1}-file archive limit.`
+      );
+    }
+
     for (const hash of uniqueAudioHashes) {
-      const blob = await getBlob(hash);
-      if (!blob || blob.size === 0) {
-        missingAudioHashes.push(hash);
-        continue;
+      const legacy = legacyByHash.get(hash);
+      let bytes: Uint8Array;
+      let mimeType: string;
+
+      if (legacy) {
+        bytes = legacy.bytes;
+        mimeType = legacy.mimeType;
+      } else {
+        const blob = await getBlob(hash);
+        if (!blob || blob.size === 0) {
+          missingAudioHashes.push(hash);
+          continue;
+        }
+        if (blob.size > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES) {
+          throw new Error(
+            `Audio take ${hash.slice(0, 8)} exceeds the 25 MiB per-file archive limit.`
+          );
+        }
+        mimeType = blob.type || "audio/webm";
+        bytes = new Uint8Array(await blob.arrayBuffer());
       }
-      if (blob.size > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES) {
-        missingAudioHashes.push(hash);
-        continue;
-      }
-      const mimeType = blob.type || "audio/webm";
+
       const ext = extensionForMime(mimeType);
       const entryPath = `audio/${hash}.${ext}`;
-      const bytes = new Uint8Array(await blob.arrayBuffer());
+      totalAudioBytes += bytes.byteLength;
       // Level 0 (Store): audio files are either PCM WAV or already compressed WebM/Opus
       zipEntries[entryPath] = [bytes, { level: 0 }];
       audioFiles.push({
@@ -368,9 +529,21 @@ export async function exportProjectArchive(
   };
 
   const manifestJson = JSON.stringify(manifest, null, 2);
+  const manifestBytes = strToU8(manifestJson);
+
+  if (manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
+    throw new Error("Project manifest exceeds the 4 MiB archive limit.");
+  }
+  if (manifestBytes.byteLength + totalAudioBytes > MAX_UNCOMPRESSED_ARCHIVE_BYTES) {
+    throw new Error(
+      "Project audio exceeds the 150 MiB uncompressed archive limit. Try enabling \"Active takes only\" or exporting MIDI & structure only."
+    );
+  }
 
   if (!includeAudio) {
-    const blob = new Blob([manifestJson], { type: "application/json" });
+    const blob = new Blob([manifestBytes as BlobPart], {
+      type: "application/json",
+    });
     return {
       blob,
       filename: `${safeRoom}-${safeBpm}bpm.jamsync.json`,
@@ -381,8 +554,13 @@ export async function exportProjectArchive(
     };
   }
 
-  zipEntries["manifest.json"] = [strToU8(manifestJson), { level: 6 }];
+  zipEntries["manifest.json"] = [manifestBytes, { level: 6 }];
   const archiveBytes = await zipAsync(zipEntries);
+  if (archiveBytes.byteLength > MAX_ARCHIVE_FILE_BYTES) {
+    throw new Error(
+      "Project archive exceeds the 160 MiB importable file size limit."
+    );
+  }
   const blob = new Blob([archiveBytes], { type: "application/zip" });
 
   return {
@@ -467,7 +645,10 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
       : {};
   const bpm = clampBpm(Number(rawMeta.bpm));
   const loopBars = coerceLoopBars(rawMeta.loopBars);
-  const loopLen = totalLoopBeats(loopBars);
+  // Validate clip positions, durations, and MIDI notes against the maximum
+  // supported loop geometry (8 bars) so shortening the playback loop before
+  // export never truncates clips or drops notes on import.
+  const maxGeometryBeats = MAX_SUPPORTED_LOOP_BEATS;
 
   const rawTracks = Array.isArray(obj.tracks) ? obj.tracks : [];
   const tracks: ContributorTrack[] = [];
@@ -564,17 +745,17 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
     const rawStart = Number(c.startBeat);
     const rawDur = Number(c.durationBeats);
     const startBeat = Number.isFinite(rawStart)
-      ? Math.min(Math.max(0, loopLen - 0.5), Math.max(0, rawStart))
+      ? Math.min(Math.max(0, maxGeometryBeats - 0.5), Math.max(0, rawStart))
       : 0;
     const durationBeats = Number.isFinite(rawDur)
-      ? Math.min(loopLen - startBeat, Math.max(0.5, rawDur))
-      : Math.min(4, loopLen - startBeat);
+      ? Math.min(maxGeometryBeats - startBeat, Math.max(0.5, rawDur))
+      : Math.min(4, maxGeometryBeats - startBeat);
     const audioHash =
       type === "audio" && typeof c.audioHash === "string" && HASH_RE.test(c.audioHash)
         ? c.audioHash
         : undefined;
     const midiNotes =
-      type === "midi" ? sanitizeMidiNotes(c.midiNotes, loopLen) : undefined;
+      type === "midi" ? sanitizeMidiNotes(c.midiNotes, maxGeometryBeats) : undefined;
     if (type === "midi" && (!midiNotes || midiNotes.length === 0)) continue;
     if (type === "audio" && !audioHash) continue;
 

@@ -31,6 +31,7 @@ export type ImportOwnershipMode = "claim" | "preserve";
 interface ProjectTransferDialogProps {
   dialogRef: RefObject<HTMLDialogElement | null>;
   roomId: string;
+  isPrivateRoom: boolean;
   meta: SessionMeta;
   tracks: ContributorTrack[];
   subtracks: Subtrack[];
@@ -55,6 +56,7 @@ function formatBytes(bytes: number): string {
 export function ProjectTransferDialog({
   dialogRef,
   roomId,
+  isPrivateRoom,
   meta,
   tracks,
   subtracks,
@@ -74,6 +76,7 @@ export function ProjectTransferDialog({
 
   // Import state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const parseRequestIdRef = useRef(0);
   const [parsing, setParsing] = useState(false);
   const [importing, setImporting] = useState(false);
   const [parsedBundle, setParsedBundle] = useState<ParsedProjectBundle | null>(
@@ -136,6 +139,7 @@ export function ProjectTransferDialog({
     try {
       const res = await exportProjectArchive({
         roomId,
+        isPrivateRoom,
         meta,
         tracks,
         subtracks,
@@ -166,7 +170,8 @@ export function ProjectTransferDialog({
   };
 
   const handleFilePicked = async (file: File | null) => {
-    if (!file) return;
+    if (!file || parsing || importing) return;
+    const reqId = ++parseRequestIdRef.current;
     setParsing(true);
     setImportError(null);
     setParsedBundle(null);
@@ -174,13 +179,17 @@ export function ProjectTransferDialog({
     setApplyTempoAndLoop(clips.length === 0);
     try {
       const parsed = await parseProjectFile(file);
+      if (parseRequestIdRef.current !== reqId) return;
       setParsedBundle(parsed);
     } catch (err) {
+      if (parseRequestIdRef.current !== reqId) return;
       setImportError(
         err instanceof Error ? err.message : "Could not read project file."
       );
     } finally {
-      setParsing(false);
+      if (parseRequestIdRef.current === reqId) {
+        setParsing(false);
+      }
     }
   };
 
@@ -396,6 +405,7 @@ export function ProjectTransferDialog({
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
+                  if (parsing || importing) return;
                   const file = e.dataTransfer.files?.[0] ?? null;
                   void handleFilePicked(file);
                 }}

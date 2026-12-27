@@ -85,6 +85,7 @@ export default function App() {
     setClipMuted,
     setClipsMuted,
     setClipAudioUrl,
+    setImportedClipAudioUrl,
     renameClip,
     moveClip,
     deleteClip,
@@ -505,6 +506,40 @@ export default function App() {
     [activeRoomKey, setClipAudioUrl, setStatusMessage]
   );
 
+  const uploadImportedAudioBounded = useCallback(
+    (items: Array<{ clipId: string; blob: Blob }>) => {
+      if (!HAS_SERVER || activeRoomKey.length > 0 || items.length === 0) return;
+      const MAX_CONCURRENT_IMPORT_UPLOADS = 2;
+      let cursor = 0;
+      let anyFailed = false;
+
+      const runWorker = async () => {
+        while (cursor < items.length) {
+          const item = items[cursor++];
+          if (!item) break;
+          try {
+            const res = await uploadAudioBlob(item.clipId, item.blob);
+            setImportedClipAudioUrl(item.clipId, res.url);
+          } catch {
+            anyFailed = true;
+          }
+        }
+      };
+
+      const workerCount = Math.min(MAX_CONCURRENT_IMPORT_UPLOADS, items.length);
+      void Promise.all(Array.from({ length: workerCount }, () => runWorker())).then(
+        () => {
+          if (anyFailed) {
+            setStatusMessage(
+              "Some imported audio takes could not be uploaded to the server — they are shared peer-to-peer."
+            );
+          }
+        }
+      );
+    },
+    [activeRoomKey, setImportedClipAudioUrl, setStatusMessage]
+  );
+
   const handleImportBundle = useCallback(
     async (options: {
       bundle: ParsedProjectBundle;
@@ -512,9 +547,7 @@ export default function App() {
       applyTempoAndLoop: boolean;
     }) => {
       const result = await importProject(options);
-      for (const item of result.uploadedAudioClips) {
-        shareViaServer(item.clipId, item.blob);
-      }
+      uploadImportedAudioBounded(result.uploadedAudioClips);
       setStatusMessage(
         `Imported ${result.importedClips} clip${result.importedClips === 1 ? "" : "s"}${
           result.importedAudio > 0
@@ -527,7 +560,7 @@ export default function App() {
         importedAudio: result.importedAudio,
       };
     },
-    [importProject, setStatusMessage, shareViaServer]
+    [importProject, setStatusMessage, uploadImportedAudioBounded]
   );
 
   const finishAudioRecording = useCallback(
@@ -957,6 +990,7 @@ export default function App() {
       <ProjectTransferDialog
         dialogRef={projectDialogRef}
         roomId={roomId}
+        isPrivateRoom={activeRoomKey.length > 0}
         meta={meta}
         tracks={tracks}
         subtracks={subtracks}
