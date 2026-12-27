@@ -3,7 +3,9 @@ import { HAS_SERVER, getRoomKey, resolveAudioUrl } from "../config";
 import { P2P_LIMITS } from "../sync/p2pConfig";
 import {
   HASH_RE,
+  acquireAudioSaveLock,
   getBlob,
+  protectAudioHash,
   putBlob,
   retainMemoryBlobs,
   sha256Hex,
@@ -119,6 +121,8 @@ class ClipAudioManager {
   private serverFallbackToP2P = new Set<string>();
   /** Takes recorded here: their bytes are in the local store. */
   private own = new Set<string>();
+  /** Refcounted pins for in-flight saves before their clip is published to Yjs. */
+  private pinnedSaves = new Map<string, number>();
   private listeners = new Set<() => void>();
   private wantFn: ((hash: string) => void) | null = null;
 
@@ -187,9 +191,44 @@ class ClipAudioManager {
     });
   }
 
+  /**
+   * Store a freshly recorded take, holding both an in-memory pin and a shared
+   * cross-tab OPFS save lock until `release()` is called after clip publication
+   * (or on cancellation/error).
+   */
+  async addLocalPinned(
+    blob: Blob
+  ): Promise<{ hash: string; release: () => void }> {
+    const releaseLock = await acquireAudioSaveLock();
+    let hash: string;
+    try {
+      hash = await this.addLocal(blob);
+    } catch (err) {
+      releaseLock();
+      throw err;
+    }
+
+    this.pinnedSaves.set(hash, (this.pinnedSaves.get(hash) ?? 0) + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const next = (this.pinnedSaves.get(hash) ?? 0) - 1;
+      if (next <= 0) {
+        this.pinnedSaves.delete(hash);
+      } else {
+        this.pinnedSaves.set(hash, next);
+      }
+      releaseLock();
+    };
+    return { hash, release };
+  }
+
   /** Store a freshly recorded take and return its hash. */
   async addLocal(blob: Blob): Promise<string> {
     const hash = await sha256Hex(blob);
+    // Protect reused hashes as well as newly written ones from OPFS GC.
+    protectAudioHash(hash);
     // Identical takes (e.g. two silent passes) share a hash: don't rewrite a
     // file that a blob: URL may be reading.
     if (!(await getBlob(hash))) await putBlob(hash, blob);
@@ -525,6 +564,7 @@ class ClipAudioManager {
     }
     const retainedMemory = new Set<string>(live);
     for (const hash of this.localChecks) retainedMemory.add(hash);
+    for (const hash of this.pinnedSaves.keys()) retainedMemory.add(hash);
     retainMemoryBlobs(retainedMemory);
     this.promoteDeferred();
     this.pumpServerQueue();

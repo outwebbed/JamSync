@@ -536,6 +536,10 @@ export default function App() {
       activeRecordingTypeRef.current = null;
       setIsRecording(false);
 
+      const pinHolder: { release: (() => void) | null; settled: boolean } = {
+        release: null,
+        settled: false,
+      };
       try {
         const take = await audioRecorder.stopRecording();
         if (!take) {
@@ -545,11 +549,19 @@ export default function App() {
 
         const clipId = createId("clip");
         // Content-address the take: stored locally (OPFS) and fetched by hash
-        // by peers.
-        const [audioBuffer, audioHash] = await Promise.all([
+        // by peers. Hold pin + cross-tab save lock until clip is published.
+        const [audioBuffer, saved] = await Promise.all([
           decodeAudioBlob(take.blob),
-          clipAudio.addLocal(take.blob),
+          clipAudio.addLocalPinned(take.blob).then((s) => {
+            if (pinHolder.settled) {
+              s.release();
+            } else {
+              pinHolder.release = s.release;
+            }
+            return s;
+          }),
         ]);
+        const audioHash = saved.hash;
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
         const loopLen = totalLoopBeats(meta.loopBars);
@@ -588,6 +600,8 @@ export default function App() {
           err instanceof Error ? err.message : "Failed to save recorded audio";
         setStatusMessage(message);
       } finally {
+        pinHolder.settled = true;
+        pinHolder.release?.();
         endPendingSave(subtrackId);
       }
     },
@@ -618,6 +632,7 @@ export default function App() {
       const takeIds: string[] = [];
       const saveTake = async (take: ContinuousTake, signal: AbortSignal) => {
         beginPendingSave(subtrackId);
+        let releaseAudioPin: (() => void) | null = null;
         try {
           const clipId = createId("clip");
           const n = takeIds.length + 1;
@@ -647,7 +662,9 @@ export default function App() {
               sampleRate: take.sampleRate,
             });
             buffer.copyToChannel(take.pcm, 0);
-            const audioHash = await clipAudio.addLocal(blob);
+            const saved = await clipAudio.addLocalPinned(blob);
+            releaseAudioPin = saved.release;
+            const audioHash = saved.hash;
             upload = blob;
             clip = {
               id: clipId,
@@ -673,6 +690,7 @@ export default function App() {
             }
           }
         } finally {
+          releaseAudioPin?.();
           endPendingSave(subtrackId);
         }
       };

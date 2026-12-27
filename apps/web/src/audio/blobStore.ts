@@ -7,8 +7,8 @@ import type { Clip } from "@jamsync/shared";
  * writable streams) is unavailable.
  */
 const memory = new Map<string, Blob>();
-/** Hashes written during this tab session; always protected from OPFS GC. */
-const sessionWrittenHashes = new Set<string>();
+/** Hashes written or reused during this tab session; always protected from OPFS GC. */
+const sessionProtectedHashes = new Set<string>();
 let dirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
 
 export const HASH_RE = /^[0-9a-f]{64}$/;
@@ -29,6 +29,7 @@ export interface OpfsGcResult {
 
 const DEFAULT_ORPHAN_GRACE_MS = 24 * 60 * 60 * 1000; // 24 hours
 const MAX_IDB_DATABASES_TO_SCAN = 250;
+const OPFS_GC_LOCK_NAME = "jamsync-opfs-audio-gc";
 
 let warningHandler: ((event: StorageWarningEvent) => void) | null = null;
 const emittedReasons = new Set<StorageFallbackReason>();
@@ -37,6 +38,55 @@ export function setStorageWarningHandler(
   handler: ((event: StorageWarningEvent) => void) | null
 ): void {
   warningHandler = handler;
+}
+
+/** Mark an audio hash as protected from OPFS GC for the remainder of this tab session. */
+export function protectAudioHash(hash: string): void {
+  if (HASH_RE.test(hash)) {
+    sessionProtectedHashes.add(hash);
+  }
+}
+
+/**
+ * Acquire a cross-tab shared Web Lock while saving/reusing an OPFS audio take
+ * until its clip reference has been published to Yjs/IndexedDB. Returns an
+ * idempotent release function.
+ */
+export async function acquireAudioSaveLock(): Promise<() => void> {
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.locks ||
+    typeof navigator.locks.request !== "function"
+  ) {
+    return () => undefined;
+  }
+
+  let releaseLock: (() => void) | null = null;
+  let releasedBeforeGrant = false;
+
+  await new Promise<void>((resolveGranted) => {
+    void navigator.locks
+      .request(OPFS_GC_LOCK_NAME, { mode: "shared" }, () => {
+        if (releasedBeforeGrant) {
+          resolveGranted();
+          return Promise.resolve();
+        }
+        return new Promise<void>((resolveHold) => {
+          releaseLock = resolveHold;
+          resolveGranted();
+        });
+      })
+      .catch(() => {
+        resolveGranted();
+      });
+  });
+
+  return () => {
+    releasedBeforeGrant = true;
+    const fn = releaseLock;
+    releaseLock = null;
+    fn?.();
+  };
 }
 
 function notifyStorageFallback(reason: StorageFallbackReason): void {
@@ -90,7 +140,7 @@ export function requestPersistentStorage(): void {
 }
 
 export async function putBlob(hash: string, blob: Blob): Promise<void> {
-  sessionWrittenHashes.add(hash);
+  sessionProtectedHashes.add(hash);
   const dir = await audioDir();
   if (dir) {
     let writable: FileSystemWritableFileStream | null = null;
@@ -118,11 +168,13 @@ export async function putBlob(hash: string, blob: Blob): Promise<void> {
 
 export async function getBlob(hash: string): Promise<Blob | null> {
   const cached = memory.get(hash);
-  if (cached) return cached;
+  if (cached && cached.size > 0) return cached;
   const dir = await audioDir();
   if (!dir) return null;
   try {
-    return await (await dir.getFileHandle(hash)).getFile();
+    const file = await (await dir.getFileHandle(hash)).getFile();
+    // Treat 0-byte stubs left by aborted writes as cache misses.
+    return file.size > 0 ? file : null;
   } catch {
     return null;
   }
@@ -142,13 +194,22 @@ export function retainMemoryBlobs(liveHashes: ReadonlySet<string>): void {
 
 /**
  * Strictly read-only scan of a single `y-indexeddb` room database to collect
- * all referenced `clip.audioHash` values without writing to IndexedDB.
+ * all referenced `clip.audioHash` values without creating or writing to IndexedDB.
  */
 async function readRoomAudioHashesReadOnly(
   dbName: string
 ): Promise<Set<string>> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(dbName);
+    req.onupgradeneeded = () => {
+      // Fail-closed: if the DB disappeared between databases() and open(),
+      // abort the upgrade so GC never creates an empty replacement database.
+      try {
+        req.transaction?.abort();
+      } catch {
+        // ignore
+      }
+    };
     req.onerror = () => reject(req.error ?? new Error("IndexedDB open failed"));
     req.onblocked = () => reject(new Error("IndexedDB open blocked"));
     req.onsuccess = () => resolve(req.result);
@@ -156,7 +217,8 @@ async function readRoomAudioHashesReadOnly(
 
   try {
     if (!db.objectStoreNames.contains("updates")) {
-      return new Set<string>();
+      // Fail-closed: unknown schema cannot prove the room has no audio references.
+      throw new Error(`IndexedDB room "${dbName}" missing updates store`);
     }
 
     const updates = await new Promise<Uint8Array[]>((resolve, reject) => {
@@ -176,6 +238,10 @@ async function readRoomAudioHashesReadOnly(
             );
           } else if (item instanceof ArrayBuffer) {
             out.push(new Uint8Array(item));
+          } else {
+            // Fail-closed: reject unsupported values instead of silently dropping them.
+            reject(new Error(`Unsupported IndexedDB update value in "${dbName}"`));
+            return;
           }
         }
         resolve(out);
@@ -204,15 +270,17 @@ async function readRoomAudioHashesReadOnly(
 }
 
 /**
- * Fail-closed cross-room OPFS garbage collector.
+ * Fail-closed, cross-tab coordinated OPFS garbage collector.
  *
- * Scans every `jamsync:*` IndexedDB room database in strictly `readonly` mode
- * and removes OPFS files under `audio/<hash>` that are:
- * 1. Not referenced by ANY room on this origin (or by `protectedHashes` / current session), AND
- * 2. Older than `minAgeMs` (default 24 hours) so concurrent tabs or freshly saved takes are never touched.
+ * Acquires an exclusive Web Lock (`jamsync-opfs-audio-gc`, `ifAvailable: true`)
+ * so GC never races with another tab saving or reusing an OPFS file before
+ * publishing its clip reference. Scans every `jamsync:*` IndexedDB room
+ * database in strictly `readonly` mode and removes OPFS files under
+ * `audio/<hash>` that are unreferenced by all rooms and older than `minAgeMs`
+ * (default 24 hours).
  *
- * If `indexedDB.databases()` is unavailable or ANY room DB fails to open/decode,
- * GC aborts without deleting anything to guarantee zero cross-room data loss.
+ * Fails closed (deletes nothing) if Web Locks or `indexedDB.databases()` are
+ * unavailable, another tab holds a save lock, or any room DB cannot be decoded.
  */
 export async function gcOrphanedOpfsAudio(
   protectedHashes: ReadonlySet<string>,
@@ -227,81 +295,94 @@ export async function gcOrphanedOpfsAudio(
 
   if (
     typeof indexedDB === "undefined" ||
-    typeof indexedDB.databases !== "function"
+    typeof indexedDB.databases !== "function" ||
+    typeof navigator === "undefined" ||
+    !navigator.locks ||
+    typeof navigator.locks.request !== "function"
   ) {
     return skipped;
   }
 
-  const dir = await audioDir();
-  if (!dir) return skipped;
+  return navigator.locks.request(
+    OPFS_GC_LOCK_NAME,
+    { mode: "exclusive", ifAvailable: true },
+    async (lock) => {
+      // Another tab is actively saving/reusing an audio take or running GC.
+      if (!lock) return skipped;
 
-  // TypeScript's DOM lib may not type FileSystemDirectoryHandle.entries() everywhere
-  const dirIterable = dir as FileSystemDirectoryHandle & {
-    entries?: () => AsyncIterableIterator<[string, FileSystemHandle]>;
-  };
-  if (typeof dirIterable.entries !== "function") {
-    return skipped;
-  }
+      const dir = await audioDir();
+      if (!dir) return skipped;
 
-  let dbs: IDBDatabaseInfo[];
-  try {
-    dbs = await indexedDB.databases();
-  } catch {
-    return skipped;
-  }
+      const dirIterable = dir as FileSystemDirectoryHandle & {
+        entries?: () => AsyncIterableIterator<[string, FileSystemHandle]>;
+      };
+      if (typeof dirIterable.entries !== "function") {
+        return skipped;
+      }
 
-  const jamsyncDbs = dbs
-    .map((d) => d.name)
-    .filter((name): name is string => Boolean(name && name.startsWith("jamsync:")));
+      let dbs: IDBDatabaseInfo[];
+      try {
+        dbs = await indexedDB.databases();
+      } catch {
+        return skipped;
+      }
 
-  if (jamsyncDbs.length > MAX_IDB_DATABASES_TO_SCAN) {
-    return skipped;
-  }
+      const jamsyncDbs = dbs
+        .map((d) => d.name)
+        .filter((name): name is string =>
+          Boolean(name && name.startsWith("jamsync:"))
+        );
 
-  const referenced = new Set<string>(protectedHashes);
-  for (const h of sessionWrittenHashes) referenced.add(h);
+      if (jamsyncDbs.length > MAX_IDB_DATABASES_TO_SCAN) {
+        return skipped;
+      }
 
-  for (const dbName of jamsyncDbs) {
-    try {
-      const roomHashes = await readRoomAudioHashesReadOnly(dbName);
-      for (const h of roomHashes) referenced.add(h);
-    } catch {
-      // Fail-closed: if any room DB cannot be inspected cleanly, do not delete anything.
-      return skipped;
-    }
-  }
+      const referenced = new Set<string>(protectedHashes);
+      for (const h of sessionProtectedHashes) referenced.add(h);
 
-  const minAgeMs = options?.minAgeMs ?? DEFAULT_ORPHAN_GRACE_MS;
-  const cutoffMs = Date.now() - minAgeMs;
-  let scannedFiles = 0;
-  let deletedFiles = 0;
-  let freedBytes = 0;
+      for (const dbName of jamsyncDbs) {
+        try {
+          const roomHashes = await readRoomAudioHashesReadOnly(dbName);
+          for (const h of roomHashes) referenced.add(h);
+        } catch {
+          // Fail-closed: if any room DB cannot be inspected cleanly, delete nothing.
+          return skipped;
+        }
+      }
 
-  try {
-    for await (const [name, handle] of dirIterable.entries()) {
-      if (handle.kind !== "file" || !HASH_RE.test(name)) continue;
-      scannedFiles += 1;
-      if (referenced.has(name)) continue;
+      const minAgeMs = options?.minAgeMs ?? DEFAULT_ORPHAN_GRACE_MS;
+      const cutoffMs = Date.now() - minAgeMs;
+      let scannedFiles = 0;
+      let deletedFiles = 0;
+      let freedBytes = 0;
 
       try {
-        const file = await (handle as FileSystemFileHandle).getFile();
-        if (
-          !Number.isFinite(file.lastModified) ||
-          file.lastModified <= 0 ||
-          file.lastModified > cutoffMs
-        ) {
-          continue;
-        }
-        await dir.removeEntry(name);
-        deletedFiles += 1;
-        freedBytes += file.size;
-      } catch {
-        // Ignore locked or already-removed entries
-      }
-    }
-  } catch {
-    return { ran: false, scannedFiles, deletedFiles, freedBytes };
-  }
+        for await (const [name, handle] of dirIterable.entries()) {
+          if (handle.kind !== "file" || !HASH_RE.test(name)) continue;
+          scannedFiles += 1;
+          if (referenced.has(name)) continue;
 
-  return { ran: true, scannedFiles, deletedFiles, freedBytes };
+          try {
+            const file = await (handle as FileSystemFileHandle).getFile();
+            if (
+              !Number.isFinite(file.lastModified) ||
+              file.lastModified <= 0 ||
+              file.lastModified > cutoffMs
+            ) {
+              continue;
+            }
+            await dir.removeEntry(name);
+            deletedFiles += 1;
+            freedBytes += file.size;
+          } catch {
+            // Ignore locked or already-removed entries
+          }
+        }
+      } catch {
+        return { ran: false, scannedFiles, deletedFiles, freedBytes };
+      }
+
+      return { ran: true, scannedFiles, deletedFiles, freedBytes };
+    }
+  );
 }
