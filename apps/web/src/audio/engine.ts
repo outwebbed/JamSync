@@ -122,6 +122,7 @@ class AudioEngine {
     baselineClipIds: {},
   };
   private mutedSubtrackIds = new Set<string>();
+  private soloedSubtrackIds = new Set<string>();
   private mutedClipIds = new Set<string>();
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
@@ -138,6 +139,19 @@ class AudioEngine {
       if (muted) next.add(id);
     }
     this.mutedSubtrackIds = next;
+    this.recomputeMutedClips();
+  }
+
+  /**
+   * Update local-only per-subtrack solo overrides and smoothly silence or
+   * restore clips on non-soloed lanes (Invariant 1).
+   */
+  setSoloedSubtracks(soloedSubtrackIds: Record<string, boolean>): void {
+    const next = new Set<string>();
+    for (const [id, soloed] of Object.entries(soloedSubtrackIds)) {
+      if (soloed) next.add(id);
+    }
+    this.soloedSubtrackIds = next;
     this.recomputeMutedClips();
   }
 
@@ -162,15 +176,18 @@ class AudioEngine {
     const nextMuted = new Set<string>();
     const { mode, currentUserId, baselineClipIds } = this.partnerMute;
     const hasPartnerMute = mode !== "off" && Boolean(currentUserId);
+    const hasSubtrackSolo = this.soloedSubtrackIds.size > 0;
 
-    if (hasPartnerMute || this.mutedSubtrackIds.size > 0) {
+    if (hasPartnerMute || this.mutedSubtrackIds.size > 0 || hasSubtrackSolo) {
       // Include outgoing takes still playing while their replacement loads.
       const audible = new Map(
         Array.from(this.scheduledClips.values(), (e) => [e.clipId, e.clip])
       );
       for (const [id, clip] of this.latestClips) audible.set(id, clip);
       for (const clip of audible.values()) {
-        const mutedBySubtrack = this.mutedSubtrackIds.has(clip.subtrackId);
+        const mutedBySubtrack =
+          this.mutedSubtrackIds.has(clip.subtrackId) ||
+          (hasSubtrackSolo && !this.soloedSubtrackIds.has(clip.subtrackId));
         const mutedByPartner =
           hasPartnerMute &&
           isClipMutedByPartnerMode(clip, currentUserId, mode, baselineClipIds);
@@ -841,12 +858,16 @@ class AudioEngine {
     pending: string[];
     deferredMutes: string[];
     mutedClips: string[];
+    mutedOwners: string[];
+    soloedSubtracks: string[];
   } {
     return {
       scheduled: Array.from(this.scheduledClips.keys()),
       pending: Array.from(this.pendingSwaps.keys()),
       deferredMutes: Array.from(this.deferredMutes.keys()),
       mutedClips: Array.from(this.mutedClipIds),
+      mutedOwners: Array.from(this.getEffectivelyMutedOwners()),
+      soloedSubtracks: Array.from(this.soloedSubtrackIds),
     };
   }
 

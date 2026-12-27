@@ -110,6 +110,8 @@ export default function App() {
   const localMixerOverrides = useLocalStore((s) => s.localMixerOverrides);
   const localSubtrackMutes = useLocalStore((s) => s.localSubtrackMutes);
   const setSubtrackMuted = useLocalStore((s) => s.setSubtrackMuted);
+  const localSubtrackSolos = useLocalStore((s) => s.localSubtrackSolos);
+  const setSubtrackSoloed = useLocalStore((s) => s.setSubtrackSoloed);
   const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
   const partnerMuteBaselineClipIds = useLocalStore(
     (s) => s.partnerMuteBaselineClipIds
@@ -235,6 +237,31 @@ export default function App() {
     audioEngine.setMutedSubtracks(localSubtrackMutes);
   }, [localSubtrackMutes]);
 
+  // Sync local-only per-subtrack solo overrides to AudioEngine
+  useEffect(() => {
+    audioEngine.setSoloedSubtracks(localSubtrackSolos);
+  }, [localSubtrackSolos]);
+
+  // Prune stale local mute/solo overrides if a peer deletes a subtrack so an
+  // orphaned solo can never silently mute the rest of the room.
+  useEffect(() => {
+    if (!joined || subtracks.length === 0) return;
+    const liveIds = new Set(subtracks.map((s) => s.id));
+    for (const id of Object.keys(localSubtrackMutes)) {
+      if (!liveIds.has(id)) setSubtrackMuted(id, false);
+    }
+    for (const id of Object.keys(localSubtrackSolos)) {
+      if (!liveIds.has(id)) setSubtrackSoloed(id, false);
+    }
+  }, [
+    joined,
+    localSubtrackMutes,
+    localSubtrackSolos,
+    setSubtrackMuted,
+    setSubtrackSoloed,
+    subtracks,
+  ]);
+
   // Sync local-only 3-tiered partner mute rules to AudioEngine
   useEffect(() => {
     audioEngine.setPartnerMute(
@@ -348,6 +375,7 @@ export default function App() {
       if (!deleted) return;
 
       setSubtrackMuted(subtrackId, false);
+      setSubtrackSoloed(subtrackId, false);
       if (s.armedSubtrackId === subtrackId) {
         const fallback = subtracksRef.current.find(
           (st) => st.parentId === userId && st.id !== subtrackId
@@ -355,7 +383,14 @@ export default function App() {
         setArmedSubtrackId(fallback?.id ?? null);
       }
     },
-    [deleteSubtrack, setArmedSubtrackId, setStatusMessage, setSubtrackMuted, userId]
+    [
+      deleteSubtrack,
+      setArmedSubtrackId,
+      setStatusMessage,
+      setSubtrackMuted,
+      setSubtrackSoloed,
+      userId,
+    ]
   );
 
   const handleDragPreview = useCallback(

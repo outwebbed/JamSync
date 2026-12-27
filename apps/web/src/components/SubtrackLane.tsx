@@ -61,6 +61,14 @@ export function SubtrackLane({
     Boolean(s.localSubtrackMutes[subtrack.id])
   );
   const setSubtrackMuted = useLocalStore((s) => s.setSubtrackMuted);
+  const isSubtrackSoloed = useLocalStore((s) =>
+    Boolean(s.localSubtrackSolos[subtrack.id])
+  );
+  const anySubtrackSoloed = useLocalStore(
+    (s) => Object.keys(s.localSubtrackSolos).length > 0
+  );
+  const setSubtrackSoloed = useLocalStore((s) => s.setSubtrackSoloed);
+  const isMutedByOtherSolo = anySubtrackSoloed && !isSubtrackSoloed;
 
   const isArmed = isOwner && armedSubtrackId === subtrack.id;
   const isBusyRecording =
@@ -164,6 +172,7 @@ export function SubtrackLane({
     <div
       data-testid="subtrack-lane"
       data-subtrack-muted={isSubtrackMuted ? "true" : "false"}
+      data-subtrack-soloed={isSubtrackSoloed ? "true" : "false"}
       style={{ minHeight: laneMinHeight }}
       className="flex border-t border-zinc-800/60 bg-zinc-950/60 hover:bg-zinc-900/30 transition-colors"
     >
@@ -174,7 +183,7 @@ export function SubtrackLane({
       >
         <div
           className={`flex items-center gap-2 min-w-0 flex-1 transition-opacity ${
-            isSubtrackMuted ? "opacity-55" : ""
+            isSubtrackMuted || isMutedByOtherSolo ? "opacity-55" : ""
           }`}
         >
           <span
@@ -345,6 +354,32 @@ export function SubtrackLane({
           >
             M
           </button>
+          <button
+            type="button"
+            data-testid="subtrack-solo-btn"
+            aria-pressed={isSubtrackSoloed}
+            aria-label={
+              isSubtrackSoloed
+                ? `Unsolo ${subtrack.name}`
+                : `Solo ${subtrack.name}`
+            }
+            title={
+              isSubtrackSoloed
+                ? `Unsolo ${subtrack.name} (local mix)`
+                : `Local Solo ${subtrack.name} (affects only your mix)`
+            }
+            onClick={() => setSubtrackSoloed(subtrack.id, !isSubtrackSoloed)}
+            onKeyDown={(e) => {
+              if (e.code === "Space") e.stopPropagation();
+            }}
+            className={`h-6 w-6 rounded text-[11px] font-bold transition cursor-pointer ${
+              isSubtrackSoloed
+                ? "bg-sky-400 text-zinc-950"
+                : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            S
+          </button>
           {isOwner && (
             <button
               type="button"
@@ -403,6 +438,7 @@ export function SubtrackLane({
             loopBars={loopBars}
             isOwner={isOwner}
             isSubtrackMuted={isSubtrackMuted}
+            isMutedBySubtrackSolo={isMutedByOtherSolo}
             laneRef={laneRef}
             remoteDrag={remoteDragsByClipId[clip.id] ?? null}
             onDragPreview={onDragPreview}

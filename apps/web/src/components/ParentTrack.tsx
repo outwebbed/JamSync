@@ -62,6 +62,7 @@ export function ParentTrack({
   const localMixer = useLocalStore((s) => s.localMixerOverrides[track.id]);
   const setLocalMixerOverride = useLocalStore((s) => s.setLocalMixerOverride);
   const localSubtrackMutes = useLocalStore((s) => s.localSubtrackMutes);
+  const localSubtrackSolos = useLocalStore((s) => s.localSubtrackSolos);
   const localIsRecording = useLocalStore((s) => s.isRecording);
   const localCountInBeat = useLocalStore((s) => s.countInBeat);
   const localInputLevel = useLocalStore((s) => s.recordingInputLevel);
@@ -89,6 +90,10 @@ export function ParentTrack({
   );
   const mutedSubtrackCount = subtracks.reduce(
     (sum, st) => sum + (localSubtrackMutes[st.id] ? 1 : 0),
+    0
+  );
+  const soloedSubtrackCount = subtracks.reduce(
+    (sum, st) => sum + (localSubtrackSolos[st.id] ? 1 : 0),
     0
   );
 
@@ -139,9 +144,15 @@ export function ParentTrack({
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
+                data-testid="track-mute-btn"
+                aria-pressed={muted}
+                aria-label={muted ? `Unmute ${track.name}` : `Mute ${track.name}`}
                 onClick={() =>
                   setLocalMixerOverride(track.id, { muted: !muted })
                 }
+                onKeyDown={(e) => {
+                  if (e.code === "Space") e.stopPropagation();
+                }}
                 title="Local Mute (affects only your mix)"
                 className={`h-6 w-6 rounded text-[11px] font-bold transition cursor-pointer ${
                   muted
@@ -153,7 +164,13 @@ export function ParentTrack({
               </button>
               <button
                 type="button"
+                data-testid="track-solo-btn"
+                aria-pressed={solo}
+                aria-label={solo ? `Unsolo ${track.name}` : `Solo ${track.name}`}
                 onClick={() => setLocalMixerOverride(track.id, { solo: !solo })}
+                onKeyDown={(e) => {
+                  if (e.code === "Space") e.stopPropagation();
+                }}
                 title="Local Solo (affects only your mix)"
                 className={`h-6 w-6 rounded text-[11px] font-bold transition cursor-pointer ${
                   solo
@@ -234,6 +251,17 @@ export function ParentTrack({
                 <span>
                   {mutedSubtrackCount} lane{mutedSubtrackCount === 1 ? "" : "s"}{" "}
                   muted
+                </span>
+              </span>
+            )}
+            {soloedSubtrackCount > 0 && (
+              <span
+                title="One or more subtracks are locally soloed"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-[10px] font-medium text-sky-300"
+              >
+                <span>
+                  {soloedSubtrackCount} lane
+                  {soloedSubtrackCount === 1 ? "" : "s"} soloed
                 </span>
               </span>
             )}
