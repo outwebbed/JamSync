@@ -1008,7 +1008,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
+    <div className="min-h-dvh w-full max-w-full flex flex-col bg-zinc-950 text-zinc-100">
       {!joined && (
         <JoinModal
           urlRoom={initialUrlRoom}
