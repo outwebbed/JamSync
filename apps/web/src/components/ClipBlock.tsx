@@ -37,6 +37,7 @@ interface ClipBlockProps {
   loopBars: number;
   isOwner: boolean;
   isSubtrackMuted?: boolean;
+  isMutedBySubtrackSolo?: boolean;
   laneRef: RefObject<HTMLDivElement | null>;
   remoteDrag?: RemoteDragInfo | null;
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
@@ -182,6 +183,7 @@ export function ClipBlock({
   loopBars,
   isOwner,
   isSubtrackMuted = false,
+  isMutedBySubtrackSolo = false,
   laneRef,
   remoteDrag = null,
   onDragPreview,
@@ -191,6 +193,7 @@ export function ClipBlock({
   onToggleMute,
   muteSlot = 0,
 }: ClipBlockProps) {
+  const isPlaying = useLocalStore((s) => s.isPlaying);
   const isPendingNextLoop = useLocalStore(
     (s) => Boolean(s.pendingNextLoopIds[clip.id])
   );
@@ -207,13 +210,16 @@ export function ClipBlock({
       partnerMuteMode,
       partnerMuteBaselineClipIds
     );
-  const isLocallyMuted = isMutedByPartner || isSubtrackMuted;
+  const isLocallyMuted =
+    isMutedByPartner || isSubtrackMuted || isMutedBySubtrackSolo;
   const localMuteTitle =
-    isMutedByPartner && isSubtrackMuted
-      ? "Muted by your local partner mute and subtrack mute settings"
+    isMutedByPartner && (isSubtrackMuted || isMutedBySubtrackSolo)
+      ? "Muted by your local partner mute and subtrack mixer settings"
       : isSubtrackMuted
         ? "Muted by your local subtrack mute"
-        : "Muted by your local partner mute setting";
+        : isMutedBySubtrackSolo
+          ? "Muted because another subtrack is locally soloed"
+          : "Muted by your local partner mute setting";
   const audioStatus = useSyncExternalStore(clipAudio.subscribe, () =>
     clipAudio.status(clip)
   );
@@ -367,7 +373,8 @@ export function ClipBlock({
           className="pointer-events-none absolute top-1 bottom-1 rounded-md border-2 border-dashed bg-zinc-900/40 flex items-end justify-start p-1 z-0"
         >
           <span className="text-[10px] font-mono text-zinc-400 bg-zinc-950/85 px-1.5 py-0.5 rounded">
-            Playing @ {formatBarBeat(clip.startBeat)}
+            {isPlaying && !clip.muted && !isLocallyMuted ? "Playing" : "Was"} @{" "}
+            {formatBarBeat(clip.startBeat)}
           </span>
         </div>
       )}
@@ -379,6 +386,8 @@ export function ClipBlock({
         onPointerUp={(e) => finishDrag(e, true)}
         onPointerCancel={(e) => finishDrag(e, false)}
         data-clip-id={clip.id}
+        data-start-beat={clip.startBeat}
+        data-duration-beats={clip.durationBeats}
         data-audio={audioStatus}
         data-audio-hash={clip.audioHash}
         data-muted={clip.muted ? "true" : "false"}
@@ -410,7 +419,7 @@ export function ClipBlock({
         {/* Top header strip */}
         <div
           style={{ backgroundColor: `${color}38` }}
-          className={`${clip.muted ? "h-4" : "h-5"} px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100`}
+          className={`${clip.muted ? "h-full" : "h-5"} px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100`}
         >
           <span className="inline-flex items-center gap-1 min-w-0 flex-1">
             {isOwner && (
@@ -443,7 +452,9 @@ export function ClipBlock({
                     cancelRename();
                   }
                 }}
-                className="w-full min-w-[60px] rounded bg-zinc-950/90 border border-sky-400/80 px-1 py-0 text-[10px] font-medium text-zinc-100 focus:outline-none"
+                className={`w-full min-w-[60px] rounded bg-zinc-950/90 border border-sky-400/80 px-1 py-0 text-[10px] leading-none font-medium text-zinc-100 focus:outline-none ${
+                  clip.muted ? "h-3" : ""
+                }`}
               />
             ) : (
               <span

@@ -11,6 +11,67 @@ const MAX_SERVER_RETRIES = 3;
 const SERVER_RETRY_BASE_MS = 5_000;
 const SERVER_RETRY_MAX_MS = 30_000;
 
+class NonRetryableServerAudioError extends Error {}
+
+function isTransientHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+/**
+ * Stream a Response body while enforcing a hard byte ceiling before buffering
+ * the entire payload into memory (guards against missing/spoofed Content-Length).
+ */
+async function readBoundedBytes(
+  res: Response,
+  maxBytes: number
+): Promise<Uint8Array> {
+  if (!res.body) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength === 0) {
+      throw new NonRetryableServerAudioError("Empty server audio payload");
+    }
+    if (bytes.byteLength > maxBytes) {
+      throw new NonRetryableServerAudioError("Server audio exceeds size limit");
+    }
+    return bytes;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new NonRetryableServerAudioError(
+          "Server audio exceeds size limit"
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (total === 0) {
+    throw new NonRetryableServerAudioError("Empty server audio payload");
+  }
+  if (chunks.length === 1) {
+    return chunks[0]!;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 interface ServerCacheQueueEntry {
   hash: string;
   audioUrl: string;
@@ -285,7 +346,10 @@ class ClipAudioManager {
         });
         if (!isCurrentOp()) return;
         if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+          const msg = `HTTP ${res.status}`;
+          throw isTransientHttpStatus(res.status)
+            ? new Error(msg)
+            : new NonRetryableServerAudioError(msg);
         }
 
         const contentLength = Number(res.headers.get("content-length") ?? "0");
@@ -293,26 +357,26 @@ class ClipAudioManager {
           Number.isFinite(contentLength) &&
           contentLength > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES
         ) {
-          throw new Error("Server audio exceeds size limit");
+          await res.body?.cancel().catch(() => undefined);
+          throw new NonRetryableServerAudioError(
+            "Server audio exceeds size limit"
+          );
         }
 
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const bytes = await readBoundedBytes(
+          res,
+          P2P_LIMITS.MAX_AUDIO_BLOB_BYTES
+        );
         if (!isCurrentOp()) return;
         if (op.timeoutId !== null) {
           window.clearTimeout(op.timeoutId);
           op.timeoutId = null;
         }
-        if (
-          bytes.byteLength === 0 ||
-          bytes.byteLength > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES
-        ) {
-          throw new Error("Invalid server audio byte length");
-        }
         if ((await sha256Hex(bytes)) !== hash) {
           console.warn(
             "JamSync: dropped server audio during OPFS cache fill, hash mismatch"
           );
-          throw new Error("Server audio hash mismatch");
+          throw new NonRetryableServerAudioError("Server audio hash mismatch");
         }
         if (!isCurrentOp()) return;
 
@@ -334,11 +398,16 @@ class ClipAudioManager {
         this.activeServerOps.delete(hash);
         if (deliberateCancel) return;
 
-        // Server unreachable, timed out, or failed: fall back to P2P immediately
-        // while also scheduling bounded HTTP retries in case no peer holds the take.
+        // Server unreachable, timed out, or failed: fall back to P2P immediately.
         this.serverFallbackToP2P.add(hash);
         this.ensure(hash);
         this.emit();
+
+        // Only retry transient failures; oversized/corrupt/4xx responses stay on P2P.
+        if (err instanceof NonRetryableServerAudioError) {
+          this.serverRetryAttempts.set(hash, MAX_SERVER_RETRIES + 1);
+          return;
+        }
 
         const attempts = (this.serverRetryAttempts.get(hash) ?? 0) + 1;
         this.serverRetryAttempts.set(hash, attempts);

@@ -41,7 +41,7 @@ interface ScheduledClipEntry {
 
 interface PendingSwap {
   clip: Clip;
-  scheduleOnceId: number;
+  cancel: () => void;
 }
 
 export interface MixerState {
@@ -100,7 +100,7 @@ class AudioEngine {
   private scheduledClips = new Map<string, ScheduledClipEntry>();
   private pendingSwaps = new Map<string, PendingSwap>();
   /** Clips muted mid-pass whose removal waits for the same boundary as their replacement. */
-  private deferredMutes = new Map<string, number>();
+  private deferredMutes = new Map<string, () => void>();
   private latestClips = new Map<string, Clip>();
   private lastMixerTracks: ContributorTrack[] = [];
   private lastMixerOverrides: Record<string, Partial<MixerState>> = {};
@@ -122,6 +122,7 @@ class AudioEngine {
     baselineClipIds: {},
   };
   private mutedSubtrackIds = new Set<string>();
+  private soloedSubtrackIds = new Set<string>();
   private mutedClipIds = new Set<string>();
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
@@ -138,6 +139,19 @@ class AudioEngine {
       if (muted) next.add(id);
     }
     this.mutedSubtrackIds = next;
+    this.recomputeMutedClips();
+  }
+
+  /**
+   * Update local-only per-subtrack solo overrides and smoothly silence or
+   * restore clips on non-soloed lanes (Invariant 1).
+   */
+  setSoloedSubtracks(soloedSubtrackIds: Record<string, boolean>): void {
+    const next = new Set<string>();
+    for (const [id, soloed] of Object.entries(soloedSubtrackIds)) {
+      if (soloed) next.add(id);
+    }
+    this.soloedSubtrackIds = next;
     this.recomputeMutedClips();
   }
 
@@ -162,15 +176,18 @@ class AudioEngine {
     const nextMuted = new Set<string>();
     const { mode, currentUserId, baselineClipIds } = this.partnerMute;
     const hasPartnerMute = mode !== "off" && Boolean(currentUserId);
+    const hasSubtrackSolo = this.soloedSubtrackIds.size > 0;
 
-    if (hasPartnerMute || this.mutedSubtrackIds.size > 0) {
+    if (hasPartnerMute || this.mutedSubtrackIds.size > 0 || hasSubtrackSolo) {
       // Include outgoing takes still playing while their replacement loads.
       const audible = new Map(
         Array.from(this.scheduledClips.values(), (e) => [e.clipId, e.clip])
       );
       for (const [id, clip] of this.latestClips) audible.set(id, clip);
       for (const clip of audible.values()) {
-        const mutedBySubtrack = this.mutedSubtrackIds.has(clip.subtrackId);
+        const mutedBySubtrack =
+          this.mutedSubtrackIds.has(clip.subtrackId) ||
+          (hasSubtrackSolo && !this.soloedSubtrackIds.has(clip.subtrackId));
         const mutedByPartner =
           hasPartnerMute &&
           isClipMutedByPartnerMode(clip, currentUserId, mode, baselineClipIds);
@@ -314,17 +331,36 @@ class AudioEngine {
   setLoopBars(nextLoopBars: number): void {
     const safeBars = Math.max(1, Math.round(nextLoopBars));
     if (this.loopBars === safeBars) return;
-    this.loopBars = safeBars;
-    if (!this.started) return;
+    if (!this.started) {
+      this.loopBars = safeBars;
+      return;
+    }
     const transport = Tone.getTransport();
+    // Read unwrapped transport position before updating loopBars/loopEnd so
+    // shortening the loop past the playhead is not masked by modulo wrapping.
+    const rawBeat = secondsToBeats(transport.seconds, this.bpm);
+    this.loopBars = safeBars;
     transport.loop = true;
     transport.loopStart = 0;
     transport.loopEnd = `${safeBars}:0:0`;
 
     // If transport is past the shortened loop boundary, wrap cleanly
-    const currentBeat = this.getCurrentBeat();
-    if (currentBeat >= totalLoopBeats(safeBars)) {
+    if (rawBeat >= totalLoopBeats(safeBars)) {
       transport.seconds = 0;
+      this.stopActivePlayback();
+      this.flushPendingSwapsImmediately();
+    } else if (this.pendingSwaps.size > 0 || this.deferredMutes.size > 0) {
+      // Re-anchor pending boundary swaps/mutes to the new loop length so
+      // shortening the loop never strands a scheduleOnce past loopEnd.
+      for (const [clipId, pending] of Array.from(this.pendingSwaps.entries())) {
+        pending.cancel();
+        this.pendingSwaps.delete(clipId);
+        this.queueClipForNextLoop(pending.clip);
+      }
+      for (const clipId of Array.from(this.deferredMutes.keys())) {
+        this.cancelDeferredMute(clipId);
+        this.deferMute(clipId);
+      }
     }
   }
 
@@ -684,16 +720,20 @@ class AudioEngine {
       if (!this.ensureLoaded(clip)) continue;
 
       const aheadOfPlayhead = clip.startBeat > currentBeat + 0.08;
+      const existingActivelyPlaying =
+        Boolean(existing) &&
+        existing!.startBeat <= currentBeat + 0.02 &&
+        currentBeat < existing!.startBeat + existing!.clip.durationBeats;
 
-      if (!playing || aheadOfPlayhead) {
+      if (!playing || (aheadOfPlayhead && !existingActivelyPlaying)) {
         // Safe to apply immediately on the current pass
         this.cancelPendingSwap(clip.id);
         this.disposeScheduledClip(clip.id);
         this.scheduleClipNow(clip);
       } else {
-        // Invariant 3: newStartBeat <= currentPlayheadBeat during playback.
-        // Do NOT glitch/jump mid-clip. Flag pendingNextLoop and swap cleanly
-        // right before the loop wraps to beat 0.
+        // Invariant 3: newStartBeat <= currentPlayheadBeat, or the clip's
+        // current schedule is actively playing under the playhead. Do NOT
+        // cut it off mid-clip or double-trigger; swap cleanly at loop wrap.
         this.queueClipForNextLoop(clip);
       }
     }
@@ -762,21 +802,52 @@ class AudioEngine {
     return false;
   }
 
+  private scheduleAtLoopBoundary(cb: () => void): () => void {
+    const loopLen = totalLoopBeats(this.loopBars);
+    const swapBeat = Math.max(0, loopLen - 0.125);
+    const currentBeat = this.getCurrentBeat();
+
+    // If the playhead is already inside the pre-wrap lookahead window, a
+    // scheduleOnce at swapBeat would miss this pass and wait a full extra loop.
+    // Tone.Transport emits "loopStart" right before firing beat-0 events, so a
+    // one-shot loopStart listener swaps cleanly on the imminent wrap.
+    if (currentBeat >= swapBeat - 0.02) {
+      let active = true;
+      const off = this.onLoopStart(() => {
+        if (!active) return;
+        active = false;
+        off();
+        cb();
+      });
+      return () => {
+        if (!active) return;
+        active = false;
+        off();
+      };
+    }
+
+    const transport = Tone.getTransport();
+    const id = transport.scheduleOnce(() => {
+      cb();
+    }, beatsToToneTime(swapBeat));
+    return () => {
+      transport.clear(id);
+    };
+  }
+
   private deferMute(clipId: string): void {
     if (this.deferredMutes.has(clipId)) return;
-    const loopLen = totalLoopBeats(this.loopBars);
-    const swapTime = beatsToToneTime(Math.max(0, loopLen - 0.125));
-    const id = Tone.getTransport().scheduleOnce(() => {
+    const cancel = this.scheduleAtLoopBoundary(() => {
       this.deferredMutes.delete(clipId);
       if (!this.latestClips.has(clipId)) this.disposeScheduledClip(clipId);
-    }, swapTime);
-    this.deferredMutes.set(clipId, id);
+    });
+    this.deferredMutes.set(clipId, cancel);
   }
 
   private cancelDeferredMute(clipId: string): void {
-    const id = this.deferredMutes.get(clipId);
-    if (id !== undefined) {
-      Tone.getTransport().clear(id);
+    const cancel = this.deferredMutes.get(clipId);
+    if (cancel) {
+      cancel();
       this.deferredMutes.delete(clipId);
     }
   }
@@ -787,31 +858,28 @@ class AudioEngine {
     pending: string[];
     deferredMutes: string[];
     mutedClips: string[];
+    mutedOwners: string[];
+    soloedSubtracks: string[];
   } {
     return {
       scheduled: Array.from(this.scheduledClips.keys()),
       pending: Array.from(this.pendingSwaps.keys()),
       deferredMutes: Array.from(this.deferredMutes.keys()),
       mutedClips: Array.from(this.mutedClipIds),
+      mutedOwners: Array.from(this.getEffectivelyMutedOwners()),
+      soloedSubtracks: Array.from(this.soloedSubtrackIds),
     };
   }
 
   private queueClipForNextLoop(clip: Clip): void {
-    const transport = Tone.getTransport();
     const existingPending = this.pendingSwaps.get(clip.id);
     if (existingPending) {
-      transport.clear(existingPending.scheduleOnceId);
+      existingPending.cancel();
     }
 
     this.pendingListener?.(clip.id, true);
 
-    // Schedule the swap just before the loop boundary (1/16 beat ahead of wrap)
-    // so even clips moved to beat 0 trigger cleanly at the top of the next pass.
-    const loopLen = totalLoopBeats(this.loopBars);
-    const swapBeat = Math.max(0, loopLen - 0.125);
-    const swapTime = beatsToToneTime(swapBeat);
-
-    const scheduleOnceId = transport.scheduleOnce(() => {
+    const cancel = this.scheduleAtLoopBoundary(() => {
       const currentPending = this.pendingSwaps.get(clip.id);
       this.pendingSwaps.delete(clip.id);
       this.pendingListener?.(clip.id, false);
@@ -821,15 +889,15 @@ class AudioEngine {
         this.disposeScheduledClip(clip.id);
         this.scheduleClipNow(latest);
       }
-    }, swapTime);
+    });
 
-    this.pendingSwaps.set(clip.id, { clip, scheduleOnceId });
+    this.pendingSwaps.set(clip.id, { clip, cancel });
   }
 
   private cancelPendingSwap(clipId: string): void {
     const pending = this.pendingSwaps.get(clipId);
     if (pending) {
-      Tone.getTransport().clear(pending.scheduleOnceId);
+      pending.cancel();
       this.pendingSwaps.delete(clipId);
       this.pendingListener?.(clipId, false);
     }
@@ -841,7 +909,7 @@ class AudioEngine {
       if (!this.latestClips.has(clipId)) this.disposeScheduledClip(clipId);
     }
     for (const [clipId, pending] of Array.from(this.pendingSwaps.entries())) {
-      Tone.getTransport().clear(pending.scheduleOnceId);
+      pending.cancel();
       this.pendingSwaps.delete(clipId);
       this.pendingListener?.(clipId, false);
 
