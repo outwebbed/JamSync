@@ -10,6 +10,10 @@ import {
   type UserAwareness,
 } from "@jamsync/shared";
 import { AlertCircle, X } from "lucide-react";
+import {
+  gcOrphanedOpfsAudio,
+  setStorageWarningHandler,
+} from "./audio/blobStore";
 import { audioEngine } from "./audio/engine";
 import { clipAudio } from "./audio/clipAudio";
 import { continuousRecorder, type ContinuousTake } from "./audio/continuousRecord";
@@ -23,11 +27,16 @@ import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
 import { ParentTrack } from "./components/ParentTrack";
 import { PresenceOverlay } from "./components/PresenceOverlay";
+import {
+  ProjectTransferDialog,
+  type ImportOwnershipMode,
+} from "./components/ProjectTransferDialog";
 import { TimelineGrid } from "./components/TimelineGrid";
 import { TransportBar } from "./components/TransportBar";
 import { VirtualKeyboard } from "./components/VirtualKeyboard";
 import { useLocalStore } from "./store/useLocalStore";
 import { normalizeExistingRoomId, recordLocalRoom } from "./sync/roomHistory";
+import type { ParsedProjectBundle } from "./sync/projectArchive";
 import { useSession } from "./sync/useSession";
 
 function createId(prefix: string): string {
@@ -81,9 +90,11 @@ export default function App() {
     setClipMuted,
     setClipsMuted,
     setClipAudioUrl,
+    setImportedClipAudioUrl,
     renameClip,
     moveClip,
     deleteClip,
+    importProject,
     updateAwareness,
   } = useSession({
     roomId,
@@ -129,7 +140,11 @@ export default function App() {
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
   const audioExportDialogRef = useRef<HTMLDialogElement | null>(null);
+  const projectDialogRef = useRef<HTMLDialogElement | null>(null);
+  const opfsGcRanRef = useRef(false);
   const pendingSavesBySubtrackRef = useRef<Record<string, number>>({});
+  const clipsRef = useRef(clips);
+  clipsRef.current = clips;
   const subtracksRef = useRef(subtracks);
   subtracksRef.current = subtracks;
 
@@ -163,6 +178,26 @@ export default function App() {
 
   // Session teardown: revoke whatever is left.
   useEffect(() => () => clipAudio.clear(), []);
+
+  // Surface a clear warning if OPFS falls back to in-memory storage (quota / private mode).
+  useEffect(() => {
+    setStorageWarningHandler(({ message }) => setStatusMessage(message));
+    return () => setStorageWarningHandler(null);
+  }, [setStatusMessage]);
+
+  // Run one deferred, fail-closed cross-room OPFS orphan GC pass per tab session.
+  useEffect(() => {
+    if (!joined || opfsGcRanRef.current) return;
+    const timerId = window.setTimeout(() => {
+      if (opfsGcRanRef.current) return;
+      opfsGcRanRef.current = true;
+      const liveHashes = new Set(
+        clipsRef.current.flatMap((c) => (c.audioHash ? [c.audioHash] : []))
+      );
+      void gcOrphanedOpfsAudio(liveHashes).catch(() => undefined);
+    }, 12_000);
+    return () => window.clearTimeout(timerId);
+  }, [joined]);
 
   // Warn before accidentally closing or reloading an active JamSync session.
   useEffect(() => {
@@ -500,6 +535,63 @@ export default function App() {
     [activeRoomKey, setClipAudioUrl, setStatusMessage]
   );
 
+  const uploadImportedAudioBounded = useCallback(
+    (items: Array<{ clipId: string; blob: Blob }>) => {
+      if (!HAS_SERVER || activeRoomKey.length > 0 || items.length === 0) return;
+      const MAX_CONCURRENT_IMPORT_UPLOADS = 2;
+      let cursor = 0;
+      let anyFailed = false;
+
+      const runWorker = async () => {
+        while (cursor < items.length) {
+          const item = items[cursor++];
+          if (!item) break;
+          try {
+            const res = await uploadAudioBlob(item.clipId, item.blob);
+            setImportedClipAudioUrl(item.clipId, res.url);
+          } catch {
+            anyFailed = true;
+          }
+        }
+      };
+
+      const workerCount = Math.min(MAX_CONCURRENT_IMPORT_UPLOADS, items.length);
+      void Promise.all(Array.from({ length: workerCount }, () => runWorker())).then(
+        () => {
+          if (anyFailed) {
+            setStatusMessage(
+              "Some imported audio takes could not be uploaded to the server — they are shared peer-to-peer."
+            );
+          }
+        }
+      );
+    },
+    [activeRoomKey, setImportedClipAudioUrl, setStatusMessage]
+  );
+
+  const handleImportBundle = useCallback(
+    async (options: {
+      bundle: ParsedProjectBundle;
+      ownershipMode: ImportOwnershipMode;
+      applyTempoAndLoop: boolean;
+    }) => {
+      const result = await importProject(options);
+      uploadImportedAudioBounded(result.uploadedAudioClips);
+      setStatusMessage(
+        `Imported ${result.importedClips} clip${result.importedClips === 1 ? "" : "s"}${
+          result.importedAudio > 0
+            ? ` and ${result.importedAudio} verified audio take${result.importedAudio === 1 ? "" : "s"}`
+            : ""
+        } from "${options.bundle.manifest.sourceRoomId}".`
+      );
+      return {
+        importedClips: result.importedClips,
+        importedAudio: result.importedAudio,
+      };
+    },
+    [importProject, setStatusMessage, uploadImportedAudioBounded]
+  );
+
   const finishAudioRecording = useCallback(
     async (subtrackId: string) => {
       beginPendingSave(subtrackId);
@@ -511,6 +603,10 @@ export default function App() {
       activeRecordingTypeRef.current = null;
       setIsRecording(false);
 
+      const pinHolder: { release: (() => void) | null; settled: boolean } = {
+        release: null,
+        settled: false,
+      };
       try {
         const take = await audioRecorder.stopRecording();
         if (!take) {
@@ -520,11 +616,19 @@ export default function App() {
 
         const clipId = createId("clip");
         // Content-address the take: stored locally (OPFS) and fetched by hash
-        // by peers.
-        const [audioBuffer, audioHash] = await Promise.all([
+        // by peers. Hold pin + cross-tab save lock until clip is published.
+        const [audioBuffer, saved] = await Promise.all([
           decodeAudioBlob(take.blob),
-          clipAudio.addLocal(take.blob),
+          clipAudio.addLocalPinned(take.blob).then((s) => {
+            if (pinHolder.settled) {
+              s.release();
+            } else {
+              pinHolder.release = s.release;
+            }
+            return s;
+          }),
         ]);
+        const audioHash = saved.hash;
 
         const peaks = extractWaveformPeaks(audioBuffer, 128);
         const loopLen = totalLoopBeats(meta.loopBars);
@@ -563,6 +667,8 @@ export default function App() {
           err instanceof Error ? err.message : "Failed to save recorded audio";
         setStatusMessage(message);
       } finally {
+        pinHolder.settled = true;
+        pinHolder.release?.();
         endPendingSave(subtrackId);
       }
     },
@@ -593,6 +699,7 @@ export default function App() {
       const takeIds: string[] = [];
       const saveTake = async (take: ContinuousTake, signal: AbortSignal) => {
         beginPendingSave(subtrackId);
+        let releaseAudioPin: (() => void) | null = null;
         try {
           const clipId = createId("clip");
           const n = takeIds.length + 1;
@@ -622,7 +729,9 @@ export default function App() {
               sampleRate: take.sampleRate,
             });
             buffer.copyToChannel(take.pcm, 0);
-            const audioHash = await clipAudio.addLocal(blob);
+            const saved = await clipAudio.addLocalPinned(blob);
+            releaseAudioPin = saved.release;
+            const audioHash = saved.hash;
             upload = blob;
             clip = {
               id: clipId,
@@ -648,6 +757,7 @@ export default function App() {
             }
           }
         } finally {
+          releaseAudioPin?.();
           endPendingSave(subtrackId);
         }
       };
@@ -921,7 +1031,19 @@ export default function App() {
         onStop={handleStop}
         onToggleRecord={handleToggleRecord}
         canRecord={Boolean(armedSubtrack)}
+        onOpenProjectTransfer={() => projectDialogRef.current?.showModal()}
         onOpenAudioExport={() => audioExportDialogRef.current?.showModal()}
+      />
+
+      <ProjectTransferDialog
+        dialogRef={projectDialogRef}
+        roomId={roomId}
+        isPrivateRoom={activeRoomKey.length > 0}
+        meta={meta}
+        tracks={tracks}
+        subtracks={subtracks}
+        clips={clips}
+        onImportBundle={handleImportBundle}
       />
 
       <AudioExportDialog

@@ -1,7 +1,15 @@
 import type { Clip } from "@jamsync/shared";
 import { HAS_SERVER, getRoomKey, resolveAudioUrl } from "../config";
 import { P2P_LIMITS } from "../sync/p2pConfig";
-import { HASH_RE, getBlob, putBlob, sha256Hex } from "./blobStore";
+import {
+  HASH_RE,
+  acquireAudioSaveLock,
+  getBlob,
+  protectAudioHash,
+  putBlob,
+  retainMemoryBlobs,
+  sha256Hex,
+} from "./blobStore";
 
 export type ClipAudioStatus = "none" | "ready" | "fetching";
 
@@ -137,6 +145,8 @@ class ClipAudioManager {
   private pending = new Set<string>();
   /** Missing hashes waiting for a free slot in `pending`. */
   private deferred = new Set<string>();
+  /** Priority per wanted hash: 0 = audible take, 1 = muted take. */
+  private hashPriority = new Map<string, number>();
   /** Monotonic identity for server cache ops so stale completions never clobber replacements. */
   private nextServerOpId = 0;
   /** In-flight OPFS lookup / HTTP cache fills for server-backed audio clips. */
@@ -151,6 +161,8 @@ class ClipAudioManager {
   private serverFallbackToP2P = new Set<string>();
   /** Takes recorded here: their bytes are in the local store. */
   private own = new Set<string>();
+  /** Refcounted pins for in-flight saves before their clip is published to Yjs. */
+  private pinnedSaves = new Map<string, number>();
   private listeners = new Set<() => void>();
   private wantFn: ((hash: string) => void) | null = null;
 
@@ -190,11 +202,32 @@ class ClipAudioManager {
   }
 
   hashesWanted(): string[] {
-    return Array.from(this.pending);
+    return this.hashesWantedWithPriority().map((item) => item.hash);
+  }
+
+  hashesWantedWithPriority(): Array<{ hash: string; priority: number }> {
+    return Array.from(this.pending)
+      .map((hash) => ({ hash, priority: this.hashPriority.get(hash) ?? 1 }))
+      .sort((a, b) => a.priority - b.priority);
   }
 
   /** Clips as the audio engine should see them: hash clips get their blob URL once ready. */
   playable(clips: Clip[]): Clip[] {
+    // Recompute priority from all current clips so muting an older take demotes
+    // its hash immediately (taking the minimum priority across shared hashes).
+    const nextPriority = new Map<string, number>();
+    for (const clip of clips) {
+      if (clip.type !== "audio" || !clip.audioHash || !HASH_RE.test(clip.audioHash)) {
+        continue;
+      }
+      const p = clip.muted ? 1 : 0;
+      const prev = nextPriority.get(clip.audioHash);
+      if (prev === undefined || p < prev) {
+        nextPriority.set(clip.audioHash, p);
+      }
+    }
+    this.hashPriority = nextPriority;
+
     return clips.map((clip) => {
       if (clip.type !== "audio") return clip;
       if (!this.usesHash(clip)) {
@@ -213,15 +246,50 @@ class ClipAudioManager {
         }
         return clip;
       }
-      this.ensure(clip.audioHash);
+      this.ensure(clip.audioHash, this.hashPriority.get(clip.audioHash) ?? 1);
       const url = this.urls.get(clip.audioHash);
       return { ...clip, audioUrl: url };
     });
   }
 
+  /**
+   * Store a freshly recorded take, holding both an in-memory pin and a shared
+   * cross-tab OPFS save lock until `release()` is called after clip publication
+   * (or on cancellation/error).
+   */
+  async addLocalPinned(
+    blob: Blob
+  ): Promise<{ hash: string; release: () => void }> {
+    const releaseLock = await acquireAudioSaveLock();
+    let hash: string;
+    try {
+      hash = await this.addLocal(blob);
+    } catch (err) {
+      releaseLock();
+      throw err;
+    }
+
+    this.pinnedSaves.set(hash, (this.pinnedSaves.get(hash) ?? 0) + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const next = (this.pinnedSaves.get(hash) ?? 0) - 1;
+      if (next <= 0) {
+        this.pinnedSaves.delete(hash);
+      } else {
+        this.pinnedSaves.set(hash, next);
+      }
+      releaseLock();
+    };
+    return { hash, release };
+  }
+
   /** Store a freshly recorded take and return its hash. */
   async addLocal(blob: Blob): Promise<string> {
     const hash = await sha256Hex(blob);
+    // Protect reused hashes as well as newly written ones from OPFS GC.
+    protectAudioHash(hash);
     // Identical takes (e.g. two silent passes) share a hash: don't rewrite a
     // file that a blob: URL may be reading.
     if (!(await getBlob(hash))) await putBlob(hash, blob);
@@ -237,7 +305,14 @@ class ClipAudioManager {
       this.pending.size < P2P_LIMITS.MAX_PENDING_AUDIO_HASHES &&
       this.deferred.size > 0
     ) {
-      const next = this.deferred.values().next().value;
+      let next: string | undefined;
+      for (const candidate of this.deferred) {
+        if ((this.hashPriority.get(candidate) ?? 1) === 0) {
+          next = candidate;
+          break;
+        }
+        if (next === undefined) next = candidate;
+      }
       if (next === undefined) break;
       this.deferred.delete(next);
       if (this.urls.has(next) || this.pending.has(next)) continue;
@@ -246,8 +321,11 @@ class ClipAudioManager {
     }
   }
 
-  private ensure(hash: string): void {
+  private ensure(hash: string, priority = 1): void {
     if (!HASH_RE.test(hash)) return;
+    if (!this.hashPriority.has(hash)) {
+      this.hashPriority.set(hash, priority);
+    }
     if (
       this.urls.has(hash) ||
       this.localChecks.has(hash) ||
@@ -438,7 +516,7 @@ class ClipAudioManager {
 
         // Server unreachable, timed out, or failed: fall back to P2P immediately.
         this.serverFallbackToP2P.add(hash);
-        this.ensure(hash);
+        this.ensure(hash, priority);
         this.emit();
 
         // Only retry transient failures; oversized/corrupt/4xx responses stay on P2P.
@@ -503,6 +581,7 @@ class ClipAudioManager {
     this.localChecks.delete(hash);
     this.pending.delete(hash);
     this.deferred.delete(hash);
+    this.hashPriority.delete(hash);
     this.cancelServerTracking(hash);
     if (!this.urls.has(hash)) this.urls.set(hash, URL.createObjectURL(blob));
     this.promoteDeferred();
@@ -545,6 +624,9 @@ class ClipAudioManager {
     for (const hash of Array.from(this.deferred)) {
       if (!live.has(hash)) this.deferred.delete(hash);
     }
+    for (const hash of Array.from(this.hashPriority.keys())) {
+      if (!live.has(hash)) this.hashPriority.delete(hash);
+    }
     const trackedServerHashes = new Set<string>([
       ...this.activeServerOps.keys(),
       ...this.serverQueue.keys(),
@@ -555,6 +637,10 @@ class ClipAudioManager {
     for (const hash of trackedServerHashes) {
       if (!live.has(hash)) this.cancelServerTracking(hash);
     }
+    const retainedMemory = new Set<string>(live);
+    for (const hash of this.localChecks) retainedMemory.add(hash);
+    for (const hash of this.pinnedSaves.keys()) retainedMemory.add(hash);
+    retainMemoryBlobs(retainedMemory);
     this.promoteDeferred();
     this.pumpServerQueue();
   }

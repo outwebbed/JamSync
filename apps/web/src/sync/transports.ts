@@ -19,7 +19,7 @@ export type PeerId = string;
 export interface Transport {
   readonly kind: "trystero" | "bc";
   /** Send to one peer, or broadcast to all current peers when `peer` is omitted. */
-  send(type: string, data: Uint8Array, peer?: PeerId): void;
+  send(type: string, data: Uint8Array, peer?: PeerId): Promise<void>;
   on(type: string, handler: (data: Uint8Array, peer: PeerId) => void): void;
   onPeerJoin(cb: (peer: PeerId) => void): void;
   onPeerLeave(cb: (peer: PeerId) => void): void;
@@ -97,9 +97,10 @@ class BroadcastTransport extends TransportBase implements Transport {
     }
   }
 
-  send(type: string, data: Uint8Array, peer?: PeerId): void {
-    if (this.left) return;
+  send(type: string, data: Uint8Array, peer?: PeerId): Promise<void> {
+    if (this.left) return Promise.resolve();
     this.channel.postMessage({ from: this.self, to: peer, t: type, d: data } satisfies BcMessage);
+    return Promise.resolve();
   }
 
   leave = (): void => {
@@ -229,10 +230,10 @@ export async function createTrysteroTransport(
       room.onPeerJoin(({ peerId }) => this.joinCbs.forEach((cb) => cb(peerId)));
       room.onPeerLeave(({ peerId }) => this.leaveCbs.forEach((cb) => cb(peerId)));
     }
-    send(type: string, data: Uint8Array, peer?: PeerId): void {
-      action
+    send(type: string, data: Uint8Array, peer?: PeerId): Promise<void> {
+      return action
         .send(data, { target: peer ?? null, metadata: { t: type } })
-        .catch(() => undefined); // peer left mid-send; nothing to do
+        .then(() => undefined, () => undefined); // peer left mid-send; nothing to do
     }
     leave(): void {
       void room.leave();
