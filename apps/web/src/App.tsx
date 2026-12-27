@@ -22,6 +22,7 @@ import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
 import { encodeWavMono, measurePcmPeak } from "./audio/wav";
 import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
+import { AudioExportDialog } from "./components/AudioExportDialog";
 import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
 import { ParentTrack } from "./components/ParentTrack";
@@ -138,6 +139,7 @@ export default function App() {
   const activeRecordingSessionRef = useRef<number | null>(null);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
+  const audioExportDialogRef = useRef<HTMLDialogElement | null>(null);
   const projectDialogRef = useRef<HTMLDialogElement | null>(null);
   const opfsGcRanRef = useRef(false);
   const pendingSavesBySubtrackRef = useRef<Record<string, number>>({});
@@ -1030,6 +1032,7 @@ export default function App() {
         onToggleRecord={handleToggleRecord}
         canRecord={Boolean(armedSubtrack)}
         onOpenProjectTransfer={() => projectDialogRef.current?.showModal()}
+        onOpenAudioExport={() => audioExportDialogRef.current?.showModal()}
       />
 
       <ProjectTransferDialog
@@ -1041,6 +1044,17 @@ export default function App() {
         subtracks={subtracks}
         clips={clips}
         onImportBundle={handleImportBundle}
+      />
+
+      <AudioExportDialog
+        dialogRef={audioExportDialogRef}
+        roomId={roomId}
+        isPrivateRoom={activeRoomKey.length > 0}
+        userId={userId}
+        meta={meta}
+        tracks={tracks}
+        subtracks={subtracks}
+        clips={clips}
       />
 
       {joined && (
