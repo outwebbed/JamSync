@@ -99,6 +99,8 @@ class ClipAudioManager {
   private pending = new Set<string>();
   /** Missing hashes waiting for a free slot in `pending`. */
   private deferred = new Set<string>();
+  /** Priority per wanted hash: 0 = audible take, 1 = muted take. */
+  private hashPriority = new Map<string, number>();
   /** Monotonic identity for server cache ops so stale completions never clobber replacements. */
   private nextServerOpId = 0;
   /** In-flight OPFS lookup / HTTP cache fills for server-backed audio clips. */
@@ -152,7 +154,9 @@ class ClipAudioManager {
   }
 
   hashesWanted(): string[] {
-    return Array.from(this.pending);
+    return Array.from(this.pending).sort(
+      (a, b) => (this.hashPriority.get(a) ?? 1) - (this.hashPriority.get(b) ?? 1)
+    );
   }
 
   /** Clips as the audio engine should see them: hash clips get their blob URL once ready. */
@@ -175,7 +179,7 @@ class ClipAudioManager {
         }
         return clip;
       }
-      this.ensure(clip.audioHash);
+      this.ensure(clip.audioHash, clip.muted ? 1 : 0);
       const url = this.urls.get(clip.audioHash);
       return { ...clip, audioUrl: url };
     });
@@ -199,7 +203,14 @@ class ClipAudioManager {
       this.pending.size < P2P_LIMITS.MAX_PENDING_AUDIO_HASHES &&
       this.deferred.size > 0
     ) {
-      const next = this.deferred.values().next().value;
+      let next: string | undefined;
+      for (const candidate of this.deferred) {
+        if ((this.hashPriority.get(candidate) ?? 1) === 0) {
+          next = candidate;
+          break;
+        }
+        if (next === undefined) next = candidate;
+      }
       if (next === undefined) break;
       this.deferred.delete(next);
       if (this.urls.has(next) || this.pending.has(next)) continue;
@@ -208,8 +219,12 @@ class ClipAudioManager {
     }
   }
 
-  private ensure(hash: string): void {
+  private ensure(hash: string, priority = 0): void {
     if (!HASH_RE.test(hash)) return;
+    const prevPriority = this.hashPriority.get(hash);
+    if (prevPriority === undefined || priority < prevPriority) {
+      this.hashPriority.set(hash, priority);
+    }
     if (
       this.urls.has(hash) ||
       this.localChecks.has(hash) ||
@@ -465,6 +480,7 @@ class ClipAudioManager {
     this.localChecks.delete(hash);
     this.pending.delete(hash);
     this.deferred.delete(hash);
+    this.hashPriority.delete(hash);
     this.cancelServerTracking(hash);
     if (!this.urls.has(hash)) this.urls.set(hash, URL.createObjectURL(blob));
     this.promoteDeferred();
@@ -506,6 +522,9 @@ class ClipAudioManager {
     }
     for (const hash of Array.from(this.deferred)) {
       if (!live.has(hash)) this.deferred.delete(hash);
+    }
+    for (const hash of Array.from(this.hashPriority.keys())) {
+      if (!live.has(hash)) this.hashPriority.delete(hash);
     }
     const trackedServerHashes = new Set<string>([
       ...this.activeServerOps.keys(),
