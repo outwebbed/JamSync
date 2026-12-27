@@ -49,7 +49,7 @@ JamSync borrows the smartest part of NINJAM's math (using a shared measure/loop 
 
 1. **Local-First Audio Transport:** Every client runs its own independent `Tone.Transport` locally. Play, pause, mute, solo, and volume overrides never hijack other connected musicians' playback.
 2. **Decoupled Visual vs. Audio Layers:** Live UI interactions (clip dragging, recording status, input meters) broadcast at 30–60 fps via ephemeral Yjs `Awareness`. The local audio engine ignores live drags and only reschedules audio on commit (`pointerup` / recording finish).
-3. **Boundary-Safe Audio Scheduling:** Moving or adding a clip behind the current local playhead never glitches or jumps mid-clip. The clip displays a pulsing **"Next loop"** amber shimmer (`pendingNextLoop`) and swaps cleanly right before the next loop cycle.
+3. **Boundary-Safe Audio Scheduling:** Moving or adding a clip behind the current local playhead—or moving an actively playing clip forward—never glitches, cuts off, or double-triggers mid-pass. The clip displays a pulsing **"Next loop"** amber shimmer (`pendingNextLoop`) and swaps cleanly at the loop boundary (including edits made right before bar 1 or mid-playback loop-length changes).
 4. **Contributor Ownership Hierarchy:** Tracks are organized as collapsible **Parent Contributor Tracks** containing Audio and MIDI **Subtracks/Lanes**. Users only arm, record, drag, and delete clips inside their own parent track.
 
 ## Tech Stack & Monorepo Layout
@@ -111,7 +111,7 @@ This starts both services concurrently:
 5. Arm an **Audio** subtrack and click **Record** to record via microphone (Continuous mode punches in on the next bar line across loop wraps with stacked takes; switch to **Count-in** mode for a 1-bar count-in and single-pass auto-stop).
 6. Drag a clip horizontally during active playback:
    - Window 2 sees the dashed ghost outline and live moving clip in real time via `Awareness`.
-   - On drop (`pointerup`), audio updates cleanly without clicks — immediately if ahead of the playhead, or on the next loop pass (`Next loop` shimmer) if behind.
+   - On drop (`pointerup`), audio updates cleanly without clicks — immediately if safe on the current pass, or on the next loop pass (`Next loop` shimmer) if behind or actively playing under the playhead.
 
 ## Recording
 
@@ -124,8 +124,12 @@ Continuous audio takes are cut from a single mic stream and stored as 16-bit mon
 
 **Latency.** Takes are shifted earlier by `baseLatency + outputLatency` (reported by the browser) plus a per-browser offset. Use the gauge button in the transport bar to nudge the offset in ms (0-300) or press **Calibrate latency**: it plays clicks through the speakers, records them with the mic and sets the offset from the measured round trip. Calibration needs audible speakers and a quiet room.
 
+**Input metering & clipping.** An audio-thread `AudioWorklet` meters every microphone input channel independently (avoiding mono-downmix dilution and missed transients between animation frames), driving a color-coded headroom meter (`emerald → amber → rose`) with a sticky **`CLIP`** badge on both your contributor recording badge and the armed audio lane. If pre-encoding microphone input clips (`≥ 0.99`), JamSync also surfaces a non-blocking gain warning after the take commits.
+
 ## Session & Mixer Controls
 
+- **Per-Track & Per-Subtrack Local Mute / Solo:** Toggle **`M`** or **`S`** on any contributor track or individual subtrack lane to mute or isolate parts locally (with smooth `10 ms` gain ramping, dimmed visuals on non-audible clips, and automatic cleanup if a muted or soloed lane is deleted) without affecting other musicians' playback.
+- **Subtrack & Clip Management:** Owners can rename or delete their own subtracks, inline-rename any clip (double-click the clip name or click its pencil button), and toggle or switch between stacked takes on a lane.
 - **Local 3-Tier Partner Mute Modes:** Use the **Partners** toggle in the presence bar (`Off` / `Mute All` / `Mute New` / `Mute Old`) to locally silence partner tracks or incoming clips without affecting other musicians' playback; toggling back restores clips cleanly.
 - **8-Color Contributor Avatars:** Each of the 8 contributor color swatches maps 1:1 to a distinct color-matched character avatar in `ParentTrack` headers that animates during count-in and active recording.
 - **In-App Version Changelog & Leave Protection:** Click the version badge in the transport bar to view the current release tag, diff stats, and commit changelog; active sessions also prompt before closing or reloading the tab.
@@ -163,7 +167,7 @@ In serverless P2P mode, JamSync uses [Trystero](https://github.com/dmotz/tryster
 ### Built-In Protections
 
 - **Private `#key=` rooms (default):** New sessions generate a collision-resistant room slug and a 128-bit `#key=` URL fragment that is never sent to HTTP servers. `#key=` both derives the PBKDF2-SHA256 + HKDF + AES-256-GCM signaling key **and** hashes with `roomId` (`priv:<base64url>`) to hide the Nostr `#x` topic from `?room=`-only observers. Private rooms also isolate local `IndexedDB`/`BroadcastChannel` storage by key fingerprint and disable WebSocket sync and local audio uploads to `apps/server`; peer-supplied `audioUrl` values can still trigger HTTP audio downloads when a backend is configured.
-- **Bounded P2P frames & abuse limits:** Trystero's `maxReceiveBytes` is capped at `25 MiB + 64 B` (matching `apps/server`), with per-channel limits (`64 KiB` state vectors/awareness, `4 MiB` single Yjs updates, `24 MiB` max chunked sync diffs across `2 MiB` chunks with a `48 MiB` global in-flight cap and 30s transfer expiry). Audio transfers enforce `1 B–25 MiB` bounds and SHA-256 digest checks before OPFS writes, decouple local OPFS lookups from the 256-slot remote fetch queue (with deferred promotion), and rate-limit blob serving via fail-closed per-peer cooldowns (`256`/peer, `512` global, 2s window) that never evict active entries.
+- **Bounded P2P frames & abuse limits:** Trystero's `maxReceiveBytes` is capped at `25 MiB + 64 B` (matching `apps/server`), with per-channel limits (`64 KiB` state vectors/awareness, `4 MiB` single Yjs updates, `24 MiB` max chunked sync diffs across `2 MiB` chunks with a `48 MiB` global in-flight cap and 30s transfer expiry). Audio transfers enforce `1 B–25 MiB` bounds (including streaming byte caps on HTTP server reads, with immediate P2P fallback on non-retryable integrity or `4xx` errors) and SHA-256 digest checks before OPFS writes, decouple local OPFS lookups from the 256-slot remote fetch queue (with deferred promotion), and rate-limit blob serving via fail-closed per-peer cooldowns (`256`/peer, `512` global, 2s window) that never evict active entries.
 - **Browser headers:** Production builds inject a `Content-Security-Policy` allowlisting `'self'`, `blob:` (for Tone.js Workers and `AudioWorklet`), and strictly the configured Nostr relay origins (plus `VITE_SERVER_URL` when set), alongside `<meta name="referrer" content="no-referrer" />`.
 
 ### Threat Model & Practical Caveats
