@@ -21,7 +21,7 @@ function isTransientHttpStatus(status: number): boolean {
  * Stream a Response body while enforcing a hard byte ceiling before buffering
  * the entire payload into memory (guards against missing/spoofed Content-Length).
  */
-async function readBoundedBytes(
+export async function readBoundedBytes(
   res: Response,
   maxBytes: number
 ): Promise<Uint8Array> {
@@ -70,6 +70,44 @@ async function readBoundedBytes(
     offset += chunk.byteLength;
   }
   return merged;
+}
+
+/**
+ * Fetch an open-room server audio take with a full-body deadline, hard 25 MiB
+ * streaming byte cap, and optional SHA-256 verification.
+ */
+export async function fetchVerifiedServerAudio(
+  audioUrl: string,
+  expectedHash?: string,
+  timeoutMs = SERVER_FETCH_TIMEOUT_MS
+): Promise<Uint8Array> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(resolveAudioUrl(audioUrl), {
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const contentLength = Number(res.headers.get("content-length") ?? "0");
+    if (
+      Number.isFinite(contentLength) &&
+      contentLength > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES
+    ) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new NonRetryableServerAudioError("Server audio exceeds size limit");
+    }
+    const bytes = await readBoundedBytes(res, P2P_LIMITS.MAX_AUDIO_BLOB_BYTES);
+    if (expectedHash && HASH_RE.test(expectedHash)) {
+      if ((await sha256Hex(bytes)) !== expectedHash) {
+        throw new NonRetryableServerAudioError("Server audio hash mismatch");
+      }
+    }
+    return bytes;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
 }
 
 interface ServerCacheQueueEntry {

@@ -11,9 +11,9 @@ import {
   type PartnerMuteMode,
   type Subtrack,
 } from "@jamsync/shared";
-import { getRoomKey, resolveAudioUrl } from "../config";
 import type { LocalMixerOverride } from "../store/useLocalStore";
 import { HASH_RE, getBlob } from "./blobStore";
+import { fetchVerifiedServerAudio } from "./clipAudio";
 import { encodeMp3FromChannels } from "./mp3Encoder";
 import { encodeWavFromChannels } from "./wav";
 
@@ -24,6 +24,7 @@ export type ExportRepeats = 1 | 2 | 4;
 
 export interface AudioExportOptions {
   roomId: string;
+  isPrivateRoom: boolean;
   bpm: number;
   loopBars: number;
   tracks: ContributorTrack[];
@@ -53,6 +54,7 @@ export interface AudioExportResult {
 
 const EXPORT_SAMPLE_RATE = 48_000;
 const MASTER_LIMIT_CEILING = 0.89125; // ~ -1 dBFS matching Tone.Limiter(-1)
+const MAX_STEM_ZIP_ESTIMATED_BYTES = 200 * 1024 * 1024; // 200 MiB memory safety cap
 
 function sanitizeName(raw: string, fallback = "track"): string {
   const clean = raw
@@ -95,15 +97,19 @@ function zipAsync(entries: AsyncZippable): Promise<Uint8Array<ArrayBuffer>> {
   });
 }
 
-function applySoftLimitAndTailFade(
-  channels: Float32Array[],
-  sampleRate: number,
-  fadeTail: boolean
+function scaleStereoInPlace(
+  channels: [Float32Array, Float32Array],
+  gain: number
 ): void {
-  const len = channels[0]?.length ?? 0;
-  if (len === 0) return;
+  if (Math.abs(gain - 1) < 1e-6) return;
+  for (const ch of channels) {
+    for (let i = 0; i < ch.length; i++) {
+      ch[i] = (ch[i] ?? 0) * gain;
+    }
+  }
+}
 
-  // Apply gentle peak-safe scaling only when summed stems exceed -1 dBFS
+function applyPeakCeiling(channels: Float32Array[]): void {
   let peak = 0;
   for (const ch of channels) {
     for (let i = 0; i < ch.length; i++) {
@@ -119,26 +125,41 @@ function applySoftLimitAndTailFade(
       }
     }
   }
+}
 
-  // Smooth 25ms fadeout at the end of multi-pass exports to prevent release clicks
-  if (fadeTail) {
-    const fadeSamples = Math.min(len, Math.round(sampleRate * 0.025));
-    const start = len - fadeSamples;
-    for (const ch of channels) {
-      for (let i = 0; i < fadeSamples; i++) {
-        const gain = 1 - i / fadeSamples;
-        ch[start + i] = (ch[start + i] ?? 0) * gain;
-      }
+function applyTailFade(channels: Float32Array[], sampleRate: number): void {
+  const len = channels[0]?.length ?? 0;
+  if (len === 0) return;
+  const fadeSamples = Math.min(len, Math.round(sampleRate * 0.025));
+  const start = len - fadeSamples;
+  for (const ch of channels) {
+    for (let i = 0; i < fadeSamples; i++) {
+      const gain = 1 - i / fadeSamples;
+      ch[start + i] = (ch[start + i] ?? 0) * gain;
     }
   }
 }
 
-function extractStereoChannels(buffer: AudioBuffer): [Float32Array, Float32Array] {
-  const left = new Float32Array(buffer.length);
-  left.set(buffer.getChannelData(0));
-  const right = new Float32Array(buffer.length);
+function extractStereoWindow(
+  buffer: AudioBuffer,
+  startSample: number,
+  lengthSamples: number
+): [Float32Array, Float32Array] {
+  const safeStart = Math.max(0, Math.min(buffer.length, startSample));
+  const safeLen = Math.max(
+    1,
+    Math.min(lengthSamples, Math.max(1, buffer.length - safeStart))
+  );
+  const left = new Float32Array(safeLen);
+  const srcL = buffer.getChannelData(0);
+  left.set(srcL.subarray(safeStart, Math.min(srcL.length, safeStart + safeLen)));
+
+  const right = new Float32Array(safeLen);
   if (buffer.numberOfChannels > 1) {
-    right.set(buffer.getChannelData(1));
+    const srcR = buffer.getChannelData(1);
+    right.set(
+      srcR.subarray(safeStart, Math.min(srcR.length, safeStart + safeLen))
+    );
   } else {
     right.set(left);
   }
@@ -157,53 +178,97 @@ function addStereoInto(
   }
 }
 
+function clipAudioKey(clip: Pick<Clip, "audioHash" | "audioUrl">): string | null {
+  if (clip.audioHash && HASH_RE.test(clip.audioHash)) return clip.audioHash;
+  return clip.audioUrl ?? null;
+}
+
 async function decodeClipAudioBuffers(
-  clips: Clip[]
+  clips: Clip[],
+  isPrivateRoom: boolean
 ): Promise<{ buffers: Map<string, AudioBuffer>; skippedAudioCount: number }> {
   const buffers = new Map<string, AudioBuffer>();
-  const seenKeys = new Set<string>();
-  let skippedAudioCount = 0;
-
-  const decoderCtx = new OfflineAudioContext(1, 1, EXPORT_SAMPLE_RATE);
+  const sourcesByKey = new Map<
+    string,
+    { hash?: string; urls: Set<string> }
+  >();
 
   for (const clip of clips) {
     if (clip.type !== "audio") continue;
-    const key = clip.audioHash ?? clip.audioUrl;
-    if (!key || seenKeys.has(key)) continue;
-    seenKeys.add(key);
+    const key = clipAudioKey(clip);
+    if (!key) continue;
+    let entry = sourcesByKey.get(key);
+    if (!entry) {
+      entry = {
+        hash: clip.audioHash && HASH_RE.test(clip.audioHash) ? clip.audioHash : undefined,
+        urls: new Set<string>(),
+      };
+      sourcesByKey.set(key, entry);
+    }
+    if (clip.audioUrl) {
+      entry.urls.add(clip.audioUrl);
+    }
+  }
 
-    let arrayBuf: ArrayBuffer | null = null;
-    if (clip.audioHash && HASH_RE.test(clip.audioHash)) {
-      const blob = await getBlob(clip.audioHash).catch(() => null);
+  const decoderCtx = new OfflineAudioContext(1, 1, EXPORT_SAMPLE_RATE);
+
+  for (const [key, entry] of sourcesByKey) {
+    let decoded: AudioBuffer | null = null;
+
+    // 1. Prefer local OPFS cache
+    if (entry.hash) {
+      const blob = await getBlob(entry.hash).catch(() => null);
       if (blob && blob.size > 0) {
-        arrayBuf = await blob.arrayBuffer();
-      }
-    }
-    if (!arrayBuf && clip.audioUrl && getRoomKey().length === 0) {
-      try {
-        const res = await fetch(resolveAudioUrl(clip.audioUrl));
-        if (res.ok) {
-          arrayBuf = await res.arrayBuffer();
+        try {
+          const ab = await blob.arrayBuffer();
+          decoded = await decoderCtx.decodeAudioData(ab.slice(0));
+        } catch {
+          decoded = null;
         }
-      } catch {
-        // Ignore network failure and count as skipped
       }
     }
 
-    if (!arrayBuf || arrayBuf.byteLength === 0) {
-      skippedAudioCount += 1;
-      continue;
+    // 2. Open-room HTTP fallback across all candidate URLs referencing this hash
+    if (!decoded && !isPrivateRoom) {
+      for (const url of entry.urls) {
+        try {
+          const bytes = await fetchVerifiedServerAudio(url, entry.hash);
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          decoded = await decoderCtx.decodeAudioData(copy.buffer);
+          break;
+        } catch {
+          // Try next candidate URL for this hash
+        }
+      }
     }
 
-    try {
-      const decoded = await decoderCtx.decodeAudioData(arrayBuf.slice(0));
+    if (decoded) {
       buffers.set(key, decoded);
-    } catch {
+    }
+  }
+
+  // Count every original audio clip that has no source or failed to decode
+  let skippedAudioCount = 0;
+  for (const clip of clips) {
+    if (clip.type !== "audio") continue;
+    const key = clipAudioKey(clip);
+    if (!key || !buffers.has(key)) {
       skippedAudioCount += 1;
     }
   }
 
   return { buffers, skippedAudioCount };
+}
+
+function hasPlayableMidiInLoop(clip: Clip, loopBeats: number): boolean {
+  if (clip.type !== "midi" || !clip.midiNotes || clip.midiNotes.length === 0) {
+    return false;
+  }
+  return clip.midiNotes.some((n) => {
+    const absBeat = clip.startBeat + n.timeBeat;
+    return absBeat >= 0 && absBeat < loopBeats;
+  });
 }
 
 async function renderClipsOffline(params: {
@@ -227,8 +292,14 @@ async function renderClipsOffline(params: {
   const safeBpm = clampBpm(bpm);
   const loopBeats = totalLoopBeats(loopBars);
   const loopSec = loopDurationSeconds(loopBars, safeBpm);
-  const tailSec = repeats > 1 ? 0.5 : 0;
-  const renderSec = loopSec * repeats + tailSec;
+
+  // Seamless 1x loop: render a 1-loop warm-up pass followed by the exported
+  // pass and crop the second pass so MIDI release tails at bar N wrap naturally
+  // onto beat 1 without cutting off.
+  const seamlessLoop = repeats === 1;
+  const totalPasses = seamlessLoop ? 2 : repeats;
+  const tailSec = seamlessLoop ? 0 : 0.5;
+  const renderSec = loopSec * totalPasses + tailSec;
 
   const toneBuf = await Tone.Offline(
     () => {
@@ -248,6 +319,7 @@ async function renderClipsOffline(params: {
       };
 
       for (const clip of clips) {
+        if (clip.startBeat < 0 || clip.startBeat >= loopBeats) continue;
         const dest = getBus(clip.ownerId);
 
         if (clip.type === "midi") {
@@ -265,7 +337,7 @@ async function renderClipsOffline(params: {
           synth.volume.value = -6;
 
           const clipEnd = Math.min(clip.startBeat + clip.durationBeats, loopBeats);
-          for (let pass = 0; pass < repeats; pass++) {
+          for (let pass = 0; pass < totalPasses; pass++) {
             const passOffsetSec = pass * loopSec;
             for (const n of notes) {
               const absBeat = clip.startBeat + n.timeBeat;
@@ -288,7 +360,7 @@ async function renderClipsOffline(params: {
           continue;
         }
 
-        const key = clip.audioHash ?? clip.audioUrl;
+        const key = clipAudioKey(clip);
         const decoded = key ? audioBuffers.get(key) : undefined;
         if (!decoded) continue;
 
@@ -297,7 +369,7 @@ async function renderClipsOffline(params: {
           safeBpm
         );
         const startOffsetSec = beatsToSeconds(clip.startBeat, safeBpm);
-        for (let pass = 0; pass < repeats; pass++) {
+        for (let pass = 0; pass < totalPasses; pass++) {
           const player = new Tone.Player({
             url: decoded,
             autostart: false,
@@ -313,14 +385,24 @@ async function renderClipsOffline(params: {
     EXPORT_SAMPLE_RATE
   );
 
+  const loopSamples = Math.max(1, Math.round(loopSec * EXPORT_SAMPLE_RATE));
+  const outSamples = seamlessLoop
+    ? loopSamples
+    : Math.max(1, Math.round((loopSec * repeats + tailSec) * EXPORT_SAMPLE_RATE));
+
   const raw = toneBuf.get();
   if (!raw) {
-    const emptyLen = Math.max(1, Math.round(renderSec * EXPORT_SAMPLE_RATE));
-    return [new Float32Array(emptyLen), new Float32Array(emptyLen)];
+    return [new Float32Array(outSamples), new Float32Array(outSamples)];
   }
-  const channels = extractStereoChannels(raw);
+  const channels = seamlessLoop
+    ? extractStereoWindow(raw, loopSamples, loopSamples)
+    : extractStereoWindow(raw, 0, outSamples);
+
   if (useMasterLimiter) {
-    applySoftLimitAndTailFade(channels, EXPORT_SAMPLE_RATE, repeats > 1);
+    applyPeakCeiling(channels);
+    if (!seamlessLoop) {
+      applyTailFade(channels, EXPORT_SAMPLE_RATE);
+    }
   }
   return channels;
 }
@@ -363,6 +445,7 @@ export async function exportSessionAudio(
 ): Promise<AudioExportResult> {
   const {
     roomId,
+    isPrivateRoom,
     bpm,
     loopBars,
     tracks,
@@ -383,6 +466,7 @@ export async function exportSessionAudio(
   } = options;
 
   const safeBpm = clampBpm(bpm);
+  const loopBeats = totalLoopBeats(loopBars);
   const safeRoom = sanitizeName(roomId, "jamsync").toLowerCase();
   const ext = format;
   const mimeType = format === "mp3" ? "audio/mpeg" : "audio/wav";
@@ -414,8 +498,10 @@ export async function exportSessionAudio(
   );
   const hasSubtrackSolo = respectLocalMixer && soloedSubtrackIds.size > 0;
 
+  // Exclude clips starting outside the current loop before decoding/scheduling
   const audibleClips = clips.filter((clip) => {
     if (clip.muted) return false;
+    if (clip.startBeat < 0 || clip.startBeat >= loopBeats) return false;
     if (!respectLocalMixer) return true;
     if (mutedOwnerIds.has(clip.ownerId)) return false;
     if (localSubtrackMutes[clip.subtrackId]) return false;
@@ -438,19 +524,35 @@ export async function exportSessionAudio(
 
   if (audibleClips.length === 0) {
     throw new Error(
-      "No audible clips to export. Record a take or unmute at least one lane."
+      "No audible clips to export within the current loop. Record a take or unmute at least one lane."
     );
   }
 
   onProgress?.("Decoding audio takes…", 8);
   const { buffers: audioBuffers, skippedAudioCount } =
-    await decodeClipAudioBuffers(audibleClips);
+    await decodeClipAudioBuffers(audibleClips, isPrivateRoom);
+
+  const playableClips = audibleClips.filter((clip) => {
+    if (clip.type === "midi") {
+      return hasPlayableMidiInLoop(clip, loopBeats);
+    }
+    const key = clipAudioKey(clip);
+    return Boolean(key && audioBuffers.has(key));
+  });
+
+  if (playableClips.length === 0) {
+    throw new Error(
+      skippedAudioCount > 0
+        ? "No playable audio or MIDI notes found — selected audio recordings are still fetching or unavailable."
+        : "No playable audio or MIDI notes found within the current loop."
+    );
+  }
 
   // Fast path: single Master Mixdown in one Tone.Offline pass
   if (scope === "mix") {
     onProgress?.("Rendering master mixdown…", 35);
     const mixChannels = await renderClipsOffline({
-      clips: audibleClips,
+      clips: playableClips,
       bpm: safeBpm,
       loopBars,
       repeats,
@@ -475,10 +577,10 @@ export async function exportSessionAudio(
     };
   }
 
-  // Stems path: render each audible subtrack once, then sum cleanly into Track Mixes & Master Mix
+  // Stems path: render, accumulate into buses, encode, and release one lane at a time
   const trackById = new Map(tracks.map((t) => [t.id, t]));
   const clipsBySubtrack = new Map<string, Clip[]>();
-  for (const clip of audibleClips) {
+  for (const clip of playableClips) {
     const list = clipsBySubtrack.get(clip.subtrackId) ?? [];
     list.push(clip);
     clipsBySubtrack.set(clip.subtrackId, list);
@@ -487,18 +589,44 @@ export async function exportSessionAudio(
   const activeSubtracks = subtracks.filter(
     (st) => (clipsBySubtrack.get(st.id)?.length ?? 0) > 0
   );
+  const activeTrackIds = new Set(activeSubtracks.map((st) => st.parentId));
+  const totalFiles = 1 + activeTrackIds.size + activeSubtracks.length;
 
-  const renderedSubtracks = new Map<string, [Float32Array, Float32Array]>();
-  let totalSamples = 0;
+  // Enforce upfront ZIP memory budget so huge multi-pass WAV stem exports fail cleanly
+  const loopSec = loopDurationSeconds(loopBars, safeBpm);
+  const outputSec = repeats === 1 ? loopSec : loopSec * repeats + 0.5;
+  const bytesPerSec =
+    format === "wav"
+      ? EXPORT_SAMPLE_RATE * 4
+      : Math.ceil((mp3Bitrate * 1000) / 8);
+  const estimatedZipBytes = Math.round(outputSec * bytesPerSec * totalFiles);
+  if (estimatedZipBytes > MAX_STEM_ZIP_ESTIMATED_BYTES) {
+    throw new Error(
+      `Estimated stems archive (${Math.round(estimatedZipBytes / (1024 * 1024))} MB) exceeds the 200 MB browser memory cap. Try MP3 format or fewer loop passes.`
+    );
+  }
+
+  const outSamples = Math.max(1, Math.round(outputSec * EXPORT_SAMPLE_RATE));
+  const masterMix: [Float32Array, Float32Array] = [
+    new Float32Array(outSamples),
+    new Float32Array(outSamples),
+  ];
+  const trackMixes = new Map<string, [Float32Array, Float32Array]>();
+  const usedPaths = new Set<string>();
+  const zipEntries: AsyncZippable = {};
 
   for (let i = 0; i < activeSubtracks.length; i++) {
     const st = activeSubtracks[i]!;
     const ownerName = trackById.get(st.parentId)?.name ?? "Track";
-    const pct = 12 + Math.round(((i + 1) / Math.max(1, activeSubtracks.length)) * 42);
+    const basePct = 12 + Math.round((i / Math.max(1, activeSubtracks.length)) * 62);
     onProgress?.(
-      `Rendering lane ${i + 1}/${activeSubtracks.length}: ${ownerName} · ${st.name}…`,
-      pct
+      `Rendering & encoding lane ${i + 1}/${activeSubtracks.length}: ${ownerName} · ${st.name}…`,
+      basePct
     );
+
+    // Render lane at unity gain, sum into track & master buses with trackGain,
+    // then apply trackGain (if respecting local mix) and encode immediately so
+    // the lane's Float32Arrays can be reclaimed before rendering the next lane.
     const stereo = await renderClipsOffline({
       clips: clipsBySubtrack.get(st.id) ?? [],
       bpm: safeBpm,
@@ -507,60 +635,47 @@ export async function exportSessionAudio(
       audioBuffers,
       useMasterLimiter: false,
     });
-    renderedSubtracks.set(st.id, stereo);
-    totalSamples = Math.max(totalSamples, stereo[0].length);
-  }
 
-  // Sum subtracks into each active Contributor Track mix and the Master Mix
-  const masterMix: [Float32Array, Float32Array] = [
-    new Float32Array(totalSamples),
-    new Float32Array(totalSamples),
-  ];
-  const trackMixes = new Map<string, [Float32Array, Float32Array]>();
-
-  for (const st of activeSubtracks) {
-    const stereo = renderedSubtracks.get(st.id);
-    if (!stereo) continue;
     const trackGain = trackGainById.get(st.parentId) ?? 1;
     let trackBuf = trackMixes.get(st.parentId);
     if (!trackBuf) {
-      trackBuf = [new Float32Array(totalSamples), new Float32Array(totalSamples)];
+      trackBuf = [new Float32Array(outSamples), new Float32Array(outSamples)];
       trackMixes.set(st.parentId, trackBuf);
     }
     addStereoInto(trackBuf, stereo, trackGain);
+
+    if (respectLocalMixer) {
+      scaleStereoInPlace(stereo, trackGain);
+    }
+    if (repeats > 1) {
+      applyTailFade(stereo, EXPORT_SAMPLE_RATE);
+    }
+
+    const prefix = String(i + 1).padStart(2, "0");
+    const baseName = `${prefix}-${sanitizeName(ownerName, "Track")}-${sanitizeName(st.name, "Lane")}`;
+    const entryPath = uniqueStemPath("subtracks/", baseName, ext, usedPaths);
+    zipEntries[entryPath] = [
+      await encodeChannels(stereo, format, mp3Bitrate),
+      { level: 0 },
+    ];
   }
-
-  for (const trackBuf of trackMixes.values()) {
-    addStereoInto(masterMix, trackBuf, 1);
-    applySoftLimitAndTailFade(trackBuf, EXPORT_SAMPLE_RATE, repeats > 1);
-  }
-  applySoftLimitAndTailFade(masterMix, EXPORT_SAMPLE_RATE, repeats > 1);
-
-  // Encode Master + Track Mixes + Subtrack Stems into a Store-mode ZIP
-  const usedPaths = new Set<string>();
-  const zipEntries: AsyncZippable = {};
-  const totalFiles = 1 + trackMixes.size + activeSubtracks.length;
-  let encodedCount = 0;
-
-  const advanceEncode = (label: string) => {
-    encodedCount += 1;
-    const pct = 56 + Math.round((encodedCount / Math.max(1, totalFiles)) * 38);
-    onProgress?.(label, pct);
-  };
-
-  advanceEncode(`Encoding Master Mix (${format.toUpperCase()})…`);
-  zipEntries[uniqueStemPath("", "00-Master-Mix", ext, usedPaths)] = [
-    await encodeChannels(masterMix, format, mp3Bitrate),
-    { level: 0 },
-  ];
 
   let trackIdx = 1;
   for (const track of tracks) {
     const trackBuf = trackMixes.get(track.id);
     if (!trackBuf) continue;
+    addStereoInto(masterMix, trackBuf, 1);
+    applyPeakCeiling(trackBuf);
+    if (repeats > 1) {
+      applyTailFade(trackBuf, EXPORT_SAMPLE_RATE);
+    }
     const prefix = String(trackIdx).padStart(2, "0");
     const safeTrack = sanitizeName(track.name, `Track-${trackIdx}`);
-    advanceEncode(`Encoding track ${trackIdx}/${trackMixes.size}: ${track.name}…`);
+    const pct = 76 + Math.round((trackIdx / Math.max(1, trackMixes.size + 1)) * 16);
+    onProgress?.(
+      `Encoding track ${trackIdx}/${trackMixes.size}: ${track.name}…`,
+      pct
+    );
     const entryPath = uniqueStemPath(
       "tracks/",
       `${prefix}-${safeTrack}-Mix`,
@@ -571,26 +686,19 @@ export async function exportSessionAudio(
       await encodeChannels(trackBuf, format, mp3Bitrate),
       { level: 0 },
     ];
+    trackMixes.delete(track.id);
     trackIdx += 1;
   }
 
-  for (let i = 0; i < activeSubtracks.length; i++) {
-    const st = activeSubtracks[i]!;
-    const stereo = renderedSubtracks.get(st.id);
-    if (!stereo) continue;
-    const ownerName = trackById.get(st.parentId)?.name ?? "Track";
-    const prefix = String(i + 1).padStart(2, "0");
-    const baseName = `${prefix}-${sanitizeName(ownerName, "Track")}-${sanitizeName(st.name, "Lane")}`;
-    advanceEncode(
-      `Encoding stem ${i + 1}/${activeSubtracks.length}: ${ownerName} · ${st.name}…`
-    );
-    const entryPath = uniqueStemPath("subtracks/", baseName, ext, usedPaths);
-    applySoftLimitAndTailFade(stereo, EXPORT_SAMPLE_RATE, repeats > 1);
-    zipEntries[entryPath] = [
-      await encodeChannels(stereo, format, mp3Bitrate),
-      { level: 0 },
-    ];
+  onProgress?.(`Encoding Master Mix (${format.toUpperCase()})…`, 92);
+  applyPeakCeiling(masterMix);
+  if (repeats > 1) {
+    applyTailFade(masterMix, EXPORT_SAMPLE_RATE);
   }
+  zipEntries[uniqueStemPath("", "00-Master-Mix", ext, usedPaths)] = [
+    await encodeChannels(masterMix, format, mp3Bitrate),
+    { level: 0 },
+  ];
 
   onProgress?.("Packaging stems ZIP…", 96);
   const archiveBytes = await zipAsync(zipEntries);

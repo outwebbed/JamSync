@@ -927,6 +927,7 @@ export default function App() {
       <AudioExportDialog
         dialogRef={audioExportDialogRef}
         roomId={roomId}
+        isPrivateRoom={activeRoomKey.length > 0}
         userId={userId}
         meta={meta}
         tracks={tracks}

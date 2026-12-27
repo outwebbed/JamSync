@@ -31,6 +31,7 @@ import { useLocalStore } from "../store/useLocalStore";
 interface AudioExportDialogProps {
   dialogRef: RefObject<HTMLDialogElement | null>;
   roomId: string;
+  isPrivateRoom: boolean;
   userId: string;
   meta: SessionMeta;
   tracks: ContributorTrack[];
@@ -51,6 +52,7 @@ function formatBytes(bytes: number): string {
 export function AudioExportDialog({
   dialogRef,
   roomId,
+  isPrivateRoom,
   userId,
   meta,
   tracks,
@@ -124,6 +126,7 @@ export function AudioExportDialog({
     try {
       const result = await exportSessionAudio({
         roomId,
+        isPrivateRoom,
         bpm: meta.bpm,
         loopBars: meta.loopBars,
         tracks,
@@ -223,6 +226,7 @@ export function AudioExportDialog({
               <button
                 type="button"
                 data-testid="audio-export-scope-mix"
+                aria-pressed={scope === "mix"}
                 disabled={exporting}
                 onClick={() => setScope("mix")}
                 className={`rounded-xl border p-3 text-left transition cursor-pointer ${
@@ -243,6 +247,7 @@ export function AudioExportDialog({
               <button
                 type="button"
                 data-testid="audio-export-scope-stems"
+                aria-pressed={scope === "stems"}
                 disabled={exporting}
                 onClick={() => setScope("stems")}
                 className={`rounded-xl border p-3 text-left transition cursor-pointer ${
@@ -275,6 +280,7 @@ export function AudioExportDialog({
                     key={fmt}
                     type="button"
                     data-testid={`audio-export-format-${fmt}`}
+                    aria-pressed={format === fmt}
                     disabled={exporting}
                     onClick={() => setFormat(fmt)}
                     className={`h-8 rounded-lg text-xs font-semibold uppercase transition cursor-pointer ${
@@ -298,6 +304,7 @@ export function AudioExportDialog({
                   <button
                     key={n}
                     type="button"
+                    aria-pressed={repeats === n}
                     disabled={exporting}
                     onClick={() => setRepeats(n)}
                     className={`h-8 rounded-lg text-xs font-mono font-semibold transition cursor-pointer ${
@@ -314,25 +321,40 @@ export function AudioExportDialog({
           </div>
 
           {format === "mp3" && (
-            <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/50 px-3 py-2 text-xs">
-              <span className="text-zinc-300 font-medium">MP3 Bitrate</span>
-              <div className="flex items-center gap-1">
-                {([128, 192, 320] as const).map((kbps) => (
-                  <button
-                    key={kbps}
-                    type="button"
-                    disabled={exporting}
-                    onClick={() => setMp3Bitrate(kbps)}
-                    className={`px-2 py-1 rounded-md font-mono text-[11px] transition cursor-pointer ${
-                      mp3Bitrate === kbps
-                        ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    {kbps}k
-                  </button>
-                ))}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/50 px-3 py-2 text-xs">
+                <span className="text-zinc-300 font-medium">MP3 Bitrate</span>
+                <div className="flex items-center gap-1">
+                  {([128, 192, 320] as const).map((kbps) => (
+                    <button
+                      key={kbps}
+                      type="button"
+                      aria-pressed={mp3Bitrate === kbps}
+                      disabled={exporting}
+                      onClick={() => setMp3Bitrate(kbps)}
+                      className={`px-2 py-1 rounded-md font-mono text-[11px] transition cursor-pointer ${
+                        mp3Bitrate === kbps
+                          ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {kbps}k
+                    </button>
+                  ))}
+                </div>
               </div>
+              <p className="text-[10px] text-zinc-500 px-1">
+                MP3 encoding uses LAME via{" "}
+                <a
+                  href="./THIRD-PARTY-NOTICES.txt"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-sky-400 hover:underline"
+                >
+                  @breezystack/lamejs (LGPL-3.0 notices &amp; source)
+                </a>
+                .
+              </p>
             </div>
           )}
 
@@ -354,6 +376,11 @@ export function AudioExportDialog({
               </p>
             </div>
           </label>
+
+          {/* Persistent live status region for screen-reader stage & result announcements */}
+          <div role="status" aria-live="polite" className="sr-only">
+            {progress ? `${progress.stage} ${progress.pct}%` : notice?.text ?? ""}
+          </div>
 
           {progress && (
             <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">

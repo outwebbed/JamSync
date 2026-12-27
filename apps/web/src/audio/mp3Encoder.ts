@@ -1,3 +1,5 @@
+import Mp3Worker from "./mp3Worker?worker&inline";
+
 interface Mp3WorkerResponse {
   ok: boolean;
   buffer?: ArrayBuffer;
@@ -5,8 +7,9 @@ interface Mp3WorkerResponse {
 }
 
 /**
- * Encode 1- or 2-channel float32 PCM to MP3 inside a lazy-loaded module Web Worker
- * (`@breezystack/lamejs`), keeping the main bundle lean and UI responsive.
+ * Encode 1- or 2-channel float32 PCM to MP3 inside an inline module Web Worker
+ * (`@breezystack/lamejs`), bundled with the app so offline MP3 export always
+ * works even after losing network connectivity while keeping the UI responsive.
  */
 export async function encodeMp3FromChannels(
   channels: Float32Array[],
@@ -30,9 +33,7 @@ export async function encodeMp3FromChannels(
     transfer.push(right.buffer);
   }
 
-  const worker = new Worker(new URL("./mp3Worker.ts", import.meta.url), {
-    type: "module",
-  });
+  const worker = new Mp3Worker();
 
   try {
     return await new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
