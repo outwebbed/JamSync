@@ -10,6 +10,10 @@ import {
   type UserAwareness,
 } from "@jamsync/shared";
 import { AlertCircle, X } from "lucide-react";
+import {
+  gcOrphanedOpfsAudio,
+  setStorageWarningHandler,
+} from "./audio/blobStore";
 import { audioEngine } from "./audio/engine";
 import { clipAudio } from "./audio/clipAudio";
 import { continuousRecorder, type ContinuousTake } from "./audio/continuousRecord";
@@ -127,7 +131,10 @@ export default function App() {
   const activeRecordingSessionRef = useRef<number | null>(null);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
+  const opfsGcRanRef = useRef(false);
   const pendingSavesBySubtrackRef = useRef<Record<string, number>>({});
+  const clipsRef = useRef(clips);
+  clipsRef.current = clips;
   const subtracksRef = useRef(subtracks);
   subtracksRef.current = subtracks;
 
@@ -161,6 +168,26 @@ export default function App() {
 
   // Session teardown: revoke whatever is left.
   useEffect(() => () => clipAudio.clear(), []);
+
+  // Surface a clear warning if OPFS falls back to in-memory storage (quota / private mode).
+  useEffect(() => {
+    setStorageWarningHandler(({ message }) => setStatusMessage(message));
+    return () => setStorageWarningHandler(null);
+  }, [setStatusMessage]);
+
+  // Run one deferred, fail-closed cross-room OPFS orphan GC pass per tab session.
+  useEffect(() => {
+    if (!joined || opfsGcRanRef.current) return;
+    const timerId = window.setTimeout(() => {
+      if (opfsGcRanRef.current) return;
+      opfsGcRanRef.current = true;
+      const liveHashes = new Set(
+        clipsRef.current.flatMap((c) => (c.audioHash ? [c.audioHash] : []))
+      );
+      void gcOrphanedOpfsAudio(liveHashes).catch(() => undefined);
+    }, 12_000);
+    return () => window.clearTimeout(timerId);
+  }, [joined]);
 
   // Warn before accidentally closing or reloading an active JamSync session.
   useEffect(() => {

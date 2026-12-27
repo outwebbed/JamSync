@@ -1,7 +1,13 @@
 import type { Clip } from "@jamsync/shared";
 import { HAS_SERVER, getRoomKey, resolveAudioUrl } from "../config";
 import { P2P_LIMITS } from "../sync/p2pConfig";
-import { HASH_RE, getBlob, putBlob, sha256Hex } from "./blobStore";
+import {
+  HASH_RE,
+  getBlob,
+  putBlob,
+  retainMemoryBlobs,
+  sha256Hex,
+} from "./blobStore";
 
 export type ClipAudioStatus = "none" | "ready" | "fetching";
 
@@ -517,6 +523,9 @@ class ClipAudioManager {
     for (const hash of trackedServerHashes) {
       if (!live.has(hash)) this.cancelServerTracking(hash);
     }
+    const retainedMemory = new Set<string>(live);
+    for (const hash of this.localChecks) retainedMemory.add(hash);
+    retainMemoryBlobs(retainedMemory);
     this.promoteDeferred();
     this.pumpServerQueue();
   }
