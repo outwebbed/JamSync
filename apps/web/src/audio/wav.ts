@@ -1,3 +1,13 @@
+/** Return the maximum absolute sample amplitude in a mono PCM buffer. */
+export function measurePcmPeak(pcm: Float32Array): number {
+  let peak = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const abs = Math.abs(pcm[i] ?? 0);
+    if (abs > peak) peak = abs;
+  }
+  return peak;
+}
+
 /** Encode mono float PCM as a 16-bit PCM WAV blob. */
 export function encodeWavMono(pcm: Float32Array, sampleRate: number): Blob {
   const bytes = 44 + pcm.length * 2;

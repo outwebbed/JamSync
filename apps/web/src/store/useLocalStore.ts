@@ -23,6 +23,8 @@ interface LocalState {
   snapBeats: 0.5 | 1;
   showSynthKeyboard: boolean;
   recordingInputLevel: number;
+  recordingInputPeak: number;
+  recordingInputClipped: boolean;
   pendingNextLoopIds: Record<string, boolean>;
   localMixerOverrides: Record<string, LocalMixerOverride>;
   localSubtrackMutes: Record<string, boolean>;
@@ -46,6 +48,7 @@ interface LocalState {
   setSnapBeats: (snap: 0.5 | 1) => void;
   setShowSynthKeyboard: (show: boolean) => void;
   setRecordingInputLevel: (level: number) => void;
+  setRecordingInputMeter: (level: number, peak: number, clipped: boolean) => void;
   setPendingNextLoop: (clipId: string, pending: boolean) => void;
   clearAllPendingNextLoop: () => void;
   setLocalMixerOverride: (
@@ -77,6 +80,8 @@ export const useLocalStore = create<LocalState>((set) => ({
   snapBeats: 0.5,
   showSynthKeyboard: false,
   recordingInputLevel: 0,
+  recordingInputPeak: 0,
+  recordingInputClipped: false,
   pendingNextLoopIds: {},
   localMixerOverrides: {},
   localSubtrackMutes: {},
@@ -102,7 +107,22 @@ export const useLocalStore = create<LocalState>((set) => ({
   setArmedSubtrackId: (armedSubtrackId) => set({ armedSubtrackId }),
   setSnapBeats: (snapBeats) => set({ snapBeats }),
   setShowSynthKeyboard: (showSynthKeyboard) => set({ showSynthKeyboard }),
-  setRecordingInputLevel: (recordingInputLevel) => set({ recordingInputLevel }),
+  setRecordingInputLevel: (recordingInputLevel) =>
+    set({
+      recordingInputLevel,
+      recordingInputPeak: recordingInputLevel,
+      recordingInputClipped: false,
+    }),
+  setRecordingInputMeter: (
+    recordingInputLevel,
+    recordingInputPeak,
+    recordingInputClipped
+  ) =>
+    set({
+      recordingInputLevel,
+      recordingInputPeak,
+      recordingInputClipped,
+    }),
 
   setPendingNextLoop: (clipId, pending) =>
     set((state) => {

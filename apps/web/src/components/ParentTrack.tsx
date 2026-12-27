@@ -66,6 +66,7 @@ export function ParentTrack({
   const localIsRecording = useLocalStore((s) => s.isRecording);
   const localCountInBeat = useLocalStore((s) => s.countInBeat);
   const localInputLevel = useLocalStore((s) => s.recordingInputLevel);
+  const localInputClipped = useLocalStore((s) => s.recordingInputClipped);
   const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
 
   const volume = localMixer?.volume ?? track.volume;
@@ -83,6 +84,12 @@ export function ParentTrack({
 
   const showRecordingBadge = (isOwner && localIsRecording) || isRecordingRemote;
   const activeLevel = isOwner ? localInputLevel : remoteInputLevel;
+  const showInputClipped = isOwner && localIsRecording && localInputClipped;
+  const meterBarColor = showInputClipped
+    ? "bg-rose-500"
+    : activeLevel >= 0.75
+      ? "bg-amber-400"
+      : "bg-emerald-400";
 
   const totalClips = subtracks.reduce(
     (sum, st) => sum + (clipsBySubtrack[st.id]?.length ?? 0),
@@ -271,14 +278,23 @@ export function ParentTrack({
             <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs font-medium">
               <Radio className="h-3.5 w-3.5 animate-pulse" />
               <span>Recording...</span>
-              <div className="w-12 h-1.5 rounded-full bg-zinc-900 overflow-hidden">
+              <div className="w-14 h-1.5 rounded-full bg-zinc-900 overflow-hidden">
                 <div
                   style={{
                     width: `${Math.min(100, Math.max(8, activeLevel * 100))}%`,
                   }}
-                  className="h-full bg-rose-400 transition-[width] duration-75"
+                  className={`h-full ${meterBarColor} transition-[width] duration-75`}
                 />
               </div>
+              {showInputClipped && (
+                <span
+                  data-testid="input-clip-indicator"
+                  title="Microphone input peaked at 0 dBFS — consider lowering input gain"
+                  className="px-1.5 py-0.25 rounded bg-rose-600 text-white text-[9px] font-bold uppercase tracking-wider"
+                >
+                  CLIP
+                </span>
+              )}
             </div>
           )}
         </div>

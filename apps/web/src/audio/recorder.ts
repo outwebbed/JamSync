@@ -7,7 +7,70 @@ export interface RecordedAudioTake {
   mimeType: string;
   durationSec: number;
   latencyCompensationSec: number;
+  peakAmplitude: number;
+  clipped: boolean;
 }
+
+export interface InputMeterReading {
+  level: number;
+  peak: number;
+  clipped: boolean;
+}
+
+const CLIP_PEAK_THRESHOLD = 0.99;
+const CLIP_HOLD_MS = 1500;
+
+// Audio-thread peak/RMS meter: inspects every sample on every input channel
+// independently (no mono downmix, no gaps between animation frames).
+const METER_WORKLET_SRC = `
+class JamsyncInputMeter extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.peak = 0;
+    this.channelSumSq = [];
+    this.frames = 0;
+    this.port.onmessage = () => this.flush();
+  }
+  flush() {
+    if (this.frames === 0) return;
+    let maxRms = 0;
+    for (let c = 0; c < this.channelSumSq.length; c++) {
+      const rms = Math.sqrt(this.channelSumSq[c] / this.frames);
+      if (rms > maxRms) maxRms = rms;
+      this.channelSumSq[c] = 0;
+    }
+    this.port.postMessage({ peak: this.peak, rms: maxRms });
+    this.peak = 0;
+    this.frames = 0;
+  }
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || input.length === 0) return true;
+    const chCount = input.length;
+    const blockLen = input[0] ? input[0].length : 0;
+    if (blockLen === 0) return true;
+    while (this.channelSumSq.length < chCount) this.channelSumSq.push(0);
+    for (let c = 0; c < chCount; c++) {
+      const ch = input[c];
+      if (!ch) continue;
+      let sumSq = this.channelSumSq[c];
+      for (let i = 0; i < ch.length; i++) {
+        const s = ch[i];
+        const abs = s < 0 ? -s : s;
+        if (abs > this.peak) this.peak = abs;
+        sumSq += s * s;
+      }
+      this.channelSumSq[c] = sumSq;
+    }
+    this.frames += blockLen;
+    if (this.frames >= 512) {
+      this.flush();
+    }
+    return true;
+  }
+}
+registerProcessor("jamsync-input-meter", JamsyncInputMeter);
+`;
 
 const PREFERRED_MIME_TYPES = [
   "audio/webm;codecs=opus",
@@ -41,13 +104,30 @@ class AudioRecorderManager {
 
   private meterCtx: AudioContext | null = null;
   private meterSource: MediaStreamAudioSourceNode | null = null;
-  private analyser: AnalyserNode | null = null;
+  private meterWorklet: AudioWorkletNode | null = null;
+  private meterSink: GainNode | null = null;
+  private meterSplitter: ChannelSplitterNode | null = null;
+  private fallbackAnalysers: AnalyserNode[] = [];
+  private meterGen = 0;
   private meterRafId = 0;
+  private pendingPeak = 0;
+  private pendingRms = 0;
+  private hasPendingSample = false;
+  private lastDisplayPeak = 0;
+  private lastDisplayRms = 0;
+  private clipHoldUntilMs = 0;
+  private trackingTakePeak = false;
+  private recordingTakePeak = 0;
   private onLevelChange: ((level: number) => void) | null = null;
+  private onMeterChange: ((reading: InputMeterReading) => void) | null = null;
   private stopResolver: ((take: RecordedAudioTake | null) => void) | null = null;
 
   setInputLevelCallback(cb: ((level: number) => void) | null): void {
     this.onLevelChange = cb;
+  }
+
+  setInputMeterCallback(cb: ((reading: InputMeterReading) => void) | null): void {
+    this.onMeterChange = cb;
   }
 
   private leases = new Set<object>();
@@ -156,54 +236,213 @@ class AudioRecorderManager {
     return this.opening;
   }
 
+  private recordMeterSample(peak: number, rms: number): void {
+    if (peak > this.pendingPeak) this.pendingPeak = peak;
+    if (rms > this.pendingRms) this.pendingRms = rms;
+    this.hasPendingSample = true;
+
+    if (this.trackingTakePeak && peak > this.recordingTakePeak) {
+      this.recordingTakePeak = peak;
+    }
+    if (peak >= CLIP_PEAK_THRESHOLD) {
+      this.clipHoldUntilMs = performance.now() + CLIP_HOLD_MS;
+    }
+  }
+
   private startInputMeter(stream: MediaStream): void {
     this.stopInputMeter();
+    const gen = ++this.meterGen;
     try {
       const AudioCtx = window.AudioContext;
-      this.meterCtx = new AudioCtx();
-      this.meterSource = this.meterCtx.createMediaStreamSource(stream);
-      this.analyser = this.meterCtx.createAnalyser();
-      this.analyser.fftSize = 256;
-      this.meterSource.connect(this.analyser);
+      const ctx = new AudioCtx();
+      this.meterCtx = ctx;
+      void ctx.resume().catch(() => undefined);
 
-      const samples = new Uint8Array(this.analyser.fftSize);
-      const tick = () => {
-        if (!this.analyser) return;
-        this.analyser.getByteTimeDomainData(samples);
-        let sumSq = 0;
-        for (let i = 0; i < samples.length; i++) {
-          const centered = ((samples[i] ?? 128) - 128) / 128;
-          sumSq += centered * centered;
-        }
-        const rms = Math.sqrt(sumSq / samples.length);
-        // Scale gently so normal speech/instrument sits nicely in 0.1..0.95
-        const normalized = Math.min(1, rms * 3.2);
-        this.onLevelChange?.(Number(normalized.toFixed(3)));
+      const source = ctx.createMediaStreamSource(stream);
+      this.meterSource = source;
+
+      const startDisplayLoop = (onTick?: () => void) => {
+        const tick = () => {
+          if (gen !== this.meterGen) return;
+          onTick?.();
+          if (this.hasPendingSample) {
+            this.lastDisplayPeak = this.pendingPeak;
+            this.lastDisplayRms = this.pendingRms;
+            this.pendingPeak = 0;
+            this.pendingRms = 0;
+            this.hasPendingSample = false;
+          }
+          // Scale gently so normal speech/instrument sits nicely in 0.1..0.95
+          const normalized = Number(
+            Math.min(1, this.lastDisplayRms * 3.2).toFixed(3)
+          );
+          const clampedPeak = Number(
+            Math.min(2, this.lastDisplayPeak).toFixed(3)
+          );
+          const clipped = performance.now() < this.clipHoldUntilMs;
+          this.onLevelChange?.(normalized);
+          this.onMeterChange?.({ level: normalized, peak: clampedPeak, clipped });
+          this.meterRafId = requestAnimationFrame(tick);
+        };
         this.meterRafId = requestAnimationFrame(tick);
       };
-      this.meterRafId = requestAnimationFrame(tick);
+
+      const startSplitterFallback = () => {
+        if (gen !== this.meterGen || this.meterCtx !== ctx) return;
+        const trackChannels = stream.getAudioTracks()[0]?.getSettings().channelCount;
+        const chCount = Math.max(
+          1,
+          Math.min(8, trackChannels ?? source.channelCount ?? 2)
+        );
+        const splitter = ctx.createChannelSplitter(chCount);
+        this.meterSplitter = splitter;
+        source.connect(splitter);
+
+        const analysers: AnalyserNode[] = [];
+        const floatBufs: Float32Array<ArrayBuffer>[] = [];
+        const byteBufs: Uint8Array<ArrayBuffer>[] = [];
+        for (let c = 0; c < chCount; c++) {
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 1024;
+          splitter.connect(analyser, c);
+          analysers.push(analyser);
+          floatBufs.push(new Float32Array(analyser.fftSize));
+          byteBufs.push(new Uint8Array(analyser.fftSize));
+        }
+        this.fallbackAnalysers = analysers;
+
+        startDisplayLoop(() => {
+          let peak = 0;
+          let maxRms = 0;
+          for (let c = 0; c < analysers.length; c++) {
+            const analyser = analysers[c];
+            const fBuf = floatBufs[c];
+            const bBuf = byteBufs[c];
+            if (!analyser || !fBuf || !bBuf) continue;
+            let sumSq = 0;
+            if (typeof analyser.getFloatTimeDomainData === "function") {
+              analyser.getFloatTimeDomainData(fBuf);
+              for (let i = 0; i < fBuf.length; i++) {
+                const s = fBuf[i] ?? 0;
+                const abs = Math.abs(s);
+                if (abs > peak) peak = abs;
+                sumSq += s * s;
+              }
+            } else {
+              analyser.getByteTimeDomainData(bBuf);
+              for (let i = 0; i < bBuf.length; i++) {
+                const centered = ((bBuf[i] ?? 128) - 128) / 128;
+                const abs = Math.abs(centered);
+                if (abs > peak) peak = abs;
+                sumSq += centered * centered;
+              }
+            }
+            const rms = Math.sqrt(sumSq / fBuf.length);
+            if (rms > maxRms) maxRms = rms;
+          }
+          this.recordMeterSample(peak, maxRms);
+        });
+      };
+
+      if (
+        typeof AudioWorkletNode !== "undefined" &&
+        ctx.audioWorklet &&
+        typeof ctx.audioWorklet.addModule === "function"
+      ) {
+        const url = URL.createObjectURL(
+          new Blob([METER_WORKLET_SRC], { type: "application/javascript" })
+        );
+        void ctx.audioWorklet
+          .addModule(url)
+          .finally(() => URL.revokeObjectURL(url))
+          .then(() => {
+            if (gen !== this.meterGen || this.meterCtx !== ctx) return;
+            const worklet = new AudioWorkletNode(ctx, "jamsync-input-meter", {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              channelCountMode: "max",
+              channelInterpretation: "discrete",
+            });
+            worklet.port.onmessage = (
+              e: MessageEvent<{ peak: number; rms: number }>
+            ) => {
+              if (gen !== this.meterGen) return;
+              this.recordMeterSample(e.data.peak, e.data.rms);
+            };
+            const sink = ctx.createGain();
+            sink.gain.value = 0;
+            source.connect(worklet);
+            worklet.connect(sink);
+            sink.connect(ctx.destination);
+            this.meterWorklet = worklet;
+            this.meterSink = sink;
+            startDisplayLoop();
+          })
+          .catch(() => {
+            startSplitterFallback();
+          });
+      } else {
+        startSplitterFallback();
+      }
     } catch {
-      // Meter is optional; recording still works without AnalyserNode
+      // Meter is optional; recording still works without Web Audio metering
     }
   }
 
   private stopInputMeter(): void {
+    this.meterGen += 1;
     if (this.meterRafId) {
       cancelAnimationFrame(this.meterRafId);
       this.meterRafId = 0;
     }
+    if (this.meterWorklet) {
+      this.meterWorklet.port.onmessage = null;
+      try {
+        this.meterWorklet.disconnect();
+      } catch {
+        // ignore
+      }
+      this.meterWorklet.port.close();
+      this.meterWorklet = null;
+    }
+    try {
+      this.meterSink?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.meterSink = null;
+    try {
+      this.meterSplitter?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.meterSplitter = null;
+    for (const analyser of this.fallbackAnalysers) {
+      try {
+        analyser.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    this.fallbackAnalysers = [];
     try {
       this.meterSource?.disconnect();
     } catch {
       // ignore
     }
     this.meterSource = null;
-    this.analyser = null;
     if (this.meterCtx) {
       void this.meterCtx.close().catch(() => undefined);
       this.meterCtx = null;
     }
+    this.pendingPeak = 0;
+    this.pendingRms = 0;
+    this.hasPendingSample = false;
+    this.lastDisplayPeak = 0;
+    this.lastDisplayRms = 0;
+    this.clipHoldUntilMs = 0;
     this.onLevelChange?.(0);
+    this.onMeterChange?.({ level: 0, peak: 0, clipped: false });
   }
 
   startRecording(): void {
@@ -248,6 +487,13 @@ class AudioRecorderManager {
       this.stopResolver = null;
       this.mediaRecorder = null;
 
+      const peakAmplitude = Number(
+        Math.min(2, this.recordingTakePeak).toFixed(3)
+      );
+      const clipped = this.recordingTakePeak >= CLIP_PEAK_THRESHOLD;
+      this.trackingTakePeak = false;
+      this.recordingTakePeak = 0;
+
       if (blob.size === 0) {
         resolve?.(null);
       } else {
@@ -256,10 +502,14 @@ class AudioRecorderManager {
           mimeType: finalMime,
           durationSec,
           latencyCompensationSec,
+          peakAmplitude,
+          clipped,
         });
       }
     };
 
+    this.recordingTakePeak = 0;
+    this.trackingTakePeak = true;
     this.startedAtMs = performance.now();
     recorder.start(100); // 100ms timeslice ensures smooth flush on stop
   }
@@ -274,6 +524,7 @@ class AudioRecorderManager {
     const result = await new Promise<RecordedAudioTake | null>((resolve) => {
       this.stopResolver = resolve;
       try {
+        this.meterWorklet?.port.postMessage("flush");
         recorder.stop();
       } catch {
         this.stopResolver = null;
@@ -296,6 +547,8 @@ class AudioRecorderManager {
     }
     this.mediaRecorder = null;
     this.chunks = [];
+    this.trackingTakePeak = false;
+    this.recordingTakePeak = 0;
     this.releaseStream();
   }
 
