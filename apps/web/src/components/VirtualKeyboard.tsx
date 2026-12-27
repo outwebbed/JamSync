@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useRef, type PointerEvent } from "react";
 import { Keyboard, Piano, X } from "lucide-react";
 import { KEYBOARD_MAP, synthManager } from "../audio/synth";
 import { useLocalStore } from "../store/useLocalStore";
@@ -6,6 +7,74 @@ export function VirtualKeyboard() {
   const activeMidiNotes = useLocalStore((s) => s.activeMidiNotes);
   const midiDeviceName = useLocalStore((s) => s.midiDeviceName);
   const setShowSynthKeyboard = useLocalStore((s) => s.setShowSynthKeyboard);
+  const activePointersRef = useRef<Map<number, string>>(new Map());
+
+  const releasePointer = useCallback((pointerId: number) => {
+    const active = activePointersRef.current;
+    const note = active.get(pointerId);
+    if (!note) return;
+    active.delete(pointerId);
+
+    // Keep note sustaining if another touch/pointer is still holding the same key.
+    for (const remainingNote of active.values()) {
+      if (remainingNote === note) return;
+    }
+    synthManager.noteOff(note);
+  }, []);
+
+  const releaseAllPointers = useCallback(() => {
+    const active = activePointersRef.current;
+    if (active.size === 0) return;
+    const notesToRelease = new Set(active.values());
+    active.clear();
+    for (const note of notesToRelease) {
+      synthManager.noteOff(note);
+    }
+  }, []);
+
+  const pressPointer = useCallback(
+    (e: PointerEvent<HTMLButtonElement>, note: string) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.stopPropagation();
+      const active = activePointersRef.current;
+      if (active.has(e.pointerId)) {
+        releasePointer(e.pointerId);
+      }
+      let alreadyHeld = false;
+      for (const heldNote of active.values()) {
+        if (heldNote === note) {
+          alreadyHeld = true;
+          break;
+        }
+      }
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic or already-ended pointers can reject capture; release handlers still fire.
+      }
+      active.set(e.pointerId, note);
+      if (!alreadyHeld) {
+        void synthManager.noteOn(note, 0.85);
+      }
+    },
+    [releasePointer]
+  );
+
+  // Release all held touch/pointer entries on blur, tab hide, or unmount so no
+  // stale pointer ID can later suppress noteOff() after returning to the app.
+  useEffect(() => {
+    const onBlur = () => releaseAllPointers();
+    const onVisibilityChange = () => {
+      if (document.hidden) releaseAllPointers();
+    };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      releaseAllPointers();
+    };
+  }, [releaseAllPointers]);
 
   const whiteKeys = KEYBOARD_MAP.filter((k) => !k.isSharp);
   const blackKeyPositions: Record<string, number> = {
@@ -47,7 +116,10 @@ export function VirtualKeyboard() {
         </div>
 
         {/* Piano Keyboard */}
-        <div className="relative h-28 select-none touch-none">
+        <div
+          onContextMenu={(e) => e.preventDefault()}
+          className="relative h-28 select-none touch-none"
+        >
           {/* White keys */}
           <div className="grid grid-cols-8 h-full gap-1">
             {whiteKeys.map((spec) => {
@@ -56,12 +128,20 @@ export function VirtualKeyboard() {
                 <button
                   key={spec.note}
                   type="button"
-                  onPointerDown={(e) => {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    void synthManager.noteOn(spec.note, 0.85);
+                  data-note={spec.note}
+                  onPointerDown={(e) => pressPointer(e, spec.note)}
+                  onPointerUp={(e) => {
+                    e.stopPropagation();
+                    releasePointer(e.pointerId);
                   }}
-                  onPointerUp={() => synthManager.noteOff(spec.note)}
-                  onPointerCancel={() => synthManager.noteOff(spec.note)}
+                  onPointerCancel={(e) => {
+                    e.stopPropagation();
+                    releasePointer(e.pointerId);
+                  }}
+                  onLostPointerCapture={(e) => {
+                    releasePointer(e.pointerId);
+                  }}
+                  onContextMenu={(e) => e.preventDefault()}
                   className={`relative rounded-b-lg border flex flex-col items-center justify-end pb-2 transition cursor-pointer ${
                     active
                       ? "bg-violet-300 border-violet-400 text-zinc-950 translate-y-0.5"
@@ -86,17 +166,21 @@ export function VirtualKeyboard() {
               <button
                 key={spec.note}
                 type="button"
+                data-note={spec.note}
                 style={{ left: `${leftPct}%` }}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  void synthManager.noteOn(spec.note, 0.85);
-                }}
+                onPointerDown={(e) => pressPointer(e, spec.note)}
                 onPointerUp={(e) => {
                   e.stopPropagation();
-                  synthManager.noteOff(spec.note);
+                  releasePointer(e.pointerId);
                 }}
-                onPointerCancel={() => synthManager.noteOff(spec.note)}
+                onPointerCancel={(e) => {
+                  e.stopPropagation();
+                  releasePointer(e.pointerId);
+                }}
+                onLostPointerCapture={(e) => {
+                  releasePointer(e.pointerId);
+                }}
+                onContextMenu={(e) => e.preventDefault()}
                 className={`absolute top-0 -translate-x-1/2 w-[8.5%] h-[62%] z-10 rounded-b-md border flex flex-col items-center justify-end pb-1.5 transition cursor-pointer ${
                   active
                     ? "bg-violet-500 border-violet-300 text-white"
