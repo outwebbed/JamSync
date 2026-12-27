@@ -10,6 +10,7 @@ import {
   Check,
   Circle,
   Copy,
+  Download,
   Keyboard,
   Lock,
   LockOpen,
@@ -37,6 +38,7 @@ interface TransportBarProps {
   onStop: () => void;
   onToggleRecord?: () => void;
   canRecord?: boolean;
+  onOpenAudioExport?: () => void;
 }
 
 function describeStatus(s: SyncStatus): { label: string; color: string } {
@@ -71,6 +73,7 @@ export function TransportBar({
   onStop,
   onToggleRecord,
   canRecord = false,
+  onOpenAudioExport,
 }: TransportBarProps) {
   const isPrivateRoom = roomKey.length > 0;
   const isPlaying = useLocalStore((s) => s.isPlaying);
@@ -431,6 +434,22 @@ export function TransportBar({
           <Keyboard className="h-3.5 w-3.5" />
           <span>Synth</span>
         </button>
+
+        {onOpenAudioExport && (
+          <button
+            type="button"
+            data-testid="audio-export-btn"
+            onClick={onOpenAudioExport}
+            onKeyDown={(e) => {
+              if (e.code === "Space") e.stopPropagation();
+            }}
+            title="Export Master Mix or all Track & Subtrack Stems as WAV or MP3"
+            className="h-9 px-2.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Export</span>
+          </button>
+        )}
       </div>
 
       <VersionDialog dialogRef={versionDialogRef} />

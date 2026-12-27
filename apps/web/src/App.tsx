@@ -18,6 +18,7 @@ import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
 import { encodeWavMono, measurePcmPeak } from "./audio/wav";
 import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
+import { AudioExportDialog } from "./components/AudioExportDialog";
 import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
 import { ParentTrack } from "./components/ParentTrack";
@@ -127,6 +128,7 @@ export default function App() {
   const activeRecordingSessionRef = useRef<number | null>(null);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
+  const audioExportDialogRef = useRef<HTMLDialogElement | null>(null);
   const pendingSavesBySubtrackRef = useRef<Record<string, number>>({});
   const subtracksRef = useRef(subtracks);
   subtracksRef.current = subtracks;
@@ -919,6 +921,17 @@ export default function App() {
         onStop={handleStop}
         onToggleRecord={handleToggleRecord}
         canRecord={Boolean(armedSubtrack)}
+        onOpenAudioExport={() => audioExportDialogRef.current?.showModal()}
+      />
+
+      <AudioExportDialog
+        dialogRef={audioExportDialogRef}
+        roomId={roomId}
+        userId={userId}
+        meta={meta}
+        tracks={tracks}
+        subtracks={subtracks}
+        clips={clips}
       />
 
       {joined && (
