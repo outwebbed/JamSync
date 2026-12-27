@@ -10,6 +10,7 @@ import {
   Check,
   Circle,
   Copy,
+  FileArchive,
   Keyboard,
   Lock,
   LockOpen,
@@ -37,6 +38,7 @@ interface TransportBarProps {
   onStop: () => void;
   onToggleRecord?: () => void;
   canRecord?: boolean;
+  onOpenProjectTransfer?: () => void;
 }
 
 function describeStatus(s: SyncStatus): { label: string; color: string } {
@@ -71,6 +73,7 @@ export function TransportBar({
   onStop,
   onToggleRecord,
   canRecord = false,
+  onOpenProjectTransfer,
 }: TransportBarProps) {
   const isPrivateRoom = roomKey.length > 0;
   const isPlaying = useLocalStore((s) => s.isPlaying);
@@ -431,6 +434,22 @@ export function TransportBar({
           <Keyboard className="h-3.5 w-3.5" />
           <span>Synth</span>
         </button>
+
+        {onOpenProjectTransfer && (
+          <button
+            type="button"
+            data-testid="project-transfer-btn"
+            onClick={onOpenProjectTransfer}
+            onKeyDown={(e) => {
+              if (e.code === "Space") e.stopPropagation();
+            }}
+            title="Export or import a portable .jamsync project backup"
+            className="h-9 px-2.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+          >
+            <FileArchive className="h-3.5 w-3.5" />
+            <span>Project</span>
+          </button>
+        )}
       </div>
 
       <VersionDialog dialogRef={versionDialogRef} />

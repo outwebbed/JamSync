@@ -22,11 +22,16 @@ import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
 import { ParentTrack } from "./components/ParentTrack";
 import { PresenceOverlay } from "./components/PresenceOverlay";
+import {
+  ProjectTransferDialog,
+  type ImportOwnershipMode,
+} from "./components/ProjectTransferDialog";
 import { TimelineGrid } from "./components/TimelineGrid";
 import { TransportBar } from "./components/TransportBar";
 import { VirtualKeyboard } from "./components/VirtualKeyboard";
 import { useLocalStore } from "./store/useLocalStore";
 import { normalizeExistingRoomId, recordLocalRoom } from "./sync/roomHistory";
+import type { ParsedProjectBundle } from "./sync/projectArchive";
 import { useSession } from "./sync/useSession";
 
 function createId(prefix: string): string {
@@ -83,6 +88,7 @@ export default function App() {
     renameClip,
     moveClip,
     deleteClip,
+    importProject,
     updateAwareness,
   } = useSession({
     roomId,
@@ -127,6 +133,7 @@ export default function App() {
   const activeRecordingSessionRef = useRef<number | null>(null);
   const activeRecordingTypeRef = useRef<"audio" | "midi" | null>(null);
   const autoArmedRef = useRef(false);
+  const projectDialogRef = useRef<HTMLDialogElement | null>(null);
   const pendingSavesBySubtrackRef = useRef<Record<string, number>>({});
   const subtracksRef = useRef(subtracks);
   subtracksRef.current = subtracks;
@@ -496,6 +503,31 @@ export default function App() {
       );
     },
     [activeRoomKey, setClipAudioUrl, setStatusMessage]
+  );
+
+  const handleImportBundle = useCallback(
+    async (options: {
+      bundle: ParsedProjectBundle;
+      ownershipMode: ImportOwnershipMode;
+      applyTempoAndLoop: boolean;
+    }) => {
+      const result = await importProject(options);
+      for (const item of result.uploadedAudioClips) {
+        shareViaServer(item.clipId, item.blob);
+      }
+      setStatusMessage(
+        `Imported ${result.importedClips} clip${result.importedClips === 1 ? "" : "s"}${
+          result.importedAudio > 0
+            ? ` and ${result.importedAudio} verified audio take${result.importedAudio === 1 ? "" : "s"}`
+            : ""
+        } from "${options.bundle.manifest.sourceRoomId}".`
+      );
+      return {
+        importedClips: result.importedClips,
+        importedAudio: result.importedAudio,
+      };
+    },
+    [importProject, setStatusMessage, shareViaServer]
   );
 
   const finishAudioRecording = useCallback(
@@ -919,6 +951,17 @@ export default function App() {
         onStop={handleStop}
         onToggleRecord={handleToggleRecord}
         canRecord={Boolean(armedSubtrack)}
+        onOpenProjectTransfer={() => projectDialogRef.current?.showModal()}
+      />
+
+      <ProjectTransferDialog
+        dialogRef={projectDialogRef}
+        roomId={roomId}
+        meta={meta}
+        tracks={tracks}
+        subtracks={subtracks}
+        clips={clips}
+        onImportBundle={handleImportBundle}
       />
 
       {joined && (

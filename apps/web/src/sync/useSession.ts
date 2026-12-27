@@ -13,6 +13,7 @@ import { audioEngine } from "../audio/engine";
 import { clipAudio } from "../audio/clipAudio";
 import { requestPersistentStorage } from "../audio/blobStore";
 import { HAS_SERVER, resolveAudioUrl } from "../config";
+import type { ParsedProjectBundle } from "./projectArchive";
 import { JamSyncYjsClient, type SyncStatus } from "./yjsClient";
 
 interface UseSessionOptions {
@@ -484,6 +485,180 @@ export function useSession({
     clientRef.current?.updateAwareness(patch);
   }, []);
 
+  const importProject = useCallback(
+    async ({
+      bundle,
+      ownershipMode,
+      applyTempoAndLoop,
+    }: {
+      bundle: ParsedProjectBundle;
+      ownershipMode: "claim" | "preserve";
+      applyTempoAndLoop: boolean;
+    }): Promise<{
+      importedClips: number;
+      importedAudio: number;
+      uploadedAudioClips: Array<{ clipId: string; blob: Blob }>;
+    }> => {
+      const client = clientRef.current;
+      if (!client) {
+        return { importedClips: 0, importedAudio: 0, uploadedAudioClips: [] };
+      }
+
+      // 1. Hydrate OPFS before committing clips to Yjs so playback and peer
+      //    `want(hash)` serving work immediately without a "fetching..." flash.
+      let importedAudio = 0;
+      for (const blob of bundle.audioBlobs.values()) {
+        await clipAudio.addLocal(blob);
+        importedAudio += 1;
+      }
+
+      const uploadedAudioClips: Array<{ clipId: string; blob: Blob }> = [];
+      let importedClips = 0;
+
+      // 2. Commit remapped tracks, subtracks, and clips in one atomic Yjs transaction.
+      client.doc.transact(() => {
+        const { manifest } = bundle;
+        if (applyTempoAndLoop) {
+          const safeBpm = clampBpm(manifest.meta.bpm);
+          client.metaMap.set("bpm", safeBpm);
+          client.metaMap.set("loopBars", manifest.meta.loopBars);
+          audioEngine.setBpm(safeBpm);
+          audioEngine.setLoopBars(manifest.meta.loopBars);
+        }
+
+        const sourceTrackById = new Map(
+          manifest.tracks.map((t) => [t.id, t])
+        );
+        const subtrackIdMap = new Map<string, string>();
+        const ownerByNewSubtrackId = new Map<string, string>();
+        const existingOrder = client.trackOrder.toArray();
+
+        if (ownershipMode === "claim") {
+          let myTrack = client.tracksMap.get(userId);
+          if (!myTrack) {
+            myTrack = {
+              id: userId,
+              name: userName || "Musician",
+              color: userColor,
+              volume: 0.9,
+              muted: false,
+              solo: false,
+              isExpanded: true,
+              subtrackIds: [],
+            };
+          }
+          const addedSubIds: string[] = [];
+
+          for (const srcSub of manifest.subtracks) {
+            const newSubId = createId("sub");
+            const srcTrack = sourceTrackById.get(srcSub.parentId);
+            const prefixNeeded =
+              manifest.tracks.length > 1 &&
+              srcTrack &&
+              srcTrack.name.trim().toLowerCase() !==
+                myTrack.name.trim().toLowerCase();
+            const rawName = prefixNeeded
+              ? `${srcTrack.name} · ${srcSub.name}`
+              : srcSub.name;
+            const newSub: Subtrack = {
+              id: newSubId,
+              parentId: userId,
+              name: rawName.slice(0, 32),
+              type: srcSub.type,
+              clipIds: [],
+            };
+            client.subtracksMap.set(newSubId, newSub);
+            subtrackIdMap.set(srcSub.id, newSubId);
+            ownerByNewSubtrackId.set(newSubId, userId);
+            addedSubIds.push(newSubId);
+          }
+
+          if (addedSubIds.length > 0) {
+            client.tracksMap.set(userId, {
+              ...myTrack,
+              isExpanded: true,
+              subtrackIds: [...myTrack.subtrackIds, ...addedSubIds],
+            });
+            if (!existingOrder.includes(userId)) {
+              client.trackOrder.push([userId]);
+            }
+          }
+        } else {
+          const trackIdMap = new Map<string, string>();
+          for (const srcTrack of manifest.tracks) {
+            const newTrackId = createId("imported");
+            trackIdMap.set(srcTrack.id, newTrackId);
+            const newSubIds: string[] = [];
+
+            for (const srcSub of manifest.subtracks.filter(
+              (s) => s.parentId === srcTrack.id
+            )) {
+              const newSubId = createId("sub");
+              client.subtracksMap.set(newSubId, {
+                id: newSubId,
+                parentId: newTrackId,
+                name: srcSub.name.slice(0, 32),
+                type: srcSub.type,
+                clipIds: [],
+              });
+              subtrackIdMap.set(srcSub.id, newSubId);
+              ownerByNewSubtrackId.set(newSubId, newTrackId);
+              newSubIds.push(newSubId);
+            }
+
+            if (newSubIds.length === 0) continue;
+            client.tracksMap.set(newTrackId, {
+              ...srcTrack,
+              id: newTrackId,
+              isExpanded: true,
+              subtrackIds: newSubIds,
+            });
+            client.trackOrder.push([newTrackId]);
+          }
+        }
+
+        for (const srcClip of manifest.clips) {
+          const mappedSubId = subtrackIdMap.get(srcClip.subtrackId);
+          if (!mappedSubId) continue;
+          const mappedOwnerId = ownerByNewSubtrackId.get(mappedSubId);
+          if (!mappedOwnerId) continue;
+          const sub = client.subtracksMap.get(mappedSubId);
+          if (!sub) continue;
+
+          const newClipId = createId("clip");
+          const { audioUrl: _stripUrl, ...cleanClip } = srcClip;
+          const newClip: Clip = {
+            ...cleanClip,
+            id: newClipId,
+            subtrackId: mappedSubId,
+            ownerId: mappedOwnerId,
+            createdAt: Date.now(),
+          };
+          client.clipsMap.set(newClipId, newClip);
+          client.subtracksMap.set(mappedSubId, {
+            ...sub,
+            clipIds: [...sub.clipIds, newClipId],
+          });
+          importedClips += 1;
+
+          if (
+            newClip.type === "audio" &&
+            newClip.audioHash &&
+            newClip.ownerId === userId
+          ) {
+            const blob = bundle.audioBlobs.get(newClip.audioHash);
+            if (blob) {
+              uploadedAudioClips.push({ clipId: newClipId, blob });
+            }
+          }
+        }
+      });
+
+      return { importedClips, importedAudio, uploadedAudioClips };
+    },
+    [userColor, userId, userName]
+  );
+
   return {
     syncStatus,
     meta,
@@ -504,6 +679,7 @@ export function useSession({
     renameClip,
     moveClip,
     deleteClip,
+    importProject,
     updateAwareness,
   };
 }
