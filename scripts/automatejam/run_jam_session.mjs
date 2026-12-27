@@ -54,20 +54,41 @@ class CDPClient {
     this.id = 0;
     this.pending = new Map();
     this.events = new Map();
+    this.requestUrls = new Map();
+    this.wsUrls = new Map();
     this.telemetry = {
       exceptions: [],
       consoleErrors: [],
       consoleWarnings: [],
       networkFailures: [],
+      httpErrors: [],
+      webSocketEvents: [],
     };
+  }
+
+  rejectAllPending(reason) {
+    if (this.pending.size === 0) return;
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    for (const { reject } of this.pending.values()) {
+      reject(err);
+    }
+    this.pending.clear();
   }
 
   async connect() {
     this.ws = new WebSocket(this.wsUrl);
     await new Promise((resolve, reject) => {
       this.ws.onopen = resolve;
-      this.ws.onerror = reject;
+      this.ws.onerror = () => reject(new Error(`${this.name} CDP WebSocket failed to connect`));
     });
+    this.ws.onclose = (ev) => {
+      this.rejectAllPending(
+        `${this.name} CDP connection closed (code=${ev.code}${ev.reason ? `, reason=${ev.reason}` : ""})`
+      );
+    };
+    this.ws.onerror = () => {
+      this.rejectAllPending(`${this.name} CDP connection error`);
+    };
     this.ws.onmessage = (ev) => {
       const msg = JSON.parse(ev.data);
       if (msg.id && this.pending.has(msg.id)) {
@@ -93,11 +114,55 @@ class CDPClient {
             .join(" ");
           if (type === "error") this.telemetry.consoleErrors.push(text);
           else if (type === "warning") this.telemetry.consoleWarnings.push(text);
+        } else if (msg.method === "Network.requestWillBeSent") {
+          const reqId = msg.params?.requestId;
+          const reqUrl = msg.params?.request?.url;
+          if (reqId && reqUrl) this.requestUrls.set(reqId, reqUrl);
+        } else if (msg.method === "Network.responseReceived") {
+          const reqId = msg.params?.requestId;
+          const resp = msg.params?.response;
+          if (resp && resp.status >= 400) {
+            this.telemetry.httpErrors.push({
+              requestId: reqId ?? null,
+              url: resp.url ?? (reqId ? this.requestUrls.get(reqId) ?? null : null),
+              status: resp.status,
+              statusText: resp.statusText ?? "",
+              type: msg.params?.type,
+            });
+          }
+        } else if (msg.method === "Network.loadingFinished") {
+          if (msg.params?.requestId) this.requestUrls.delete(msg.params.requestId);
         } else if (msg.method === "Network.loadingFailed") {
+          const reqId = msg.params?.requestId;
+          const url = reqId ? this.requestUrls.get(reqId) ?? null : null;
+          if (reqId) this.requestUrls.delete(reqId);
           this.telemetry.networkFailures.push({
+            requestId: reqId ?? null,
+            url,
             type: msg.params?.type,
             errorText: msg.params?.errorText,
             canceled: msg.params?.canceled,
+          });
+        } else if (msg.method === "Network.webSocketCreated") {
+          const reqId = msg.params?.requestId;
+          const wsUrl = msg.params?.url;
+          if (reqId && wsUrl) this.wsUrls.set(reqId, wsUrl);
+        } else if (msg.method === "Network.webSocketFrameError") {
+          const reqId = msg.params?.requestId;
+          this.telemetry.webSocketEvents.push({
+            type: "frameError",
+            requestId: reqId ?? null,
+            url: reqId ? this.wsUrls.get(reqId) ?? null : null,
+            errorMessage: msg.params?.errorMessage ?? "",
+          });
+        } else if (msg.method === "Network.webSocketClosed") {
+          const reqId = msg.params?.requestId;
+          const url = reqId ? this.wsUrls.get(reqId) ?? null : null;
+          if (reqId) this.wsUrls.delete(reqId);
+          this.telemetry.webSocketEvents.push({
+            type: "closed",
+            requestId: reqId ?? null,
+            url,
           });
         }
         const handlers = this.events.get(msg.method);
@@ -110,10 +175,18 @@ class CDPClient {
   }
 
   send(method, params = {}) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`${this.name} CDP socket is not open`));
+    }
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -134,6 +207,7 @@ class CDPClient {
   }
 
   close() {
+    this.rejectAllPending(`${this.name} CDP client closed`);
     try { this.ws?.close(); } catch {}
   }
 }
@@ -581,7 +655,17 @@ async function setupUser(client, displayName, colorHex) {
     if ((await client.eval(`document.querySelectorAll('[data-testid="subtrack-lane"]').length`)) >= 2) break;
     await sleep(250);
   }
+  // Ensure Continuous recording mode regardless of persisted profile preferences.
+  await setRecordMode(client, "continuous");
   console.log(`[${displayName}] Joined room ${OPTS.room}`);
+}
+
+async function setRecordMode(client, mode) {
+  await client.eval(`(() => {
+    const btn = document.querySelector('[data-testid="mode-${mode}"]');
+    if (btn && !btn.disabled) btn.click();
+  })()`);
+  await sleep(150);
 }
 
 async function setRoomBpmAndLoop(client, bpm, loopBars) {
@@ -727,8 +811,12 @@ async function recordMidiSecondHalf(client, label, subtrackName, notes) {
   const prevIds = await getClipIds(client);
   await client.eval(`window.__jamsyncEngine.seekToBeat(${seekBeat})`);
   await clickPlay(client);
-  await client.eval(`new Promise((resolve) => {
+  await client.eval(`new Promise((resolve, reject) => {
+    const t0 = performance.now();
     const tick = () => {
+      if (performance.now() - t0 > 15000) {
+        return reject(new Error("Timed out waiting for playhead to reach mid-loop punch-in window"));
+      }
       const b = window.__jamsyncEngine.getCurrentBeat();
       if (b >= ${seekBeat + 0.8} && b < ${HALF_BEATS - 1.0}) return resolve(b);
       setTimeout(tick, 15);
