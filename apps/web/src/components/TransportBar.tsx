@@ -23,6 +23,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { audioEngine } from "../audio/engine";
+import { readPref, writePref } from "../prefs";
 import {
   isCompositeWidgetTarget,
   isEditableEventTarget,
@@ -110,10 +111,21 @@ export function TransportBar({
   const [barBeatDisplay, setBarBeatDisplay] = useState("1.1");
   const [copiedLink, setCopiedLink] = useState(false);
   const [armedLeft, setArmedLeft] = useState(0);
+  const [userShortcutsEnabled, setUserShortcutsEnabled] = useState(
+    () => readPref("jamsync_keyboard_shortcuts") !== "off"
+  );
   const versionDialogRef = useRef<HTMLDialogElement>(null);
   const helpDialogRef = useRef<HTMLDialogElement>(null);
   const recordBusy =
     recordStarting || isRecording || countInBeat !== null || armedStartBeat !== null;
+
+  const handleToggleShortcutsEnabled = () => {
+    setUserShortcutsEnabled((prev) => {
+      const next = !prev;
+      writePref("jamsync_keyboard_shortcuts", next ? "on" : "off");
+      return next;
+    });
+  };
 
   // Armed countdown: whole beats left until the bar line recording starts on.
   useEffect(() => {
@@ -150,7 +162,7 @@ export function TransportBar({
   // they never trigger QWERTY synth notes; bubble phase for unshifted Space so
   // focused buttons that call stopPropagation() still activate cleanly).
   useEffect(() => {
-    if (!shortcutsEnabled) return;
+    if (!shortcutsEnabled || !userShortcutsEnabled) return;
 
     const onCaptureKeyDown = (e: KeyboardEvent) => {
       if (isEditableEventTarget(e.target)) return;
@@ -162,7 +174,6 @@ export function TransportBar({
         ctrlKey: e.ctrlKey,
         metaKey: e.metaKey,
         altKey: e.altKey,
-        repeat: e.repeat,
         inCompositeWidget: isCompositeWidgetTarget(e.target),
       });
       if (!action) return;
@@ -173,6 +184,7 @@ export function TransportBar({
         if (openDialog && openDialog !== helpDialog) return;
         e.preventDefault();
         e.stopPropagation();
+        if (e.repeat) return;
         if (helpDialog?.open) {
           helpDialog.close();
         } else {
@@ -188,69 +200,77 @@ export function TransportBar({
         case "stop":
           e.preventDefault();
           e.stopPropagation();
-          onStop();
+          if (!e.repeat) onStop();
           break;
         case "toggle-record":
           if (!onToggleRecord || (!canRecord && !recordBusy)) return;
           e.preventDefault();
           e.stopPropagation();
-          onToggleRecord();
+          if (!e.repeat) onToggleRecord();
           break;
         case "toggle-record-mode":
           if (recordBusy) return;
           e.preventDefault();
           e.stopPropagation();
-          setRecordMode(recordMode === "continuous" ? "countin" : "continuous");
+          if (!e.repeat) {
+            setRecordMode(recordMode === "continuous" ? "countin" : "continuous");
+          }
           break;
         case "toggle-metronome": {
           e.preventDefault();
           e.stopPropagation();
-          const next = !metronomeEnabled;
-          setMetronomeEnabled(next);
-          audioEngine.setMetronomeEnabled(next);
+          if (!e.repeat) {
+            const next = !metronomeEnabled;
+            setMetronomeEnabled(next);
+            audioEngine.setMetronomeEnabled(next);
+          }
           break;
         }
         case "toggle-synth":
           e.preventDefault();
           e.stopPropagation();
-          setShowSynthKeyboard(!showSynthKeyboard);
+          if (!e.repeat) setShowSynthKeyboard(!showSynthKeyboard);
           break;
         case "toggle-snap":
           e.preventDefault();
           e.stopPropagation();
-          setSnapBeats(snapBeats === 0.5 ? 1 : 0.5);
+          if (!e.repeat) setSnapBeats(snapBeats === 0.5 ? 1 : 0.5);
           break;
         case "cycle-loop-bars": {
           if (recordBusy) return;
           e.preventDefault();
           e.stopPropagation();
-          const idx = ALLOWED_LOOP_BARS.indexOf(
-            loopBars as (typeof ALLOWED_LOOP_BARS)[number]
-          );
-          const nextBars =
-            ALLOWED_LOOP_BARS[(idx + 1) % ALLOWED_LOOP_BARS.length] ?? 4;
-          onChangeLoopBars(nextBars);
+          if (!e.repeat) {
+            const idx = ALLOWED_LOOP_BARS.indexOf(
+              loopBars as (typeof ALLOWED_LOOP_BARS)[number]
+            );
+            const nextBars =
+              ALLOWED_LOOP_BARS[(idx + 1) % ALLOWED_LOOP_BARS.length] ?? 4;
+            onChangeLoopBars(nextBars);
+          }
           break;
         }
         case "cycle-partner-mute":
           e.preventDefault();
           e.stopPropagation();
-          setPartnerMuteMode(
-            nextPartnerMuteMode(partnerMuteMode),
-            partnerClipIds
-          );
+          if (!e.repeat) {
+            setPartnerMuteMode(
+              nextPartnerMuteMode(partnerMuteMode),
+              partnerClipIds
+            );
+          }
           break;
         case "open-project-transfer":
           if (!onOpenProjectTransfer) return;
           e.preventDefault();
           e.stopPropagation();
-          onOpenProjectTransfer();
+          if (!e.repeat) onOpenProjectTransfer();
           break;
         case "open-audio-export":
           if (!onOpenAudioExport) return;
           e.preventDefault();
           e.stopPropagation();
-          onOpenAudioExport();
+          if (!e.repeat) onOpenAudioExport();
           break;
       }
     };
@@ -261,15 +281,16 @@ export function TransportBar({
         e.shiftKey ||
         e.ctrlKey ||
         e.metaKey ||
-        e.altKey ||
-        e.repeat
+        e.altKey
       ) {
         return;
       }
       if (isEditableEventTarget(e.target)) return;
       if (document.querySelector("dialog[open]")) return;
       e.preventDefault();
-      onTogglePlay();
+      if (!e.repeat) {
+        onTogglePlay();
+      }
     };
 
     window.addEventListener("keydown", onCaptureKeyDown, true);
@@ -300,6 +321,7 @@ export function TransportBar({
     shortcutsEnabled,
     showSynthKeyboard,
     snapBeats,
+    userShortcutsEnabled,
   ]);
 
   const handleToggleMetronome = () => {
@@ -645,7 +667,11 @@ export function TransportBar({
       </div>
 
       <VersionDialog dialogRef={versionDialogRef} />
-      <HelpDialog dialogRef={helpDialogRef} />
+      <HelpDialog
+        dialogRef={helpDialogRef}
+        shortcutsEnabled={userShortcutsEnabled}
+        onToggleShortcutsEnabled={handleToggleShortcutsEnabled}
+      />
     </header>
   );
 }

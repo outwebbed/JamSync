@@ -80,21 +80,22 @@ export function matchCaptureShortcut(e: {
   ctrlKey: boolean;
   metaKey: boolean;
   altKey: boolean;
-  repeat?: boolean;
   inCompositeWidget?: boolean;
 }): ShortcutActionId | null {
-  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return null;
+  if (e.ctrlKey || e.metaKey || e.altKey) return null;
 
   if (e.key === "?") {
     return "toggle-help";
   }
 
+  const lowerKey = e.key.toLowerCase();
+
   if (!e.shiftKey) {
-    if (e.code === "KeyR" || (!e.code && e.key.toLowerCase() === "r")) {
+    if (lowerKey === "r") {
       return "toggle-record";
     }
     if (
-      (e.code === "Home" || (!e.code && e.key === "Home")) &&
+      (e.key === "Home" || e.code === "Home") &&
       !e.inCompositeWidget
     ) {
       return "stop";
@@ -102,19 +103,18 @@ export function matchCaptureShortcut(e: {
     return null;
   }
 
-  // Shift-modified shortcuts (CapsLock-proof via `e.code`, with `e.key` fallback for synthetic events)
-  const code = e.code;
-  const lowerKey = e.key.toLowerCase();
-
-  if (code === "Space" || (!code && e.key === " ")) return "stop";
-  if (code === "KeyR" || (!code && lowerKey === "r")) return "toggle-record-mode";
-  if (code === "KeyM" || (!code && lowerKey === "m")) return "toggle-metronome";
-  if (code === "KeyK" || (!code && lowerKey === "k")) return "toggle-synth";
-  if (code === "KeyG" || (!code && lowerKey === "g")) return "toggle-snap";
-  if (code === "KeyL" || (!code && lowerKey === "l")) return "cycle-loop-bars";
-  if (code === "KeyP" || (!code && lowerKey === "p")) return "cycle-partner-mute";
-  if (code === "KeyB" || (!code && lowerKey === "b")) return "open-project-transfer";
-  if (code === "KeyE" || (!code && lowerKey === "e")) return "open-audio-export";
+  // Shift-modified shortcuts follow the active keyboard layout (`e.key.toLowerCase()`)
+  // so non-QWERTY layouts (Workman, Dvorak, Colemak, AZERTY) match the labeled keys
+  // and stay Caps Lock-safe via `e.shiftKey`.
+  if (e.code === "Space" || e.key === " ") return "stop";
+  if (lowerKey === "r") return "toggle-record-mode";
+  if (lowerKey === "m") return "toggle-metronome";
+  if (lowerKey === "k") return "toggle-synth";
+  if (lowerKey === "g") return "toggle-snap";
+  if (lowerKey === "l") return "cycle-loop-bars";
+  if (lowerKey === "p") return "cycle-partner-mute";
+  if (lowerKey === "b") return "open-project-transfer";
+  if (lowerKey === "e") return "open-audio-export";
 
   return null;
 }
