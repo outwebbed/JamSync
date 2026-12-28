@@ -3,6 +3,7 @@ import {
   useSyncExternalStore,
   useRef,
   useState,
+  type MouseEvent,
   type PointerEvent,
   type RefObject,
 } from "react";
@@ -236,8 +237,10 @@ export function ClipBlock({
     clip.name ?? (clip.type === "midi" ? "MIDI Take" : "Audio Take");
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(clipDisplayName);
+  const [menuOpen, setMenuOpen] = useState(false);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const cancelRenameRef = useRef(false);
+  const lastDragMovedRef = useRef(false);
 
   useEffect(() => {
     if (!editingName) setDraftName(clipDisplayName);
@@ -252,6 +255,7 @@ export function ClipBlock({
 
   const startRename = () => {
     if (!isOwner || !onRename) return;
+    setMenuOpen(false);
     cancelRenameRef.current = false;
     setDraftName(clipDisplayName);
     setEditingName(true);
@@ -283,7 +287,17 @@ export function ClipBlock({
     initialStartBeat: number;
     laneWidth: number;
     lastPreview: number;
+    moved: boolean;
   } | null>(null);
+
+  const canQuantizeClip =
+    clip.type === "midi" &&
+    (clip.midiNotes?.length ?? 0) > 0 &&
+    Boolean(onQuantize);
+  const hasActionsMenu =
+    isOwner &&
+    !editingName &&
+    Boolean(canQuantizeClip || onRename || onToggleMute || onDelete);
 
   const totalBeats = totalLoopBeats(loopBars);
   const widthPct = Math.min(
@@ -315,12 +329,14 @@ export function ClipBlock({
     if (laneRect.width <= 0) return;
 
     e.currentTarget.setPointerCapture(e.pointerId);
+    lastDragMovedRef.current = false;
     dragOriginRef.current = {
       pointerId: e.pointerId,
       startClientX: e.clientX,
       initialStartBeat: clip.startBeat,
       laneWidth: laneRect.width,
       lastPreview: clip.startBeat,
+      moved: false,
     };
     setLocalDragStartBeat(clip.startBeat);
     onDragPreview?.(clip.id, clip.startBeat);
@@ -331,6 +347,9 @@ export function ClipBlock({
     if (!origin || origin.pointerId !== e.pointerId) return;
 
     const dx = e.clientX - origin.startClientX;
+    if (Math.abs(dx) > 4) {
+      origin.moved = true;
+    }
     const deltaBeats = (dx / origin.laneWidth) * totalBeats;
     const candidate = clampClipStartBeat(
       origin.initialStartBeat + deltaBeats,
@@ -340,6 +359,7 @@ export function ClipBlock({
     );
 
     if (candidate !== origin.lastPreview) {
+      origin.moved = true;
       origin.lastPreview = candidate;
       setLocalDragStartBeat(candidate);
       onDragPreview?.(clip.id, candidate);
@@ -351,6 +371,7 @@ export function ClipBlock({
     if (!origin || origin.pointerId !== e.pointerId) return;
 
     dragOriginRef.current = null;
+    lastDragMovedRef.current = origin.moved;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -363,6 +384,13 @@ export function ClipBlock({
     if (commit && finalBeat !== clip.startBeat) {
       onCommitMove?.(clip.id, finalBeat);
     }
+  };
+
+  const handleDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
+    if (!hasActionsMenu || lastDragMovedRef.current) return;
+    if ((e.target as HTMLElement).closest("button, input")) return;
+    e.stopPropagation();
+    setMenuOpen(true);
   };
 
   return (
@@ -390,6 +418,14 @@ export function ClipBlock({
         onPointerMove={handlePointerMove}
         onPointerUp={(e) => finishDrag(e, true)}
         onPointerCancel={(e) => finishDrag(e, false)}
+        onDoubleClick={handleDoubleClick}
+        title={
+          hasActionsMenu
+            ? canQuantizeClip
+              ? "Drag to move · Double-click for clip settings & quantize"
+              : "Drag to move · Double-click for clip settings"
+            : undefined
+        }
         data-clip-id={clip.id}
         data-start-beat={clip.startBeat}
         data-duration-beats={clip.durationBeats}
@@ -429,18 +465,7 @@ export function ClipBlock({
           <div
             style={{ backgroundColor: `${color}38` }}
             className={`${clip.muted ? "h-full" : "h-5"} px-1.5 ${
-              isOwner &&
-              !editingName &&
-              Boolean(
-                (clip.type === "midi" &&
-                  (clip.midiNotes?.length ?? 0) > 0 &&
-                  onQuantize) ||
-                  onRename ||
-                  onToggleMute ||
-                  onDelete
-              )
-                ? "pr-6"
-                : ""
+              hasActionsMenu ? "pr-6" : ""
             } flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100`}
           >
             <span className="inline-flex items-center gap-1 min-w-0 flex-1">
@@ -582,40 +607,29 @@ export function ClipBlock({
         </div>
 
         {/* Always-reachable owner clip menu trigger rendered outside the clipped header */}
-        {isOwner &&
-          !editingName &&
-          Boolean(
-            (clip.type === "midi" &&
-              (clip.midiNotes?.length ?? 0) > 0 &&
-              onQuantize) ||
-              onRename ||
-              onToggleMute ||
-              onDelete
-          ) && (
-            <QuantizePopover
-              clipId={clip.id}
-              clipName={clipDisplayName}
-              noteCount={clip.midiNotes?.length ?? 0}
-              canQuantize={
-                clip.type === "midi" &&
-                (clip.midiNotes?.length ?? 0) > 0 &&
-                Boolean(onQuantize)
-              }
-              activeGrid={clip.quantizeGrid}
-              activeSwing={clip.quantizeSwing ?? 0}
-              muted={Boolean(clip.muted)}
-              compact={Boolean(clip.muted)}
-              anchorLeft={displayLeftPct < 3 && widthPct < 6}
-              onQuantize={onQuantize}
-              onRename={onRename ? startRename : undefined}
-              onToggleMute={
-                onToggleMute
-                  ? () => onToggleMute(clip.id, !clip.muted)
-                  : undefined
-              }
-              onDelete={onDelete ? () => onDelete(clip.id) : undefined}
-            />
-          )}
+        {hasActionsMenu && (
+          <QuantizePopover
+            clipId={clip.id}
+            clipName={clipDisplayName}
+            noteCount={clip.midiNotes?.length ?? 0}
+            canQuantize={canQuantizeClip}
+            activeGrid={clip.quantizeGrid}
+            activeSwing={clip.quantizeSwing ?? 0}
+            muted={Boolean(clip.muted)}
+            compact={Boolean(clip.muted)}
+            anchorLeft={displayLeftPct < 3 && widthPct < 6}
+            open={menuOpen}
+            onOpenChange={setMenuOpen}
+            onQuantize={onQuantize}
+            onRename={onRename ? startRename : undefined}
+            onToggleMute={
+              onToggleMute
+                ? () => onToggleMute(clip.id, !clip.muted)
+                : undefined
+            }
+            onDelete={onDelete ? () => onDelete(clip.id) : undefined}
+          />
+        )}
       </div>
     </>
   );
