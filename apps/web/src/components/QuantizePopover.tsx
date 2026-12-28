@@ -33,6 +33,8 @@ interface QuantizePopoverProps {
   muted?: boolean;
   compact?: boolean;
   anchorLeft?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onQuantize?: (
     clipId: string,
     grid: MidiQuantizeGrid | null,
@@ -74,12 +76,27 @@ export function QuantizePopover({
   muted = false,
   compact = false,
   anchorLeft = false,
+  open: controlledOpen,
+  onOpenChange,
   onQuantize,
   onRename,
   onToggleMute,
   onDelete,
 }: QuantizePopoverProps) {
-  const [open, setOpen] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const isControlled = controlledOpen !== undefined;
+  const open = isControlled ? controlledOpen : uncontrolledOpen;
+  const setOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(open) : next;
+      if (!isControlled) {
+        setUncontrolledOpen(resolved);
+      }
+      onOpenChange?.(resolved);
+    },
+    [isControlled, onOpenChange, open]
+  );
+
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -93,12 +110,15 @@ export function QuantizePopover({
 
   const showQuantize = canQuantize && Boolean(onQuantize);
 
-  const closePopover = useCallback((restoreFocus: boolean) => {
-    setOpen(false);
-    if (restoreFocus) {
-      triggerRef.current?.focus();
-    }
-  }, []);
+  const closePopover = useCallback(
+    (restoreFocus: boolean) => {
+      setOpen(false);
+      if (restoreFocus) {
+        triggerRef.current?.focus();
+      }
+    },
+    [setOpen]
+  );
 
   const updateCoords = useCallback(() => {
     const btn = triggerRef.current;
@@ -212,7 +232,7 @@ export function QuantizePopover({
       document.removeEventListener("keydown", onKeyDown);
       popoverEl?.removeEventListener("keydown", onDialogNativeKeyDown);
     };
-  }, [open, coords, updateCoords, closePopover]);
+  }, [open, coords, updateCoords, closePopover, setOpen]);
 
   const isQuantized = showQuantize && Boolean(activeGrid);
   const hasActions = Boolean(onRename || onToggleMute || onDelete);
