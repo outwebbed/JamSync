@@ -240,7 +240,7 @@ class SynthManager {
     this.noteTokens.clear();
     this.startedTokens.clear();
     this.releasedBeforeStart.clear();
-    externalBridge.allNotesOff();
+    externalBridge.releaseAllLiveNotes();
     this.synth?.releaseAll(Tone.now());
     useLocalStore.getState().clearActiveMidiNotes();
   }

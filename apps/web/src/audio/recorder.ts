@@ -140,6 +140,7 @@ class AudioRecorderManager {
   private leases = new Set<object>();
   private opening: Promise<MediaStream> | null = null;
   private openConfigKey = "";
+  private openGen = 0;
   private legacyRelease: (() => void) | null = null;
   private continuousActive = false;
   private calibrating = false;
@@ -257,8 +258,18 @@ class AudioRecorderManager {
     if (this.opening && this.openConfigKey === desiredConfigKey) {
       return this.opening;
     }
-    if (this.stream && this.leases.size <= 1) {
-      this.closeStream();
+    if (
+      (this.stream && this.stream.active) ||
+      this.opening
+    ) {
+      if (this.leases.size > 1) {
+        throw new Error(
+          "Audio input is currently in use; stop active recording or metering before switching input settings."
+        );
+      }
+      if (this.stream) {
+        this.closeStream();
+      }
     }
     if (
       typeof navigator === "undefined" ||
@@ -277,6 +288,7 @@ class AudioRecorderManager {
       ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
     });
 
+    const gen = ++this.openGen;
     this.openConfigKey = desiredConfigKey;
     const requestStream = async (): Promise<MediaStream> => {
       try {
@@ -292,7 +304,9 @@ class AudioRecorderManager {
           (name === "OverconstrainedError" || name === "NotFoundError")
         ) {
           externalBridge.setAudioInputDeviceId("");
-          this.openConfigKey = `|${stereo ? "2" : "1"}`;
+          if (this.openGen === gen) {
+            this.openConfigKey = `|${stereo ? "2" : "1"}`;
+          }
           return await navigator.mediaDevices.getUserMedia({
             audio: buildConstraints(""),
           });
@@ -301,16 +315,25 @@ class AudioRecorderManager {
       }
     };
 
-    this.opening = requestStream()
+    const openingPromise = requestStream()
       .then((stream) => {
+        if (this.openGen !== gen || this.leases.size === 0) {
+          for (const track of stream.getTracks()) {
+            track.stop();
+          }
+          throw new Error("Audio input request was superseded or cancelled.");
+        }
         this.stream = stream;
         this.startInputMeter(stream);
         return stream;
       })
       .finally(() => {
-        this.opening = null;
+        if (this.opening === openingPromise) {
+          this.opening = null;
+        }
       });
-    return this.opening;
+    this.opening = openingPromise;
+    return openingPromise;
   }
 
   private recordMeterSample(peak: number, rms: number): void {
@@ -639,6 +662,7 @@ class AudioRecorderManager {
   }
 
   private closeStream(): void {
+    this.openGen += 1;
     this.stopInputMeter();
     this.openConfigKey = "";
     if (this.stream) {

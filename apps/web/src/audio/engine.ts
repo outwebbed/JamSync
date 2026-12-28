@@ -232,6 +232,26 @@ class AudioEngine {
     }
 
     this.mutedClipIds = nextMuted;
+    this.cancelMutedExternalClipNotes();
+  }
+
+  private cancelMutedExternalClipNotes(): void {
+    const mutedOwners = this.getEffectivelyMutedOwners();
+    externalBridge.cancelClipNotesForPredicate((clipId) => {
+      if (this.mutedClipIds.has(clipId)) return true;
+      let ownerId =
+        this.scheduledClips.get(clipId)?.ownerId ??
+        this.latestClips.get(clipId)?.ownerId;
+      if (!ownerId) {
+        for (const r of this.retiringClips) {
+          if (r.entry.clipId === clipId) {
+            ownerId = r.entry.ownerId;
+            break;
+          }
+        }
+      }
+      return Boolean(ownerId && mutedOwners.has(ownerId));
+    });
   }
 
   private ensureMasterBus(): Tone.Limiter {
@@ -653,6 +673,7 @@ class AudioEngine {
         channel.volume.value = Tone.gainToDb(Math.min(1.25, item.volume));
       }
     }
+    this.cancelMutedExternalClipNotes();
   }
 
   /**
@@ -975,6 +996,7 @@ class AudioEngine {
 
         if (routedExternally) {
           externalBridge.scheduleClipNote(
+            clip.id,
             value.midi.note,
             velocity,
             time,
@@ -1053,6 +1075,7 @@ class AudioEngine {
   }
 
   private disposeClipResources(entry: ScheduledClipEntry): void {
+    externalBridge.cancelClipNotes(entry.clipId);
     if (entry.transportEventId !== undefined) {
       Tone.getTransport().clear(entry.transportEventId);
       entry.transportEventId = undefined;

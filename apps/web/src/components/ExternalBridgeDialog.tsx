@@ -26,6 +26,7 @@ import {
   MAX_MIDI_CHANNEL,
   MIN_MIDI_CHANNEL,
   externalBridge,
+  type LoopbackGuardMode,
   type MidiClipRouteScope,
 } from "../audio/midiBridge";
 import {
@@ -64,6 +65,30 @@ const CLIP_SCOPE_OPTIONS: Array<{
   },
 ];
 
+const LOOPBACK_GUARD_OPTIONS: Array<{
+  mode: LoopbackGuardMode;
+  label: string;
+  title: string;
+}> = [
+  {
+    mode: "auto",
+    label: "Auto (virtual)",
+    title:
+      "Auto-exclude same-named inputs only for known virtual loopback drivers (loopMIDI, IAC Driver, LoopBe), keeping physical duplex keyboards active",
+  },
+  {
+    mode: "always",
+    label: "Same name",
+    title:
+      "Exclude any MIDI input sharing the selected output port's name (useful for custom-named virtual ports)",
+  },
+  {
+    mode: "off",
+    label: "Off",
+    title: "Never auto-exclude MIDI inputs",
+  },
+];
+
 export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
   const bridge = useSyncExternalStore(
     externalBridge.subscribe,
@@ -88,15 +113,20 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
     () => Math.round(getReportedLatencySec() * 1000) + getLatencyOffsetMs()
   );
   const testLeaseRef = useRef<(() => void) | null>(null);
+  const meterRequestIdRef = useRef(0);
+  const isMountedRef = useRef(true);
   const testNoteBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
 
   const stopTestMeter = useCallback(() => {
+    meterRequestIdRef.current += 1;
     testLeaseRef.current?.();
     testLeaseRef.current = null;
-    setTestingInput(false);
-    setActiveChannels(null);
+    if (isMountedRef.current) {
+      setTestingInput(false);
+      setActiveChannels(null);
+    }
   }, []);
 
   const refreshAudioDevices = useCallback(async (requestPermission = false) => {
@@ -125,6 +155,7 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
   // Keep Safari light-dismiss fallback + sync devices whenever the modal opens,
   // and always release any active test input stream when the dialog closes.
   useEffect(() => {
+    isMountedRef.current = true;
     const dialog = dialogRef.current;
     if (!dialog) return;
 
@@ -174,6 +205,7 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
     }
 
     return () => {
+      isMountedRef.current = false;
       dialog.removeEventListener("close", onClose);
       observer.disconnect();
       cleanupLightDismiss?.();
@@ -209,21 +241,35 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
   const startTestMeter = useCallback(async () => {
     setAudioDeviceError(null);
     stopTestMeter();
+    const requestId = ++meterRequestIdRef.current;
     try {
       const lease = await audioRecorder.leaseStream();
+      if (
+        !isMountedRef.current ||
+        meterRequestIdRef.current !== requestId ||
+        !dialogRef.current?.open
+      ) {
+        lease.release();
+        return;
+      }
       testLeaseRef.current = lease.release;
       setTestingInput(true);
       setActiveChannels(audioRecorder.getActiveChannelCount());
       // Permission is now granted, so device labels can be populated cleanly.
       const list = await audioRecorder.listAudioInputDevices();
-      setAudioDevices(list);
+      if (isMountedRef.current && meterRequestIdRef.current === requestId) {
+        setAudioDevices(list);
+      }
     } catch (err) {
+      if (!isMountedRef.current || meterRequestIdRef.current !== requestId) {
+        return;
+      }
       setAudioDeviceError(
         err instanceof Error ? err.message : "Could not open selected audio input."
       );
       stopTestMeter();
     }
-  }, [stopTestMeter]);
+  }, [dialogRef, stopTestMeter]);
 
   const handleAudioInputChange = async (deviceId: string) => {
     externalBridge.setAudioInputDeviceId(deviceId);
@@ -498,19 +544,54 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
                   </button>
                 </div>
 
-                {/* Loopback Feedback Guard notice */}
-                {bridge.excludedLoopbackInputNames.length > 0 && (
-                  <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-200 flex items-center gap-2">
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
-                    <span>
-                      Echo guard active: auto-excluded matching MIDI input{" "}
-                      <span className="font-mono">
-                        {bridge.excludedLoopbackInputNames.join(", ")}
-                      </span>{" "}
-                      to prevent feedback loops.
+                {/* Loopback Feedback Guard control & notice */}
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-zinc-300">
+                      MIDI Loopback Echo Guard
                     </span>
+                    <div
+                      role="group"
+                      aria-label="MIDI loopback echo guard mode"
+                      className="inline-flex items-center gap-1"
+                    >
+                      {LOOPBACK_GUARD_OPTIONS.map((opt) => {
+                        const active = bridge.loopbackGuardMode === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            data-testid={`bridge-loopback-guard-${opt.mode}`}
+                            aria-pressed={active}
+                            title={opt.title}
+                            onClick={() =>
+                              externalBridge.setLoopbackGuardMode(opt.mode)
+                            }
+                            className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition cursor-pointer ${
+                              active
+                                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                                : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                )}
+                  {bridge.excludedLoopbackInputNames.length > 0 && (
+                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-200 flex items-center gap-2">
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                      <span>
+                        Echo guard active: auto-excluded matching MIDI input{" "}
+                        <span className="font-mono">
+                          {bridge.excludedLoopbackInputNames.join(", ")}
+                        </span>{" "}
+                        to prevent feedback loops.
+                      </span>
+                    </div>
+                  )}
+                </div>
 
                 {/* MIDI Test & Panic */}
                 <div className="flex flex-wrap items-center gap-2 pt-1">

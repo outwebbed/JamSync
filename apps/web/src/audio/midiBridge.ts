@@ -3,6 +3,7 @@ import { readPref, writePref } from "../prefs";
 import { noteNameToMidiNumber } from "./keyboardLayout";
 
 export type MidiClipRouteScope = "off" | "mine" | "all";
+export type LoopbackGuardMode = "auto" | "always" | "off";
 
 export interface MidiOutputPortInfo {
   id: string;
@@ -21,6 +22,7 @@ export interface ExternalBridgeSnapshot {
   midiChannel: number; // 1..16
   clipRouteScope: MidiClipRouteScope;
   muteLocalSynth: boolean;
+  loopbackGuardMode: LoopbackGuardMode;
   excludedLoopbackInputNames: string[];
   audioInputDeviceId: string;
   stereoCapture: boolean;
@@ -32,9 +34,13 @@ const PREF_MIDI_OUTPUT_NAME = "jamsync_bridge_midi_output_name";
 const PREF_MIDI_CHANNEL = "jamsync_bridge_midi_channel";
 const PREF_CLIP_ROUTE_SCOPE = "jamsync_bridge_clip_route_scope";
 const PREF_MUTE_LOCAL_SYNTH = "jamsync_bridge_mute_local_synth";
+const PREF_LOOPBACK_GUARD = "jamsync_bridge_loopback_guard";
 const PREF_AUDIO_INPUT_ID = "jamsync_bridge_audio_input_id";
 const PREF_STEREO_CAPTURE = "jamsync_bridge_stereo_capture";
 const PREF_EXTRA_LATENCY_MS = "jamsync_bridge_extra_latency_ms";
+
+const VIRTUAL_LOOPBACK_PORT_RE =
+  /\b(loopmidi|iac(?:\s+driver|\s+bus)?|loopbe\d*|virtual\s+midi|midi\s+yoke|midi\s+through|virmidi|copperlan|rtp\s*midi|springbeats)\b/i;
 
 export const MIN_MIDI_CHANNEL = 1;
 export const MAX_MIDI_CHANNEL = 16;
@@ -53,6 +59,32 @@ export function clampBridgeExtraLatencyMs(ms: number): number {
 export function parseClipRouteScope(raw: string | null | undefined): MidiClipRouteScope {
   if (raw === "off" || raw === "mine" || raw === "all") return raw;
   return "mine";
+}
+
+export function parseLoopbackGuardMode(
+  raw: string | null | undefined
+): LoopbackGuardMode {
+  if (raw === "auto" || raw === "always" || raw === "off") return raw;
+  return "auto";
+}
+
+export function isVirtualLoopbackPortName(
+  name: string | null | undefined,
+  manufacturer?: string | null
+): boolean {
+  const combined = `${name ?? ""} ${manufacturer ?? ""}`.trim();
+  return combined.length > 0 && VIRTUAL_LOOPBACK_PORT_RE.test(combined);
+}
+
+interface ScheduledClipNoteRecord {
+  clipId: string;
+  midi: number;
+  ch: number;
+  output: MIDIOutput;
+  started: boolean;
+  cancelled: boolean;
+  onTimer: ReturnType<typeof setTimeout> | null;
+  offTimer: ReturnType<typeof setTimeout> | null;
 }
 
 function normalizePortName(name: string | null | undefined): string {
@@ -78,12 +110,15 @@ class ExternalBridgeManager {
   private midiChannel: number;
   private clipRouteScope: MidiClipRouteScope;
   private muteLocalSynth: boolean;
+  private loopbackGuardMode: LoopbackGuardMode;
   private audioInputDeviceId: string;
   private stereoCapture: boolean;
   private extraLatencyOffsetMs: number;
 
   /** Tracks currently sounding live MIDI notes (`midiNum -> channel 0..15`) for clean note-off. */
   private activeLiveNotes = new Map<number, number>();
+  /** Tracks pending/sounding external clip notes grouped by `clipId` for per-clip mute/solo cancellation. */
+  private clipNotes = new Map<string, Set<ScheduledClipNoteRecord>>();
   /** Tracks active test-note timeout & pitch so rapid clicks cleanly replace it. */
   private testNoteTimer: ReturnType<typeof setTimeout> | null = null;
   private testNotePitch: string | null = null;
@@ -98,6 +133,7 @@ class ExternalBridgeManager {
     this.midiChannel = clampMidiChannel(Number(readPref(PREF_MIDI_CHANNEL) ?? 1));
     this.clipRouteScope = parseClipRouteScope(readPref(PREF_CLIP_ROUTE_SCOPE));
     this.muteLocalSynth = readPref(PREF_MUTE_LOCAL_SYNTH) !== "false";
+    this.loopbackGuardMode = parseLoopbackGuardMode(readPref(PREF_LOOPBACK_GUARD));
     this.audioInputDeviceId = readPref(PREF_AUDIO_INPUT_ID) ?? "";
     this.stereoCapture = readPref(PREF_STEREO_CAPTURE) !== "false";
     this.extraLatencyOffsetMs = clampBridgeExtraLatencyMs(
@@ -210,14 +246,13 @@ class ExternalBridgeManager {
 
   private recomputeExcludedLoopbackInputs(): void {
     const activeOut = this.getActiveMidiOutput();
-    const outName = normalizePortName(activeOut?.name);
-    if (!activeOut || !outName || !this.midiAccess) {
+    if (!activeOut || !this.midiAccess) {
       this.excludedLoopbackInputNames = [];
       return;
     }
     const excluded: string[] = [];
     this.midiAccess.inputs.forEach((input) => {
-      if (normalizePortName(input.name) === outName && input.name) {
+      if (this.isLoopbackInput(input) && input.name) {
         excluded.push(input.name);
       }
     });
@@ -225,16 +260,30 @@ class ExternalBridgeManager {
   }
 
   /**
-   * Returns true if `input` is the loopback half of the currently selected
-   * virtual MIDI Output (e.g. `loopMIDI Port 1` or `IAC Driver Bus 1`), so
-   * `synthManager` skips binding it and prevents infinite MIDI feedback storms.
+   * Returns true if `input` should be excluded as a loopback half of the
+   * selected MIDI Output so `synthManager` prevents MIDI feedback storms.
+   *
+   * - `"auto"` (default): only auto-excludes same-named ports recognized as
+   *   virtual loopback drivers (`loopMIDI`, `IAC Driver`, `LoopBe`, etc.),
+   *   preserving duplex physical MIDI keyboards/interfaces.
+   * - `"always"`: excludes any input sharing the selected output's name
+   *   (useful for custom-named virtual ports).
+   * - `"off"`: never excludes MIDI inputs.
    */
-  isLoopbackInput(input: Pick<MIDIInput, "name">): boolean {
+  isLoopbackInput(
+    input: Pick<MIDIInput, "name"> & { manufacturer?: string | null }
+  ): boolean {
+    if (this.loopbackGuardMode === "off") return false;
     const activeOut = this.getActiveMidiOutput();
     if (!activeOut) return false;
     const outName = normalizePortName(activeOut.name);
     const inName = normalizePortName(input.name);
-    return Boolean(outName && inName && outName === inName);
+    if (!outName || !inName || outName !== inName) return false;
+    if (this.loopbackGuardMode === "always") return true;
+    return (
+      isVirtualLoopbackPortName(activeOut.name, activeOut.manufacturer) ||
+      isVirtualLoopbackPortName(input.name, input.manufacturer)
+    );
   }
 
   getActiveMidiOutput(): MIDIOutput | null {
@@ -318,6 +367,15 @@ class ExternalBridgeManager {
     this.emit();
   }
 
+  setLoopbackGuardMode(mode: LoopbackGuardMode): void {
+    if (this.loopbackGuardMode === mode) return;
+    this.loopbackGuardMode = mode;
+    writePref(PREF_LOOPBACK_GUARD, mode);
+    this.recomputeExcludedLoopbackInputs();
+    this.emit();
+    this.emitMidiPortsChanged();
+  }
+
   setAudioInputDeviceId(deviceId: string): void {
     if (this.audioInputDeviceId === deviceId) return;
     this.audioInputDeviceId = deviceId;
@@ -357,6 +415,53 @@ class ExternalBridgeManager {
     }
   }
 
+  private hasOtherSoundingNote(
+    ch: number,
+    midi: number,
+    ignoreRecord?: ScheduledClipNoteRecord
+  ): boolean {
+    if (this.activeLiveNotes.get(midi) === ch) return true;
+    for (const set of this.clipNotes.values()) {
+      for (const rec of set) {
+        if (rec !== ignoreRecord && rec.started && rec.ch === ch && rec.midi === midi) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private removeClipRecord(record: ScheduledClipNoteRecord): void {
+    const set = this.clipNotes.get(record.clipId);
+    if (!set) return;
+    set.delete(record);
+    if (set.size === 0) {
+      this.clipNotes.delete(record.clipId);
+    }
+  }
+
+  private finishClipNote(record: ScheduledClipNoteRecord): void {
+    if (record.onTimer !== null) {
+      clearTimeout(record.onTimer);
+      record.onTimer = null;
+    }
+    if (record.offTimer !== null) {
+      clearTimeout(record.offTimer);
+      record.offTimer = null;
+    }
+    const wasStarted = record.started;
+    record.started = false;
+    record.cancelled = true;
+    this.removeClipRecord(record);
+    if (wasStarted && !this.hasOtherSoundingNote(record.ch, record.midi, record)) {
+      try {
+        record.output.send([0x80 | record.ch, record.midi, 0]);
+      } catch {
+        // ignore disconnected port
+      }
+    }
+  }
+
   /** Send an immediate live Note Off for a note previously sent externally. */
   sendLiveNoteOff(note: string): void {
     const midi = noteNameToMidiNumber(note);
@@ -364,6 +469,7 @@ class ExternalBridgeManager {
     const ch = this.activeLiveNotes.get(midi);
     if (ch === undefined) return;
     this.activeLiveNotes.delete(midi);
+    if (this.hasOtherSoundingNote(ch, midi)) return;
     const output = this.getActiveMidiOutput();
     if (!output) return;
     try {
@@ -374,10 +480,37 @@ class ExternalBridgeManager {
   }
 
   /**
-   * Schedule a recorded MIDI clip note (with Tone.Transport's exact AudioContext
-   * `audioTime` and `durationSec`) onto the Web MIDI output clock.
+   * Release only currently held live keys (and any active test note) without
+   * disturbing ongoing clip playback — safe to call on window blur / tab hide
+   * when switching to REAPER/Keyscape while JamSync keeps looping.
+   */
+  releaseAllLiveNotes(): void {
+    if (this.testNoteTimer !== null) {
+      clearTimeout(this.testNoteTimer);
+      this.testNoteTimer = null;
+    }
+    this.testNotePitch = null;
+    const output = this.getActiveMidiOutput();
+    const held = Array.from(this.activeLiveNotes.entries());
+    this.activeLiveNotes.clear();
+    if (!output) return;
+    for (const [midi, ch] of held) {
+      if (this.hasOtherSoundingNote(ch, midi)) continue;
+      try {
+        output.send([0x80 | ch, midi, 0]);
+      } catch {
+        // ignore disconnected port
+      }
+    }
+  }
+
+  /**
+   * Schedule a recorded MIDI clip note tracked by `clipId`, preserving the
+   * caller's loop-capped `durationSec` and allowing per-clip cancellation when
+   * a track/subtrack is muted, soloed away, or disposed.
    */
   scheduleClipNote(
+    clipId: string,
     note: string,
     velocity: number,
     audioTime: number,
@@ -385,19 +518,76 @@ class ExternalBridgeManager {
   ): boolean {
     const output = this.getActiveMidiOutput();
     if (!output) return false;
+    if (!Number.isFinite(durationSec) || durationSec <= 0) return false;
     const midi = noteNameToMidiNumber(note);
     if (midi === null) return false;
     const ch = this.midiChannel - 1;
     const velByte = Math.min(127, Math.max(1, Math.round(velocity * 127)));
     const delayMs = Math.max(0, (audioTime - Tone.immediate()) * 1000);
-    const sendOnAt = performance.now() + delayMs;
-    const sendOffAt = sendOnAt + Math.max(20, durationSec * 1000);
-    try {
-      output.send([0x90 | ch, midi, velByte], sendOnAt);
-      output.send([0x80 | ch, midi, 0], sendOffAt);
-      return true;
-    } catch {
-      return false;
+    const durationMs = durationSec * 1000;
+
+    const record: ScheduledClipNoteRecord = {
+      clipId,
+      midi,
+      ch,
+      output,
+      started: false,
+      cancelled: false,
+      onTimer: null,
+      offTimer: null,
+    };
+
+    let set = this.clipNotes.get(clipId);
+    if (!set) {
+      set = new Set();
+      this.clipNotes.set(clipId, set);
+    }
+    set.add(record);
+
+    const startNote = () => {
+      if (record.cancelled || this.getActiveMidiOutput() !== record.output) {
+        this.removeClipRecord(record);
+        return;
+      }
+      try {
+        record.output.send([0x90 | record.ch, record.midi, velByte]);
+      } catch {
+        this.removeClipRecord(record);
+        return;
+      }
+      record.started = true;
+      record.offTimer = setTimeout(() => {
+        record.offTimer = null;
+        this.finishClipNote(record);
+      }, durationMs);
+    };
+
+    if (delayMs <= 1) {
+      startNote();
+    } else {
+      record.onTimer = setTimeout(() => {
+        record.onTimer = null;
+        startNote();
+      }, delayMs);
+    }
+    return true;
+  }
+
+  /** Cancel queued and release sounding external MIDI notes belonging to a single clip. */
+  cancelClipNotes(clipId: string): void {
+    const set = this.clipNotes.get(clipId);
+    if (!set) return;
+    for (const record of Array.from(set)) {
+      this.finishClipNote(record);
+    }
+  }
+
+  /** Cancel queued/sounding external MIDI notes for every tracked clip matching `predicate`. */
+  cancelClipNotesForPredicate(predicate: (clipId: string) => boolean): void {
+    for (const clipId of Array.from(this.clipNotes.keys())) {
+      if (predicate(clipId)) {
+        this.cancelClipNotes(clipId);
+      }
     }
   }
 
@@ -424,8 +614,9 @@ class ExternalBridgeManager {
   }
 
   /**
-   * Cancel any queued Web MIDI messages (`output.clear()`) and send explicit
-   * Note Off + CC 123 (All Notes Off) so external VSTs never sustain stuck notes.
+   * Cancel all queued/sounding clip and live MIDI notes (`output.clear()`),
+   * and send explicit Note Off + CC 64 + CC 123 (All Notes Off) so external
+   * VSTs never sustain stuck notes on Stop/Pause/Panic.
    */
   allNotesOff(): void {
     if (this.testNoteTimer !== null) {
@@ -433,6 +624,9 @@ class ExternalBridgeManager {
       this.testNoteTimer = null;
     }
     this.testNotePitch = null;
+    for (const clipId of Array.from(this.clipNotes.keys())) {
+      this.cancelClipNotes(clipId);
+    }
     const output = this.getActiveMidiOutput();
     if (output) {
       try {
@@ -481,6 +675,7 @@ class ExternalBridgeManager {
       midiChannel: this.midiChannel,
       clipRouteScope: this.clipRouteScope,
       muteLocalSynth: this.muteLocalSynth,
+      loopbackGuardMode: this.loopbackGuardMode,
       excludedLoopbackInputNames: [...this.excludedLoopbackInputNames],
       audioInputDeviceId: this.audioInputDeviceId,
       stereoCapture: this.stereoCapture,
