@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { BEATS_PER_BAR, type Clip, type Subtrack } from "@jamsync/shared";
+import {
+  BEATS_PER_BAR,
+  type Clip,
+  type MidiQuantizeGrid,
+  type Subtrack,
+} from "@jamsync/shared";
 import { CircleDot, Mic, Pencil, Piano, Sparkles, Trash2 } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 import { ClipBlock, type RemoteDragInfo } from "./ClipBlock";
@@ -19,6 +24,11 @@ interface SubtrackLaneProps {
   onDeleteSubtrack?: (subtrackId: string) => void;
   onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
   onCommitMoveClip?: (clipId: string, newStartBeat: number) => void;
+  onQuantizeClip?: (
+    clipId: string,
+    grid: MidiQuantizeGrid | null,
+    swingPct?: number
+  ) => void;
   onRenameClip?: (clipId: string, name: string) => void;
   onDeleteClip?: (clipId: string) => void;
   onToggleMuteClip?: (clipId: string, muted: boolean) => void;
@@ -39,6 +49,7 @@ export function SubtrackLane({
   onDeleteSubtrack,
   onDragPreview,
   onCommitMoveClip,
+  onQuantizeClip,
   onRenameClip,
   onDeleteClip,
   onToggleMuteClip,
@@ -479,6 +490,7 @@ export function SubtrackLane({
             remoteDrag={remoteDragsByClipId[clip.id] ?? null}
             onDragPreview={onDragPreview}
             onCommitMove={onCommitMoveClip}
+            onQuantize={onQuantizeClip}
             onRename={onRenameClip}
             onDelete={onDeleteClip}
             onToggleMute={onToggleMuteClip}

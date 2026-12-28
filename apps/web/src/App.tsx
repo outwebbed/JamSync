@@ -93,6 +93,7 @@ export default function App() {
     setImportedClipAudioUrl,
     renameClip,
     moveClip,
+    quantizeClip,
     deleteClip,
     importProject,
     updateAwareness,
@@ -1102,6 +1103,7 @@ export default function App() {
               onDeleteSubtrack={handleDeleteSubtrack}
               onDragPreview={handleDragPreview}
               onCommitMoveClip={moveClip}
+              onQuantizeClip={quantizeClip}
               onRenameClip={renameClip}
               onDeleteClip={deleteClip}
               onToggleMuteClip={setClipMuted}
