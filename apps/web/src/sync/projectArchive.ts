@@ -586,27 +586,70 @@ function sanitizeMidiNotes(raw: unknown, maxDuration: number): MidiNote[] {
     if (typeof rec.note !== "string" || !/^[A-G]#?-?\d+$/.test(rec.note)) {
       continue;
     }
-    const timeBeat = Number(rec.timeBeat);
-    const durationBeats = Number(rec.durationBeats);
-    const velocity = Number(rec.velocity);
     if (
-      !Number.isFinite(timeBeat) ||
-      !Number.isFinite(durationBeats) ||
-      timeBeat < 0 ||
-      timeBeat >= maxDuration ||
-      durationBeats <= 0
+      typeof rec.timeBeat !== "number" ||
+      typeof rec.durationBeats !== "number" ||
+      !Number.isFinite(rec.timeBeat) ||
+      !Number.isFinite(rec.durationBeats) ||
+      rec.timeBeat < 0 ||
+      rec.timeBeat >= maxDuration ||
+      rec.durationBeats <= 0
+    ) {
+      continue;
+    }
+    const velocity =
+      typeof rec.velocity === "number" && Number.isFinite(rec.velocity)
+        ? Math.min(1, Math.max(0, rec.velocity))
+        : 0.8;
+    notes.push({
+      note: rec.note,
+      timeBeat: Number(rec.timeBeat.toFixed(4)),
+      durationBeats: Number(Math.min(maxDuration, rec.durationBeats).toFixed(4)),
+      velocity: Number(velocity.toFixed(2)),
+    });
+  }
+  return notes;
+}
+
+/**
+ * Validate an unquantized `originalMidiNotes` snapshot without rewriting valid
+ * recorded values (e.g., soft Web MIDI velocities < 0.05 or wrapped 0.01-beat
+ * durations from `synth.ts`), so Revert original remains lossless across export/import.
+ */
+function sanitizeOriginalMidiNotes(
+  raw: unknown,
+  maxDuration: number
+): MidiNote[] {
+  if (!Array.isArray(raw)) return [];
+  const notes: MidiNote[] = [];
+  for (const item of raw) {
+    if (notes.length >= MAX_MIDI_NOTES_PER_CLIP) break;
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.note !== "string" || !/^[A-G]#?-?\d+$/.test(rec.note)) {
+      continue;
+    }
+    if (
+      typeof rec.timeBeat !== "number" ||
+      typeof rec.durationBeats !== "number" ||
+      typeof rec.velocity !== "number" ||
+      !Number.isFinite(rec.timeBeat) ||
+      !Number.isFinite(rec.durationBeats) ||
+      !Number.isFinite(rec.velocity) ||
+      rec.timeBeat < 0 ||
+      rec.timeBeat >= maxDuration ||
+      rec.durationBeats <= 0 ||
+      rec.durationBeats > maxDuration ||
+      rec.velocity < 0 ||
+      rec.velocity > 1
     ) {
       continue;
     }
     notes.push({
       note: rec.note,
-      timeBeat: Number(timeBeat.toFixed(4)),
-      durationBeats: Number(
-        Math.min(maxDuration, Math.max(0.05, durationBeats)).toFixed(4)
-      ),
-      velocity: Number.isFinite(velocity)
-        ? Number(Math.min(1, Math.max(0.05, velocity)).toFixed(2))
-        : 0.8,
+      timeBeat: rec.timeBeat,
+      durationBeats: rec.durationBeats,
+      velocity: rec.velocity,
     });
   }
   return notes;
@@ -768,14 +811,16 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
       (MIDI_QUANTIZE_GRIDS as readonly string[]).includes(c.quantizeGrid)
         ? (c.quantizeGrid as MidiQuantizeGrid)
         : undefined;
-    const rawSwing = Number(c.quantizeSwing);
-    const quantizeSwing =
-      quantizeGrid && Number.isFinite(rawSwing) && clampQuantizeSwing(rawSwing) > 0
-        ? clampQuantizeSwing(rawSwing)
-        : undefined;
+    const clampedSwing =
+      quantizeGrid &&
+      typeof c.quantizeSwing === "number" &&
+      Number.isFinite(c.quantizeSwing)
+        ? clampQuantizeSwing(c.quantizeSwing)
+        : 0;
+    const quantizeSwing = clampedSwing > 0 ? clampedSwing : undefined;
     const sanitizedOriginals =
       quantizeGrid && Array.isArray(c.originalMidiNotes)
-        ? sanitizeMidiNotes(c.originalMidiNotes, maxGeometryBeats)
+        ? sanitizeOriginalMidiNotes(c.originalMidiNotes, maxGeometryBeats)
         : undefined;
     const originalMidiNotes =
       sanitizedOriginals && sanitizedOriginals.length > 0

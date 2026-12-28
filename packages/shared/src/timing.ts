@@ -87,22 +87,25 @@ export function quantizeMidiNotes(
   const clampedSwing = clampQuantizeSwing(swingPct);
   const swingDelayBeats = (clampedSwing / 100) * (step * 0.5);
   const maxGridSlot = Math.max(0, Math.floor((safeDuration - 0.001) / step));
-  const maxStartBeat = Math.max(0, safeDuration - 0.05);
+  const slotStartBeat = (slot: number) =>
+    slot * step + (slot % 2 === 1 ? swingDelayBeats : 0);
 
   const snapped = notes.map((n) => {
     const rawSlot = Math.max(0, Math.round(n.timeBeat / step));
-    const slot = Math.min(maxGridSlot, rawSlot);
-    const isOffbeat = slot % 2 === 1;
-    const rawStart = slot * step + (isOffbeat ? swingDelayBeats : 0);
-    const timeBeat = Number(
-      Math.min(maxStartBeat, Math.max(0, rawStart)).toFixed(4)
-    );
-    const remaining = Math.max(0.05, safeDuration - timeBeat);
+    let slot = Math.min(maxGridSlot, rawSlot);
+    // Keep onsets on an in-bounds grid/swung point without pulling valid grid
+    // onsets off-grid; if swing pushes an odd slot past the clip end, step back
+    // to the preceding in-bounds grid slot.
+    while (slot > 0 && slotStartBeat(slot) >= safeDuration - 1e-4) {
+      slot -= 1;
+    }
+    const timeBeat = Number(Math.max(0, slotStartBeat(slot)).toFixed(4));
+    const remaining = Math.max(0.01, safeDuration - timeBeat);
     const durationBeats = Number(
-      Math.min(remaining, Math.max(0.05, n.durationBeats)).toFixed(4)
+      Math.min(remaining, Math.max(0.01, n.durationBeats)).toFixed(4)
     );
     const velocity = Number(
-      Math.min(1, Math.max(0.05, n.velocity)).toFixed(2)
+      Math.min(1, Math.max(0.01, n.velocity)).toFixed(2)
     );
     return {
       note: n.note,
@@ -142,7 +145,7 @@ export function quantizeMidiNotes(
     const prev = lastByPitch.get(n.note);
     if (prev && prev.timeBeat + prev.durationBeats > n.timeBeat - 0.02) {
       prev.durationBeats = Number(
-        Math.max(0.05, n.timeBeat - prev.timeBeat - 0.02).toFixed(4)
+        Math.max(0.01, n.timeBeat - prev.timeBeat - 0.02).toFixed(4)
       );
     }
     lastByPitch.set(n.note, n);

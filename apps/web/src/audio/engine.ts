@@ -44,6 +44,11 @@ interface PendingSwap {
   cancel: () => void;
 }
 
+interface RetiringClipEntry {
+  entry: ScheduledClipEntry;
+  timerId: ReturnType<typeof setTimeout>;
+}
+
 export interface MixerState {
   volume: number;
   muted: boolean;
@@ -98,6 +103,7 @@ class AudioEngine {
   private masterLimiter: Tone.Limiter | null = null;
   private trackChannels = new Map<string, Tone.Channel>();
   private scheduledClips = new Map<string, ScheduledClipEntry>();
+  private retiringClips = new Set<RetiringClipEntry>();
   private pendingSwaps = new Map<string, PendingSwap>();
   /** Clips muted mid-pass whose removal waits for the same boundary as their replacement. */
   private deferredMutes = new Map<string, () => void>();
@@ -202,6 +208,16 @@ class AudioEngine {
       for (const [clipId, entry] of this.scheduledClips) {
         if (this.mutedClipIds.has(clipId) !== nextMuted.has(clipId)) {
           entry.muteGain?.gain.rampTo(nextMuted.has(clipId) ? 0 : 1, 0.01, now);
+        }
+      }
+      for (const retiring of this.retiringClips) {
+        const clipId = retiring.entry.clipId;
+        if (this.mutedClipIds.has(clipId) !== nextMuted.has(clipId)) {
+          retiring.entry.muteGain?.gain.rampTo(
+            nextMuted.has(clipId) ? 0 : 1,
+            0.01,
+            now
+          );
         }
       }
     }
@@ -349,18 +365,6 @@ class AudioEngine {
       transport.seconds = 0;
       this.stopActivePlayback();
       this.flushPendingSwapsImmediately();
-    } else if (this.pendingSwaps.size > 0 || this.deferredMutes.size > 0) {
-      // Re-anchor pending boundary swaps/mutes to the new loop length so
-      // shortening the loop never strands a scheduleOnce past loopEnd.
-      for (const [clipId, pending] of Array.from(this.pendingSwaps.entries())) {
-        pending.cancel();
-        this.pendingSwaps.delete(clipId);
-        this.queueClipForNextLoop(pending.clip);
-      }
-      for (const clipId of Array.from(this.deferredMutes.keys())) {
-        this.cancelDeferredMute(clipId);
-        this.deferMute(clipId);
-      }
     }
   }
 
@@ -572,6 +576,7 @@ class AudioEngine {
         }
       }
     }
+    this.disposeRetiringClipsImmediately();
   }
 
   isPlaying(): boolean {
@@ -802,44 +807,36 @@ class AudioEngine {
     return false;
   }
 
-  private scheduleAtLoopBoundary(cb: () => void): () => void {
-    const loopLen = totalLoopBeats(this.loopBars);
-    const swapBeat = Math.max(0, loopLen - 0.125);
-    const currentBeat = this.getCurrentBeat();
-
-    // If the playhead is already inside the pre-wrap lookahead window, a
-    // scheduleOnce at swapBeat would miss this pass and wait a full extra loop.
-    // Tone.Transport emits "loopStart" right before firing beat-0 events, so a
-    // one-shot loopStart listener swaps cleanly on the imminent wrap.
-    if (currentBeat >= swapBeat - 0.02) {
-      let active = true;
-      const off = this.onLoopStart(() => {
-        if (!active) return;
-        active = false;
-        off();
-        cb();
-      });
-      return () => {
-        if (!active) return;
-        active = false;
-        off();
-      };
-    }
-
-    const transport = Tone.getTransport();
-    const id = transport.scheduleOnce(() => {
-      cb();
-    }, beatsToToneTime(swapBeat));
+  /**
+   * Run `cb(boundaryTime)` at the exact loop wrap. Tone.Transport emits
+   * "loopStart" AFTER every tick in the outgoing pass has fired and BEFORE
+   * beat-0 events of the incoming pass are invoked, passing the exact future
+   * AudioContext `boundaryTime` of beat 0.
+   */
+  private scheduleAtLoopBoundary(
+    cb: (boundaryTime: number) => void
+  ): () => void {
+    let active = true;
+    const off = this.onLoopStart((boundaryTime) => {
+      if (!active) return;
+      active = false;
+      off();
+      cb(boundaryTime);
+    });
     return () => {
-      transport.clear(id);
+      if (!active) return;
+      active = false;
+      off();
     };
   }
 
   private deferMute(clipId: string): void {
     if (this.deferredMutes.has(clipId)) return;
-    const cancel = this.scheduleAtLoopBoundary(() => {
+    const cancel = this.scheduleAtLoopBoundary((boundaryTime) => {
       this.deferredMutes.delete(clipId);
-      if (!this.latestClips.has(clipId)) this.disposeScheduledClip(clipId);
+      if (!this.latestClips.has(clipId)) {
+        this.retireScheduledClipAt(clipId, boundaryTime);
+      }
     });
     this.deferredMutes.set(clipId, cancel);
   }
@@ -879,14 +876,16 @@ class AudioEngine {
 
     this.pendingListener?.(clip.id, true);
 
-    const cancel = this.scheduleAtLoopBoundary(() => {
+    const cancel = this.scheduleAtLoopBoundary((boundaryTime) => {
       const currentPending = this.pendingSwaps.get(clip.id);
       this.pendingSwaps.delete(clip.id);
       this.pendingListener?.(clip.id, false);
 
       const latest = this.latestClips.get(clip.id) ?? currentPending?.clip;
       if (latest && this.ensureLoaded(latest)) {
-        this.disposeScheduledClip(clip.id);
+        // Retire the outgoing clip at the actual audio boundary so held notes
+        // and late events finish cleanly while the replacement starts at beat 0.
+        this.retireScheduledClipAt(clip.id, boundaryTime);
         this.scheduleClipNow(latest);
       }
     });
@@ -1031,13 +1030,10 @@ class AudioEngine {
     }
   }
 
-  private disposeScheduledClip(clipId: string): void {
-    const entry = this.scheduledClips.get(clipId);
-    if (!entry) return;
-    this.scheduledClips.delete(clipId);
-
+  private disposeClipResources(entry: ScheduledClipEntry): void {
     if (entry.transportEventId !== undefined) {
       Tone.getTransport().clear(entry.transportEventId);
+      entry.transportEventId = undefined;
     }
     if (entry.player) {
       try {
@@ -1046,6 +1042,7 @@ class AudioEngine {
       } catch {
         // Ignore already-disposed player
       }
+      entry.player = undefined;
     }
     if (entry.part) {
       try {
@@ -1054,6 +1051,7 @@ class AudioEngine {
       } catch {
         // Ignore already-disposed part
       }
+      entry.part = undefined;
     }
     if (entry.synth) {
       try {
@@ -1062,8 +1060,81 @@ class AudioEngine {
       } catch {
         // Ignore already-disposed synth
       }
+      entry.synth = undefined;
     }
     entry.muteGain?.dispose();
+    entry.muteGain = undefined;
+  }
+
+  /**
+   * Unschedule future triggers immediately (so the old take cannot fire on the
+   * new pass) while keeping its active synth/player audible until the exact
+   * AudioContext `boundaryTime`, then disposing nodes after the release tail.
+   */
+  private retireScheduledClipAt(clipId: string, boundaryTime: number): void {
+    const entry = this.scheduledClips.get(clipId);
+    if (!entry) return;
+    this.scheduledClips.delete(clipId);
+
+    if (entry.transportEventId !== undefined) {
+      Tone.getTransport().clear(entry.transportEventId);
+      entry.transportEventId = undefined;
+    }
+    if (entry.part) {
+      try {
+        entry.part.stop();
+        entry.part.dispose();
+      } catch {
+        // Ignore already-disposed part
+      }
+      entry.part = undefined;
+    }
+
+    const now = Tone.now();
+    const stopAt = Math.max(now, boundaryTime);
+    let tailMs = 100;
+
+    if (entry.player) {
+      try {
+        entry.player.stop(stopAt);
+      } catch {
+        // Ignore already-stopped player
+      }
+    }
+    if (entry.synth) {
+      try {
+        entry.synth.releaseAll(stopAt);
+      } catch {
+        // Ignore already-released synth
+      }
+      // PolySynth envelope release is 0.35s; allow release tail before disposal.
+      tailMs = 450;
+    }
+
+    const delayMs = Math.max(0, Math.ceil((stopAt - now) * 1000)) + tailMs;
+    const retiring: RetiringClipEntry = {
+      entry,
+      timerId: setTimeout(() => {
+        this.retiringClips.delete(retiring);
+        this.disposeClipResources(entry);
+      }, delayMs),
+    };
+    this.retiringClips.add(retiring);
+  }
+
+  private disposeRetiringClipsImmediately(): void {
+    for (const retiring of Array.from(this.retiringClips)) {
+      clearTimeout(retiring.timerId);
+      this.retiringClips.delete(retiring);
+      this.disposeClipResources(retiring.entry);
+    }
+  }
+
+  private disposeScheduledClip(clipId: string): void {
+    const entry = this.scheduledClips.get(clipId);
+    if (!entry) return;
+    this.scheduledClips.delete(clipId);
+    this.disposeClipResources(entry);
   }
 
   disposeAll(): void {
@@ -1072,6 +1143,7 @@ class AudioEngine {
     this.bufferLoadPromises.clear();
     this.bufferLoadUrls.clear();
     this.stop();
+    this.disposeRetiringClipsImmediately();
     for (const clipId of Array.from(this.scheduledClips.keys())) {
       this.disposeScheduledClip(clipId);
     }

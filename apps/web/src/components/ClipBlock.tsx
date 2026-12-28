@@ -10,9 +10,6 @@ import {
   AudioWaveform,
   GripVertical,
   Music,
-  Pencil,
-  Trash2,
-  Volume2,
   VolumeX,
 } from "lucide-react";
 import {
@@ -410,7 +407,7 @@ export function ClipBlock({
           borderColor: color,
           backgroundColor: `${color}22`,
         }}
-        className={`group absolute ${clip.muted ? "" : "top-1 bottom-1"} rounded-md border overflow-hidden select-none transition-shadow ${
+        className={`group absolute ${clip.muted ? "" : "top-1 bottom-1"} rounded-md border select-none transition-shadow ${
           isOwner ? "cursor-grab active:cursor-grabbing" : "cursor-default"
         } ${
           isBeingDragged
@@ -418,221 +415,207 @@ export function ClipBlock({
             : clip.muted
               ? `z-30 ${isLocallyMuted ? "opacity-45 grayscale-[35%]" : "opacity-60"}`
               : isLocallyMuted
-                ? "z-10 opacity-45 grayscale-[35%]"
-                : "z-10"
+                ? "z-10 hover:z-20 focus-within:z-20 opacity-45 grayscale-[35%]"
+                : "z-10 hover:z-20 focus-within:z-20"
         } ${
           isPendingNextLoop && !isBeingDragged
             ? "animate-pending-loop border-amber-400"
             : ""
         }`}
       >
-        {/* Top header strip */}
-        <div
-          style={{ backgroundColor: `${color}38` }}
-          className={`${clip.muted ? "h-full" : "h-5"} px-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100`}
-        >
-          <span className="inline-flex items-center gap-1 min-w-0 flex-1">
-            {isOwner && (
-              <GripVertical className="h-2.5 w-2.5 opacity-60 shrink-0" />
-            )}
-            {clip.type === "midi" ? (
-              <Music className="h-2.5 w-2.5 shrink-0" />
-            ) : (
-              <AudioWaveform className="h-2.5 w-2.5 shrink-0" />
-            )}
-            {editingName ? (
-              <input
-                ref={renameInputRef}
-                type="text"
-                maxLength={48}
-                value={draftName}
-                aria-label={`Rename clip ${clipDisplayName}`}
-                data-testid="clip-rename-input"
-                onClick={(e) => e.stopPropagation()}
-                onPointerDown={(e) => e.stopPropagation()}
-                onChange={(e) => setDraftName(e.target.value)}
-                onBlur={commitRename}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    commitRename();
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    cancelRename();
-                  }
-                }}
-                className={`w-full min-w-[60px] rounded bg-zinc-950/90 border border-sky-400/80 px-1 py-0 text-[10px] leading-none font-medium text-zinc-100 focus:outline-none ${
-                  clip.muted ? "h-3" : ""
-                }`}
-              />
-            ) : (
-              <span
-                onPointerDown={(e) => {
-                  if (isOwner && onRename) e.stopPropagation();
-                }}
-                onDoubleClick={(e) => {
-                  e.stopPropagation();
-                  startRename();
-                }}
-                title={
-                  isOwner && onRename
-                    ? `${clipDisplayName} (double-click to rename)`
-                    : clipDisplayName
-                }
-                className={`truncate ${isOwner && onRename ? "cursor-text" : ""}`}
-              >
-                {clipDisplayName}
-              </span>
-            )}
-          </span>
-
-          <div className="flex items-center gap-1 shrink-0">
-            {localDragStartBeat !== null && (
-              <span className="px-1 rounded bg-sky-400 text-zinc-950 font-mono font-bold text-[9px]">
-                → {formatBarBeat(localDragStartBeat)}
-              </span>
-            )}
-            {localDragStartBeat === null && remoteDrag && (
-              <span className="px-1 rounded bg-zinc-950/80 text-zinc-100 font-mono text-[9px]">
-                {remoteDrag.userName} → {formatBarBeat(remoteDrag.previewStartBeat)}
-              </span>
-            )}
-            {audioStatus === "fetching" && (
-              <span className="px-1 rounded bg-zinc-950/80 text-zinc-300 text-[9px] animate-pulse">
-                fetching…
-              </span>
-            )}
-            {isLocallyMuted && (
-              <span
-                title={localMuteTitle}
-                className="inline-flex items-center gap-0.5 px-1 rounded bg-zinc-950/85 text-amber-300 font-semibold text-[9px] uppercase tracking-tight"
-              >
-                <VolumeX className="h-2.5 w-2.5" />
-                <span>Muted</span>
-              </span>
-            )}
-            {isPendingNextLoop && !isBeingDragged && (
-              <span className="px-1 rounded bg-amber-400/90 text-zinc-950 font-bold text-[9px] uppercase tracking-tight">
-                Next loop
-              </span>
-            )}
-            {clip.type === "midi" &&
-              (clip.midiNotes?.length ?? 0) > 0 &&
-              (isOwner && onQuantize ? (
-                <QuantizePopover
-                  clipId={clip.id}
-                  clipName={clipDisplayName}
-                  noteCount={clip.midiNotes?.length ?? 0}
-                  activeGrid={clip.quantizeGrid}
-                  activeSwing={clip.quantizeSwing ?? 0}
-                  compact={Boolean(clip.muted)}
-                  onQuantize={onQuantize}
+        {/* Clipped visual surface (header + waveform/MIDI notes) */}
+        <div className="relative w-full h-full overflow-hidden rounded-[5px]">
+          {/* Top header strip */}
+          <div
+            style={{ backgroundColor: `${color}38` }}
+            className={`${clip.muted ? "h-full" : "h-5"} px-1.5 ${
+              isOwner &&
+              !editingName &&
+              Boolean(
+                (clip.type === "midi" &&
+                  (clip.midiNotes?.length ?? 0) > 0 &&
+                  onQuantize) ||
+                  onRename ||
+                  onToggleMute ||
+                  onDelete
+              )
+                ? "pr-6"
+                : ""
+            } flex items-center justify-between gap-1 text-[10px] font-medium text-zinc-100`}
+          >
+            <span className="inline-flex items-center gap-1 min-w-0 flex-1">
+              {isOwner && (
+                <GripVertical className="h-2.5 w-2.5 opacity-60 shrink-0" />
+              )}
+              {clip.type === "midi" ? (
+                <Music className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <AudioWaveform className="h-2.5 w-2.5 shrink-0" />
+              )}
+              {editingName ? (
+                <input
+                  ref={renameInputRef}
+                  type="text"
+                  maxLength={48}
+                  value={draftName}
+                  aria-label={`Rename clip ${clipDisplayName}`}
+                  data-testid="clip-rename-input"
+                  onClick={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onBlur={commitRename}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitRename();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelRename();
+                    }
+                  }}
+                  className={`w-full min-w-[60px] rounded bg-zinc-950/90 border border-sky-400/80 px-1 py-0 text-[10px] leading-none font-medium text-zinc-100 focus:outline-none ${
+                    clip.muted ? "h-3" : ""
+                  }`}
                 />
               ) : (
-                clip.quantizeGrid && (
-                  <span
-                    title={`Quantized to ${clip.quantizeGrid}${clip.quantizeSwing ? ` · ${clip.quantizeSwing}% swing` : ""}`}
-                    className="px-1 rounded bg-zinc-950/75 border border-sky-400/30 text-sky-300 font-mono text-[9px]"
-                  >
-                    {clip.quantizeGrid}
-                    {clip.quantizeSwing ? ` ~${clip.quantizeSwing}%` : ""}
-                  </span>
-                )
-              ))}
-            {isOwner && onRename && !editingName && (
-              <button
-                type="button"
-                data-testid="clip-rename-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startRename();
-                }}
-                onKeyDown={(e) => {
-                  if (e.code === "Space") e.stopPropagation();
-                }}
-                title={`Rename ${clipDisplayName}`}
-                aria-label={`Rename ${clipDisplayName}`}
-                className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-0.5 rounded hover:bg-black/40 text-zinc-200 transition cursor-pointer"
-              >
-                <Pencil className="h-2.5 w-2.5" />
-              </button>
-            )}
-            {isOwner && onToggleMute && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleMute(clip.id, !clip.muted);
-                }}
-                title={clip.muted ? "Unmute this take" : "Mute this take"}
-                aria-label={clip.muted ? "Unmute take" : "Mute take"}
-                className={`p-0.5 rounded hover:bg-black/40 transition cursor-pointer ${
-                  clip.muted
-                    ? "text-amber-300"
-                    : "opacity-0 group-hover:opacity-100 text-zinc-200"
-                }`}
-              >
-                {clip.muted ? (
+                <span
+                  onPointerDown={(e) => {
+                    if (isOwner && onRename) e.stopPropagation();
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    startRename();
+                  }}
+                  title={
+                    isOwner && onRename
+                      ? `${clipDisplayName} (double-click to rename)`
+                      : clipDisplayName
+                  }
+                  className={`truncate ${isOwner && onRename ? "cursor-text" : ""}`}
+                >
+                  {clipDisplayName}
+                </span>
+              )}
+            </span>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {localDragStartBeat !== null && (
+                <span className="px-1 rounded bg-sky-400 text-zinc-950 font-mono font-bold text-[9px]">
+                  → {formatBarBeat(localDragStartBeat)}
+                </span>
+              )}
+              {localDragStartBeat === null && remoteDrag && (
+                <span className="px-1 rounded bg-zinc-950/80 text-zinc-100 font-mono text-[9px]">
+                  {remoteDrag.userName} → {formatBarBeat(remoteDrag.previewStartBeat)}
+                </span>
+              )}
+              {audioStatus === "fetching" && (
+                <span className="px-1 rounded bg-zinc-950/80 text-zinc-300 text-[9px] animate-pulse">
+                  fetching…
+                </span>
+              )}
+              {isLocallyMuted && (
+                <span
+                  title={localMuteTitle}
+                  className="inline-flex items-center gap-0.5 px-1 rounded bg-zinc-950/85 text-amber-300 font-semibold text-[9px] uppercase tracking-tight"
+                >
                   <VolumeX className="h-2.5 w-2.5" />
-                ) : (
-                  <Volume2 className="h-2.5 w-2.5" />
-                )}
-              </button>
+                  <span>Muted</span>
+                </span>
+              )}
+              {isPendingNextLoop && !isBeingDragged && (
+                <span className="px-1 rounded bg-amber-400/90 text-zinc-950 font-bold text-[9px] uppercase tracking-tight">
+                  Next loop
+                </span>
+              )}
+              {clip.type === "midi" && clip.quantizeGrid && (
+                <span
+                  data-testid="clip-quantize-badge"
+                  title={`Quantized to ${clip.quantizeGrid}${clip.quantizeSwing ? ` · ${clip.quantizeSwing}% swing` : ""}`}
+                  className="px-1 rounded bg-zinc-950/75 border border-sky-400/30 text-sky-300 font-mono text-[9px]"
+                >
+                  {clip.quantizeGrid}
+                  {clip.quantizeSwing ? ` ~${clip.quantizeSwing}%` : ""}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Body: HTML5 Canvas Waveform or MIDI piano-roll notes */}
+          <div className="relative w-full h-[calc(100%-20px)]">
+            {clip.type === "audio" && (
+              <WaveformCanvas peaks={clip.peaks ?? []} color={color} />
             )}
-            {isOwner && onDelete && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDelete(clip.id);
-                }}
-                title="Delete clip"
-                className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-black/40 text-zinc-200 hover:text-rose-300 transition cursor-pointer"
-              >
-                <Trash2 className="h-2.5 w-2.5" />
-              </button>
-            )}
+
+            {clip.type === "midi" &&
+              clip.midiNotes &&
+              clip.midiNotes.length > 0 && (() => {
+                const pitchBounds = computeClipPitchBounds(clip.midiNotes);
+                return (
+                  <div className="absolute inset-1">
+                    {clip.midiNotes.map((n, idx) => {
+                      const xPct =
+                        (n.timeBeat / Math.max(0.25, clip.durationBeats)) * 100;
+                      const wPct = Math.max(
+                        2,
+                        (n.durationBeats / Math.max(0.25, clip.durationBeats)) * 100
+                      );
+                      const yPct = noteToNormalizedY(n.note, pitchBounds) * 82;
+                      return (
+                        <div
+                          key={`${n.note}-${idx}`}
+                          style={{
+                            left: `${Math.min(98, xPct)}%`,
+                            width: `${Math.min(100 - xPct, wPct)}%`,
+                            top: `${yPct}%`,
+                            backgroundColor: color,
+                          }}
+                          className="absolute h-1.5 rounded-xs opacity-90"
+                        />
+                      );
+                    })}
+                  </div>
+                );
+              })()}
           </div>
         </div>
 
-        {/* Body: HTML5 Canvas Waveform or MIDI piano-roll notes */}
-        <div className="relative w-full h-[calc(100%-20px)]">
-          {clip.type === "audio" && (
-            <WaveformCanvas peaks={clip.peaks ?? []} color={color} />
+        {/* Always-reachable owner clip menu trigger rendered outside the clipped header */}
+        {isOwner &&
+          !editingName &&
+          Boolean(
+            (clip.type === "midi" &&
+              (clip.midiNotes?.length ?? 0) > 0 &&
+              onQuantize) ||
+              onRename ||
+              onToggleMute ||
+              onDelete
+          ) && (
+            <QuantizePopover
+              clipId={clip.id}
+              clipName={clipDisplayName}
+              noteCount={clip.midiNotes?.length ?? 0}
+              canQuantize={
+                clip.type === "midi" &&
+                (clip.midiNotes?.length ?? 0) > 0 &&
+                Boolean(onQuantize)
+              }
+              activeGrid={clip.quantizeGrid}
+              activeSwing={clip.quantizeSwing ?? 0}
+              muted={Boolean(clip.muted)}
+              compact={Boolean(clip.muted)}
+              anchorLeft={displayLeftPct < 3 && widthPct < 6}
+              onQuantize={onQuantize}
+              onRename={onRename ? startRename : undefined}
+              onToggleMute={
+                onToggleMute
+                  ? () => onToggleMute(clip.id, !clip.muted)
+                  : undefined
+              }
+              onDelete={onDelete ? () => onDelete(clip.id) : undefined}
+            />
           )}
-
-          {clip.type === "midi" &&
-            clip.midiNotes &&
-            clip.midiNotes.length > 0 && (() => {
-              const pitchBounds = computeClipPitchBounds(clip.midiNotes);
-              return (
-                <div className="absolute inset-1">
-                  {clip.midiNotes.map((n, idx) => {
-                    const xPct =
-                      (n.timeBeat / Math.max(0.25, clip.durationBeats)) * 100;
-                    const wPct = Math.max(
-                      2,
-                      (n.durationBeats / Math.max(0.25, clip.durationBeats)) * 100
-                    );
-                    const yPct = noteToNormalizedY(n.note, pitchBounds) * 82;
-                    return (
-                      <div
-                        key={`${n.note}-${idx}`}
-                        style={{
-                          left: `${Math.min(98, xPct)}%`,
-                          width: `${Math.min(100 - xPct, wPct)}%`,
-                          top: `${yPct}%`,
-                          backgroundColor: color,
-                        }}
-                        className="absolute h-1.5 rounded-xs opacity-90"
-                      />
-                    );
-                  })}
-                </div>
-              );
-            })()}
-        </div>
       </div>
     </>
   );
