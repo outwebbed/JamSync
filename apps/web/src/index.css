@@ -60,6 +60,34 @@
   background: #3f3f46;
 }
 
+/* Standard slim high-contrast horizontal scrollbar for multi-octave synth keyboard */
+.keyboard-scroller {
+  --scrollbar-thumb: #71717a;
+  --scrollbar-track: #18181b;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+@supports not (scrollbar-color: auto) {
+  .keyboard-scroller {
+    scrollbar-width: auto;
+  }
+
+  .keyboard-scroller::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .keyboard-scroller::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+  }
+
+  .keyboard-scroller::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
 /* Native modal dialog scroll containment & backdrop */
 dialog:modal {
   overscroll-behavior: contain;

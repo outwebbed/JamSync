@@ -1,5 +1,11 @@
 import { create } from "zustand";
 import type { PartnerMuteMode } from "@jamsync/shared";
+import {
+  KEYBOARD_LAYOUTS,
+  clampKeyboardOctaveShift,
+  parseKeyboardViewSize,
+  type KeyboardViewSize,
+} from "../audio/keyboardLayout";
 import { readPref, writePref } from "../prefs";
 
 export type RecordMode = "continuous" | "countin";
@@ -22,6 +28,8 @@ interface LocalState {
   armedSubtrackId: string | null;
   snapBeats: 0.5 | 1;
   showSynthKeyboard: boolean;
+  keyboardKeyCount: KeyboardViewSize;
+  keyboardOctaveShift: number;
   recordingInputLevel: number;
   recordingInputPeak: number;
   recordingInputClipped: boolean;
@@ -47,6 +55,8 @@ interface LocalState {
   setArmedSubtrackId: (subtrackId: string | null) => void;
   setSnapBeats: (snap: 0.5 | 1) => void;
   setShowSynthKeyboard: (show: boolean) => void;
+  setKeyboardKeyCount: (count: KeyboardViewSize) => void;
+  setKeyboardOctaveShift: (shift: number) => void;
   setRecordingInputLevel: (level: number) => void;
   setRecordingInputMeter: (level: number, peak: number, clipped: boolean) => void;
   setPendingNextLoop: (clipId: string, pending: boolean) => void;
@@ -80,6 +90,8 @@ export const useLocalStore = create<LocalState>((set) => ({
   armedSubtrackId: null,
   snapBeats: 0.5,
   showSynthKeyboard: false,
+  keyboardKeyCount: parseKeyboardViewSize(readPref("jamsync_keyboard_keys")),
+  keyboardOctaveShift: 0,
   recordingInputLevel: 0,
   recordingInputPeak: 0,
   recordingInputClipped: false,
@@ -108,6 +120,21 @@ export const useLocalStore = create<LocalState>((set) => ({
   setArmedSubtrackId: (armedSubtrackId) => set({ armedSubtrackId }),
   setSnapBeats: (snapBeats) => set({ snapBeats }),
   setShowSynthKeyboard: (showSynthKeyboard) => set({ showSynthKeyboard }),
+  setKeyboardKeyCount: (keyboardKeyCount) => {
+    writePref("jamsync_keyboard_keys", String(keyboardKeyCount));
+    set((state) => {
+      const layout = KEYBOARD_LAYOUTS[keyboardKeyCount];
+      const anchorMidi = 60 + state.keyboardOctaveShift * 12;
+      const outOfView =
+        anchorMidi < layout.startMidi || anchorMidi > layout.endMidi;
+      return {
+        keyboardKeyCount,
+        ...(outOfView ? { keyboardOctaveShift: 0 } : {}),
+      };
+    });
+  },
+  setKeyboardOctaveShift: (shift) =>
+    set({ keyboardOctaveShift: clampKeyboardOctaveShift(shift) }),
   setRecordingInputLevel: (recordingInputLevel) =>
     set({
       recordingInputLevel,
