@@ -362,8 +362,17 @@ class SynthManager {
 
     const holdId = e.code || key;
     if (this.heldKeys.has(holdId)) return;
+    let alreadyHeld = false;
+    for (const activeNote of this.heldKeys.values()) {
+      if (activeNote === note) {
+        alreadyHeld = true;
+        break;
+      }
+    }
     this.heldKeys.set(holdId, note);
-    void this.noteOn(note, 0.85);
+    if (!alreadyHeld) {
+      void this.noteOn(note, 0.85);
+    }
   };
 
   private handleKeyUp = (e: KeyboardEvent): void => {

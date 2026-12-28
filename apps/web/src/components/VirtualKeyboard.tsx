@@ -396,7 +396,7 @@ export function VirtualKeyboard() {
           <div
             onContextMenu={(e) => e.preventDefault()}
             style={{ minWidth: `${minKeybedWidthPx}px` }}
-            className="relative h-28 w-full select-none touch-none"
+            className="relative h-28 w-full select-none touch-pan-x"
           >
             {/* White keys (gap-0 ensures black key boundary percentages are sub-pixel exact across all 65 keys) */}
             <div
