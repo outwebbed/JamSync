@@ -1,59 +1,26 @@
 import * as Tone from "tone";
 import { secondsToBeats, totalLoopBeats, type MidiNote } from "@jamsync/shared";
 import { audioEngine } from "./engine";
+import {
+  midiNumberToNoteName,
+  resolveQwertyKeyToNote,
+} from "./keyboardLayout";
 import { useLocalStore } from "../store/useLocalStore";
 
+export {
+  DEFAULT_KEYBOARD_VIEW_SIZE,
+  KEYBOARD_LAYOUTS,
+  KEYBOARD_MAP,
+  KEYBOARD_VIEW_SIZES,
+  MAX_KEYBOARD_OCTAVE_SHIFT,
+  MIN_KEYBOARD_OCTAVE_SHIFT,
+  QWERTY_BINDINGS,
+  getKeyboardKeys,
+  type KeyboardKeySpec,
+  type KeyboardViewSize,
+} from "./keyboardLayout";
+
 const QUICK_TAP_PLUCK_SEC = 0.18;
-
-export interface KeyboardKeySpec {
-  key: string;
-  note: string;
-  isSharp: boolean;
-}
-
-/**
- * Spec mapping: A W S E D F T G Y H U J K -> C4 through C5.
- */
-export const KEYBOARD_MAP: KeyboardKeySpec[] = [
-  { key: "a", note: "C4", isSharp: false },
-  { key: "w", note: "C#4", isSharp: true },
-  { key: "s", note: "D4", isSharp: false },
-  { key: "e", note: "D#4", isSharp: true },
-  { key: "d", note: "E4", isSharp: false },
-  { key: "f", note: "F4", isSharp: false },
-  { key: "t", note: "F#4", isSharp: true },
-  { key: "g", note: "G4", isSharp: false },
-  { key: "y", note: "G#4", isSharp: true },
-  { key: "h", note: "A4", isSharp: false },
-  { key: "u", note: "A#4", isSharp: true },
-  { key: "j", note: "B4", isSharp: false },
-  { key: "k", note: "C5", isSharp: false },
-];
-
-const KEY_TO_NOTE = new Map<string, string>(
-  KEYBOARD_MAP.map((k) => [k.key, k.note])
-);
-
-const NOTE_NAMES = [
-  "C",
-  "C#",
-  "D",
-  "D#",
-  "E",
-  "F",
-  "F#",
-  "G",
-  "G#",
-  "A",
-  "A#",
-  "B",
-];
-
-function midiNumberToNoteName(midiNum: number): string {
-  const octave = Math.floor(midiNum / 12) - 1;
-  const noteName = NOTE_NAMES[midiNum % 12] ?? "C";
-  return `${noteName}${octave}`;
-}
 
 interface ActiveCaptureNote {
   note: string;
@@ -69,7 +36,8 @@ export interface RecordedMidiResult {
 
 class SynthManager {
   private synth: Tone.PolySynth | null = null;
-  private heldKeys = new Set<string>();
+  /** Maps held keyboard identifier (`e.code || key`) -> triggered note name so octave shifts never leave stuck notes. */
+  private heldKeys = new Map<string, string>();
   private keyboardAttached = false;
   private midiInitialized = false;
 
@@ -379,21 +347,37 @@ class SynthManager {
     }
 
     const key = e.key.toLowerCase();
-    const note = KEY_TO_NOTE.get(key);
+
+    // Octave shift hotkeys (- / =, or _ / +) slide the 34-key QWERTY zone across all 65 keys.
+    if (key === "-" || key === "_" || key === "=" || key === "+") {
+      const store = useLocalStore.getState();
+      const delta = key === "=" || key === "+" ? 1 : -1;
+      store.setKeyboardOctaveShift(store.keyboardOctaveShift + delta);
+      return;
+    }
+
+    const octaveShift = useLocalStore.getState().keyboardOctaveShift;
+    const note = resolveQwertyKeyToNote(key, octaveShift);
     if (!note) return;
 
-    if (this.heldKeys.has(key)) return;
-    this.heldKeys.add(key);
+    const holdId = e.code || key;
+    if (this.heldKeys.has(holdId)) return;
+    this.heldKeys.set(holdId, note);
     void this.noteOn(note, 0.85);
   };
 
   private handleKeyUp = (e: KeyboardEvent): void => {
     const key = e.key.toLowerCase();
-    const note = KEY_TO_NOTE.get(key);
-    if (!note) return;
-    if (!this.heldKeys.has(key)) return;
+    const holdId = e.code || key;
+    const heldNote = this.heldKeys.get(holdId) ?? this.heldKeys.get(key);
+    if (!heldNote) return;
+    this.heldKeys.delete(holdId);
     this.heldKeys.delete(key);
-    this.noteOff(note);
+    // Keep note sounding if another held key currently maps to the same pitch.
+    for (const remainingNote of this.heldKeys.values()) {
+      if (remainingNote === heldNote) return;
+    }
+    this.noteOff(heldNote);
   };
 
   private handleWindowBlur = (): void => {
