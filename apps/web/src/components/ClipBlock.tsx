@@ -240,7 +240,8 @@ export function ClipBlock({
   const [menuOpen, setMenuOpen] = useState(false);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const cancelRenameRef = useRef(false);
-  const lastDragMovedRef = useRef(false);
+  /** Sticky across all clicks in a double-click sequence; reset only on a fresh click (`mousedown` detail <= 1). */
+  const sequenceDraggedRef = useRef(false);
 
   useEffect(() => {
     if (!editingName) setDraftName(clipDisplayName);
@@ -329,7 +330,6 @@ export function ClipBlock({
     if (laneRect.width <= 0) return;
 
     e.currentTarget.setPointerCapture(e.pointerId);
-    lastDragMovedRef.current = false;
     dragOriginRef.current = {
       pointerId: e.pointerId,
       startClientX: e.clientX,
@@ -342,6 +342,12 @@ export function ClipBlock({
     onDragPreview?.(clip.id, clip.startBeat);
   };
 
+  const handleMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (e.button === 0 && e.detail <= 1) {
+      sequenceDraggedRef.current = false;
+    }
+  };
+
   const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
     const origin = dragOriginRef.current;
     if (!origin || origin.pointerId !== e.pointerId) return;
@@ -349,6 +355,7 @@ export function ClipBlock({
     const dx = e.clientX - origin.startClientX;
     if (Math.abs(dx) > 4) {
       origin.moved = true;
+      sequenceDraggedRef.current = true;
     }
     const deltaBeats = (dx / origin.laneWidth) * totalBeats;
     const candidate = clampClipStartBeat(
@@ -360,6 +367,7 @@ export function ClipBlock({
 
     if (candidate !== origin.lastPreview) {
       origin.moved = true;
+      sequenceDraggedRef.current = true;
       origin.lastPreview = candidate;
       setLocalDragStartBeat(candidate);
       onDragPreview?.(clip.id, candidate);
@@ -371,7 +379,9 @@ export function ClipBlock({
     if (!origin || origin.pointerId !== e.pointerId) return;
 
     dragOriginRef.current = null;
-    lastDragMovedRef.current = origin.moved;
+    if (origin.moved) {
+      sequenceDraggedRef.current = true;
+    }
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -382,12 +392,13 @@ export function ClipBlock({
 
     // Invariant 2: only commit to Y.Doc & reschedule audio on pointerup!
     if (commit && finalBeat !== clip.startBeat) {
+      sequenceDraggedRef.current = true;
       onCommitMove?.(clip.id, finalBeat);
     }
   };
 
   const handleDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
-    if (!hasActionsMenu || lastDragMovedRef.current) return;
+    if (!hasActionsMenu || sequenceDraggedRef.current) return;
     if ((e.target as HTMLElement).closest("button, input")) return;
     e.stopPropagation();
     setMenuOpen(true);
@@ -414,6 +425,7 @@ export function ClipBlock({
 
       {/* Active (or previewed) Clip Block */}
       <div
+        onMouseDown={handleMouseDown}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={(e) => finishDrag(e, true)}
