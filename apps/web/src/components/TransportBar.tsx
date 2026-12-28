@@ -12,6 +12,7 @@ import {
   Copy,
   Download,
   FileArchive,
+  HelpCircle,
   Keyboard,
   Lock,
   LockOpen,
@@ -22,8 +23,15 @@ import {
   VolumeX,
 } from "lucide-react";
 import { audioEngine } from "../audio/engine";
+import {
+  isCompositeWidgetTarget,
+  isEditableEventTarget,
+  matchCaptureShortcut,
+  nextPartnerMuteMode,
+} from "../shortcuts";
 import type { SyncStatus } from "../sync/yjsClient";
 import { useLocalStore } from "../store/useLocalStore";
+import { HelpDialog } from "./HelpDialog";
 import { LatencyPopover } from "./LatencyPopover";
 import { VersionDialog } from "./VersionDialog";
 
@@ -33,6 +41,8 @@ interface TransportBarProps {
   bpm: number;
   loopBars: number;
   syncStatus: SyncStatus;
+  shortcutsEnabled?: boolean;
+  partnerClipIds?: string[];
   onChangeBpm: (bpm: number) => void;
   onChangeLoopBars: (bars: number) => void;
   onTogglePlay: () => void;
@@ -69,6 +79,8 @@ export function TransportBar({
   bpm,
   loopBars,
   syncStatus,
+  shortcutsEnabled = true,
+  partnerClipIds = [],
   onChangeBpm,
   onChangeLoopBars,
   onTogglePlay,
@@ -92,11 +104,14 @@ export function TransportBar({
   const setSnapBeats = useLocalStore((s) => s.setSnapBeats);
   const showSynthKeyboard = useLocalStore((s) => s.showSynthKeyboard);
   const setShowSynthKeyboard = useLocalStore((s) => s.setShowSynthKeyboard);
+  const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
+  const setPartnerMuteMode = useLocalStore((s) => s.setPartnerMuteMode);
 
   const [barBeatDisplay, setBarBeatDisplay] = useState("1.1");
   const [copiedLink, setCopiedLink] = useState(false);
   const [armedLeft, setArmedLeft] = useState(0);
   const versionDialogRef = useRef<HTMLDialogElement>(null);
+  const helpDialogRef = useRef<HTMLDialogElement>(null);
   const recordBusy =
     recordStarting || isRecording || countInBeat !== null || armedStartBeat !== null;
 
@@ -131,26 +146,161 @@ export function TransportBar({
     return () => cancelAnimationFrame(frameId);
   }, []);
 
-  // Spacebar toggles local transport play/pause when not focused in an input
+  // Global keyboard shortcuts (capture phase for Shift+<key>, R, Home, and ? so
+  // they never trigger QWERTY synth notes; bubble phase for unshifted Space so
+  // focused buttons that call stopPropagation() still activate cleanly).
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== "Space") return;
-      const target = e.target as HTMLElement | null;
+    if (!shortcutsEnabled) return;
+
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      if (isEditableEventTarget(e.target)) return;
+
+      const action = matchCaptureShortcut({
+        key: e.key,
+        code: e.code,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        repeat: e.repeat,
+        inCompositeWidget: isCompositeWidgetTarget(e.target),
+      });
+      if (!action) return;
+
+      const helpDialog = helpDialogRef.current;
+      const openDialog = document.querySelector("dialog[open]");
+      if (action === "toggle-help") {
+        if (openDialog && openDialog !== helpDialog) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (helpDialog?.open) {
+          helpDialog.close();
+        } else {
+          helpDialog?.showModal();
+        }
+        return;
+      }
+
+      // Never trigger workspace shortcuts while a modal dialog is open.
+      if (openDialog) return;
+
+      switch (action) {
+        case "stop":
+          e.preventDefault();
+          e.stopPropagation();
+          onStop();
+          break;
+        case "toggle-record":
+          if (!onToggleRecord || (!canRecord && !recordBusy)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onToggleRecord();
+          break;
+        case "toggle-record-mode":
+          if (recordBusy) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setRecordMode(recordMode === "continuous" ? "countin" : "continuous");
+          break;
+        case "toggle-metronome": {
+          e.preventDefault();
+          e.stopPropagation();
+          const next = !metronomeEnabled;
+          setMetronomeEnabled(next);
+          audioEngine.setMetronomeEnabled(next);
+          break;
+        }
+        case "toggle-synth":
+          e.preventDefault();
+          e.stopPropagation();
+          setShowSynthKeyboard(!showSynthKeyboard);
+          break;
+        case "toggle-snap":
+          e.preventDefault();
+          e.stopPropagation();
+          setSnapBeats(snapBeats === 0.5 ? 1 : 0.5);
+          break;
+        case "cycle-loop-bars": {
+          if (recordBusy) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const idx = ALLOWED_LOOP_BARS.indexOf(
+            loopBars as (typeof ALLOWED_LOOP_BARS)[number]
+          );
+          const nextBars =
+            ALLOWED_LOOP_BARS[(idx + 1) % ALLOWED_LOOP_BARS.length] ?? 4;
+          onChangeLoopBars(nextBars);
+          break;
+        }
+        case "cycle-partner-mute":
+          e.preventDefault();
+          e.stopPropagation();
+          setPartnerMuteMode(
+            nextPartnerMuteMode(partnerMuteMode),
+            partnerClipIds
+          );
+          break;
+        case "open-project-transfer":
+          if (!onOpenProjectTransfer) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenProjectTransfer();
+          break;
+        case "open-audio-export":
+          if (!onOpenAudioExport) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenAudioExport();
+          break;
+      }
+    };
+
+    const onBubbleKeyDown = (e: KeyboardEvent) => {
       if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
+        e.code !== "Space" ||
+        e.shiftKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey ||
+        e.repeat
       ) {
         return;
       }
+      if (isEditableEventTarget(e.target)) return;
+      if (document.querySelector("dialog[open]")) return;
       e.preventDefault();
       onTogglePlay();
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onTogglePlay]);
+
+    window.addEventListener("keydown", onCaptureKeyDown, true);
+    window.addEventListener("keydown", onBubbleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onCaptureKeyDown, true);
+      window.removeEventListener("keydown", onBubbleKeyDown);
+    };
+  }, [
+    canRecord,
+    loopBars,
+    metronomeEnabled,
+    onChangeLoopBars,
+    onOpenAudioExport,
+    onOpenProjectTransfer,
+    onStop,
+    onTogglePlay,
+    onToggleRecord,
+    partnerClipIds,
+    partnerMuteMode,
+    recordBusy,
+    recordMode,
+    setMetronomeEnabled,
+    setPartnerMuteMode,
+    setRecordMode,
+    setShowSynthKeyboard,
+    setSnapBeats,
+    shortcutsEnabled,
+    showSynthKeyboard,
+    snapBeats,
+  ]);
 
   const handleToggleMetronome = () => {
     const next = !metronomeEnabled;
@@ -204,39 +354,59 @@ export function TransportBar({
 
         <div className="hidden sm:block h-5 w-px bg-zinc-800" />
 
-        <button
-          type="button"
-          onClick={handleCopyRoomLink}
-          title={
-            isPrivateRoom
-              ? "Private room (E2E encrypted via #key) — click to copy full invite link"
-              : "Open room (no #key) — anyone with this room name can join. Click to copy link"
-          }
-          className="inline-flex items-center gap-1.5 sm:gap-2 min-w-0 max-w-full rounded-md border border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-2.5 py-1 text-xs text-zinc-300 transition cursor-pointer"
-        >
-          <span className={`h-2 w-2 rounded-full shrink-0 ${statusColor}`} />
-          {isPrivateRoom ? (
-            <Lock
-              aria-label="Private room"
-              className="h-3 w-3 text-emerald-400 shrink-0"
-            />
-          ) : (
-            <LockOpen
-              aria-label="Open room"
-              className="h-3 w-3 text-amber-400 shrink-0"
-            />
-          )}
-          <span className="font-mono text-zinc-200 truncate max-w-[9.5rem] sm:max-w-none">{roomId}</span>
-          <span className="text-zinc-500 whitespace-nowrap sr-only sm:not-sr-only sm:inline">{label}</span>
-          {copiedLink ? (
-            <span className="inline-flex items-center gap-1 text-emerald-400 font-medium whitespace-nowrap shrink-0">
-              <Check className="h-3.5 w-3.5" />
-              <span>{isPrivateRoom ? "Copied invite" : "Copied"}</span>
-            </span>
-          ) : (
-            <Copy className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
-          )}
-        </button>
+        <div className="inline-flex items-stretch min-w-0 max-w-full">
+          <button
+            type="button"
+            onClick={handleCopyRoomLink}
+            onKeyDown={(event) => {
+              if (event.code === "Space") event.stopPropagation();
+            }}
+            title={
+              isPrivateRoom
+                ? "Private room (E2E encrypted via #key) — click to copy full invite link"
+                : "Open room (no #key) — anyone with this room name can join. Click to copy link"
+            }
+            className="inline-flex items-center gap-1.5 sm:gap-2 min-w-0 max-w-full rounded-l-md border border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-2.5 py-1 text-xs text-zinc-300 transition cursor-pointer"
+          >
+            <span className={`h-2 w-2 rounded-full shrink-0 ${statusColor}`} />
+            {isPrivateRoom ? (
+              <Lock
+                aria-label="Private room"
+                className="h-3 w-3 text-emerald-400 shrink-0"
+              />
+            ) : (
+              <LockOpen
+                aria-label="Open room"
+                className="h-3 w-3 text-amber-400 shrink-0"
+              />
+            )}
+            <span className="font-mono text-zinc-200 truncate max-w-[9.5rem] sm:max-w-none">{roomId}</span>
+            <span className="text-zinc-500 whitespace-nowrap sr-only sm:not-sr-only sm:inline">{label}</span>
+            {copiedLink ? (
+              <span className="inline-flex items-center gap-1 text-emerald-400 font-medium whitespace-nowrap shrink-0">
+                <Check className="h-3.5 w-3.5" />
+                <span>{isPrivateRoom ? "Copied invite" : "Copied"}</span>
+              </span>
+            ) : (
+              <Copy className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="help-btn"
+            onClick={() => helpDialogRef.current?.showModal()}
+            onKeyDown={(event) => {
+              if (event.code === "Space") event.stopPropagation();
+            }}
+            aria-label="Keyboard shortcuts and quick tips (Help)"
+            title="Keyboard shortcuts & quick tips (?)"
+            className="inline-flex items-center gap-1 rounded-r-md border border-l-0 border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-2 py-1 text-xs font-medium text-zinc-300 hover:text-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 transition cursor-pointer shrink-0"
+          >
+            <HelpCircle className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+            <span>Help</span>
+          </button>
+        </div>
       </div>
 
       {/* Center: Local Transport Controls */}
@@ -244,7 +414,7 @@ export function TransportBar({
         <button
           type="button"
           onClick={onStop}
-          title="Stop & return to 1.1"
+          title="Stop & return to 1.1 (Shift+Space or Home)"
           className="h-9 w-9 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 flex items-center justify-center transition cursor-pointer"
         >
           <Square className="h-4 w-4 fill-current" />
@@ -280,10 +450,10 @@ export function TransportBar({
             disabled={!canRecord && !recordBusy}
             title={
               !canRecord
-                ? "Arm one of your subtracks to record"
+                ? "Arm one of your subtracks to record (R)"
                 : recordMode === "continuous"
-                  ? "Record into armed subtrack: starts on the next bar, one take per loop pass"
-                  : "Record into armed subtrack (1-bar count-in)"
+                  ? "Record into armed subtrack: starts on the next bar, one take per loop pass (R)"
+                  : "Record into armed subtrack with 1-bar count-in (R)"
             }
             className={`h-9 px-3.5 rounded-lg font-medium text-sm flex items-center gap-2 transition ${
               recordBusy
@@ -311,7 +481,7 @@ export function TransportBar({
         {/* Record mode: continuous (default) vs 1-bar count-in */}
         <div
           className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 h-9"
-          title="Continuous: keep looping, start on the next bar, one take per pass. Count-in: restart loop with a 1-bar count-in, record one pass."
+          title="Continuous: keep looping, start on the next bar, one take per pass. Count-in: restart loop with a 1-bar count-in, record one pass. (Shift+R)"
         >
           {(["continuous", "countin"] as const).map((mode) => (
             <button
@@ -372,7 +542,10 @@ export function TransportBar({
         </div>
 
         {/* Loop Bars Selector */}
-        <div className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 h-9">
+        <div
+          className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 h-9"
+          title="Cycle loop length: 2, 4, or 8 bars (Shift+L)"
+        >
           <span className="px-2 text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">
             Loop
           </span>
@@ -398,7 +571,7 @@ export function TransportBar({
         <button
           type="button"
           onClick={() => setSnapBeats(snapBeats === 0.5 ? 1 : 0.5)}
-          title="Toggle clip drag snap grid (1/2 beat vs 1 beat)"
+          title="Toggle clip drag snap grid: 1/2 beat vs 1 beat (Shift+G)"
           className="h-9 px-2.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-mono text-zinc-300 transition cursor-pointer"
         >
           Snap {snapBeats === 0.5 ? "1/2" : "1"}b
@@ -408,7 +581,7 @@ export function TransportBar({
         <button
           type="button"
           onClick={handleToggleMetronome}
-          title="Toggle local metronome click"
+          title="Toggle local metronome click (Shift+M)"
           className={`h-9 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
             metronomeEnabled
               ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
@@ -427,7 +600,7 @@ export function TransportBar({
         <button
           type="button"
           onClick={() => setShowSynthKeyboard(!showSynthKeyboard)}
-          title="Toggle built-in PolySynth keyboard (keys A–K)"
+          title="Toggle built-in PolySynth keyboard (Shift+K)"
           className={`h-9 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
             showSynthKeyboard
               ? "border-violet-500/50 bg-violet-500/15 text-violet-300"
@@ -446,7 +619,7 @@ export function TransportBar({
             onKeyDown={(e) => {
               if (e.code === "Space") e.stopPropagation();
             }}
-            title="Export or import a portable .jamsync project backup"
+            title="Export or import a portable .jamsync project backup (Shift+B)"
             className="h-9 px-2.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
           >
             <FileArchive className="h-3.5 w-3.5" />
@@ -462,7 +635,7 @@ export function TransportBar({
             onKeyDown={(e) => {
               if (e.code === "Space") e.stopPropagation();
             }}
-            title="Export Master Mix or all Track & Subtrack Stems as WAV or MP3"
+            title="Export Master Mix or all Track & Subtrack Stems as WAV or MP3 (Shift+E)"
             className="h-9 px-2.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" />
@@ -472,6 +645,7 @@ export function TransportBar({
       </div>
 
       <VersionDialog dialogRef={versionDialogRef} />
+      <HelpDialog dialogRef={helpDialogRef} />
     </header>
   );
 }

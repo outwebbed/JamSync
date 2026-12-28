@@ -1025,6 +1025,8 @@ export default function App() {
         bpm={meta.bpm}
         loopBars={meta.loopBars}
         syncStatus={syncStatus}
+        shortcutsEnabled={joined}
+        partnerClipIds={partnerClipIds}
         onChangeBpm={setBpm}
         onChangeLoopBars={setLoopBars}
         onTogglePlay={handleTogglePlay}

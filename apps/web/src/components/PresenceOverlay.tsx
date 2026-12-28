@@ -133,6 +133,7 @@ export function PresenceOverlay({
           className="inline-flex flex-wrap items-center gap-1 max-w-full rounded-md border border-zinc-800 bg-zinc-950/80 p-0.5"
           role="group"
           aria-label="Partner mute mode"
+          title="Cycle local partner mute mode (Shift+P)"
         >
           <span className="inline-flex items-center gap-1 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
             {partnerMuteMode === "off" ? (
