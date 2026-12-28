@@ -32,6 +32,21 @@ export function midiNumberToNoteName(midiNum: number): string {
   return `${noteName}${octave}`;
 }
 
+/**
+ * Convert a pitch name (e.g. "C4", "F#3", "A0") to a standard MIDI note number (0–127),
+ * or null if malformed or out of MIDI range.
+ */
+export function noteNameToMidiNumber(note: string): number | null {
+  const match = /^([A-G]#?)(-?\d+)$/.exec(note.trim());
+  if (!match) return null;
+  const pitchIdx = (NOTE_NAMES as readonly string[]).indexOf(match[1] ?? "");
+  const octave = Number(match[2]);
+  if (pitchIdx < 0 || !Number.isInteger(octave)) return null;
+  const midi = (octave + 1) * 12 + pitchIdx;
+  if (midi < 0 || midi > 127) return null;
+  return midi;
+}
+
 export function isSharpMidi(midiNum: number): boolean {
   return SHARP_SEMITONES.has(((midiNum % 12) + 12) % 12);
 }

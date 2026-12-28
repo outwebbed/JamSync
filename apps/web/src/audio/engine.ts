@@ -1,5 +1,6 @@
 import * as Tone from "tone";
 import { resolveAudioUrl } from "../config";
+import { externalBridge } from "./midiBridge";
 import {
   BEATS_PER_BAR,
   DEFAULT_BPM,
@@ -130,6 +131,11 @@ class AudioEngine {
   private mutedSubtrackIds = new Set<string>();
   private soloedSubtrackIds = new Set<string>();
   private mutedClipIds = new Set<string>();
+  private localUserId: string | null = null;
+
+  setLocalUserId(userId: string | null): void {
+    this.localUserId = userId;
+  }
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
     this.pendingListener = listener;
@@ -170,6 +176,9 @@ class AudioEngine {
     currentUserId: string | null,
     baselineClipIds: Record<string, boolean>
   ): void {
+    if (currentUserId) {
+      this.localUserId = currentUserId;
+    }
     this.partnerMute = { mode, currentUserId, baselineClipIds };
     this.recomputeMutedClips();
   }
@@ -576,6 +585,7 @@ class AudioEngine {
         }
       }
     }
+    externalBridge.allNotesOff();
     this.disposeRetiringClipsImmediately();
   }
 
@@ -957,12 +967,24 @@ class AudioEngine {
           maxSec,
           Math.max(0.04, beatsToSeconds(value.midi.durationBeats, this.bpm))
         );
-        synth.triggerAttackRelease(
-          value.midi.note,
-          durSec,
-          time,
-          Math.min(1, Math.max(0.05, value.midi.velocity))
-        );
+        const velocity = Math.min(1, Math.max(0.05, value.midi.velocity));
+        const routedExternally =
+          !this.isClipMuted(clip.id) &&
+          !this.getEffectivelyMutedOwners().has(clip.ownerId) &&
+          externalBridge.shouldRouteClipToMidiOut(clip.ownerId, this.localUserId);
+
+        if (routedExternally) {
+          externalBridge.scheduleClipNote(
+            value.midi.note,
+            velocity,
+            time,
+            durSec
+          );
+          if (externalBridge.shouldMuteLocalSynth()) {
+            return;
+          }
+        }
+        synth.triggerAttackRelease(value.midi.note, durSec, time, velocity);
       }, events);
 
       part.loop = false;

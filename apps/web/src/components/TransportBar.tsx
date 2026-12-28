@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   ALLOWED_LOOP_BARS,
   MAX_BPM,
@@ -7,6 +7,7 @@ import {
   totalLoopBeats,
 } from "@jamsync/shared";
 import {
+  Cable,
   Check,
   Circle,
   Copy,
@@ -23,6 +24,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { audioEngine } from "../audio/engine";
+import { externalBridge } from "../audio/midiBridge";
 import { readPref, writePref } from "../prefs";
 import {
   isCompositeWidgetTarget,
@@ -32,6 +34,7 @@ import {
 } from "../shortcuts";
 import type { SyncStatus } from "../sync/yjsClient";
 import { useLocalStore } from "../store/useLocalStore";
+import { ExternalBridgeDialog } from "./ExternalBridgeDialog";
 import { HelpDialog } from "./HelpDialog";
 import { LatencyPopover } from "./LatencyPopover";
 import { VersionDialog } from "./VersionDialog";
@@ -116,6 +119,12 @@ export function TransportBar({
   );
   const versionDialogRef = useRef<HTMLDialogElement>(null);
   const helpDialogRef = useRef<HTMLDialogElement>(null);
+  const externalBridgeDialogRef = useRef<HTMLDialogElement>(null);
+  const bridge = useSyncExternalStore(
+    externalBridge.subscribe,
+    externalBridge.getSnapshot
+  );
+  const bridgeActive = Boolean(bridge.midiOutputId || bridge.audioInputDeviceId);
   const recordBusy =
     recordStarting || isRecording || countInBeat !== null || armedStartBeat !== null;
 
@@ -271,6 +280,11 @@ export function TransportBar({
           e.preventDefault();
           e.stopPropagation();
           if (!e.repeat) onOpenAudioExport();
+          break;
+        case "open-external-bridge":
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) externalBridgeDialogRef.current?.showModal();
           break;
       }
     };
@@ -633,6 +647,29 @@ export function TransportBar({
           <span>Synth</span>
         </button>
 
+        {/* External VST / MIDI & Audio Loopback Bridge */}
+        <button
+          type="button"
+          data-testid="external-bridge-btn"
+          onClick={() => externalBridgeDialogRef.current?.showModal()}
+          onKeyDown={(e) => {
+            if (e.code === "Space") e.stopPropagation();
+          }}
+          title={
+            bridge.midiOutputName
+              ? `External VST Bridge active · MIDI Out: ${bridge.midiOutputName} (Shift+I)`
+              : "External VST / MIDI Output & Audio Loopback Bridge (Shift+I)"
+          }
+          className={`h-9 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+            bridgeActive
+              ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+              : "border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300"
+          }`}
+        >
+          <Cable className="h-3.5 w-3.5" />
+          <span>{bridge.midiOutputName ? "VST Live" : "Bridge"}</span>
+        </button>
+
         {onOpenProjectTransfer && (
           <button
             type="button"
@@ -672,6 +709,7 @@ export function TransportBar({
         shortcutsEnabled={userShortcutsEnabled}
         onToggleShortcutsEnabled={handleToggleShortcutsEnabled}
       />
+      <ExternalBridgeDialog dialogRef={externalBridgeDialogRef} />
     </header>
   );
 }

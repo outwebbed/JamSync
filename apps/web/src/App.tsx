@@ -20,7 +20,7 @@ import { continuousRecorder, type ContinuousTake } from "./audio/continuousRecor
 import { getRoomKey, HAS_SERVER } from "./config";
 import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
-import { encodeWavMono, measurePcmPeak } from "./audio/wav";
+import { encodeWavChannels, measurePcmPeak } from "./audio/wav";
 import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
 import { AudioExportDialog } from "./components/AudioExportDialog";
 import type { RemoteDragInfo } from "./components/ClipBlock";
@@ -229,6 +229,11 @@ export default function App() {
       setArmedSubtrackId(myFirstSub.id);
     }
   }, [joined, setArmedSubtrackId, subtracks, userId]);
+
+  // Keep AudioEngine aware of the local user ID for External MIDI Out clip scoping.
+  useEffect(() => {
+    audioEngine.setLocalUserId(joined ? userId : null);
+  }, [joined, userId]);
 
   // Attach computer keyboard, Web MIDI, and live level broadcasts once joined
   useEffect(() => {
@@ -723,13 +728,17 @@ export default function App() {
               midiNotes: take.midiNotes,
             };
           } else {
-            takeClipped = measurePcmPeak(take.pcm) >= 0.99;
-            const blob = encodeWavMono(take.pcm, take.sampleRate);
+            const channels = take.channels.length > 0 ? take.channels : [take.pcm];
+            takeClipped = channels.some((ch) => measurePcmPeak(ch) >= 0.99);
+            const blob = encodeWavChannels(channels, take.sampleRate);
             const buffer = new AudioBuffer({
-              length: take.pcm.length,
+              numberOfChannels: channels.length,
+              length: channels[0]!.length,
               sampleRate: take.sampleRate,
             });
-            buffer.copyToChannel(take.pcm, 0);
+            for (let chIdx = 0; chIdx < channels.length; chIdx++) {
+              buffer.copyToChannel(channels[chIdx]!, chIdx);
+            }
             const saved = await clipAudio.addLocalPinned(blob);
             releaseAudioPin = saved.release;
             const audioHash = saved.hash;

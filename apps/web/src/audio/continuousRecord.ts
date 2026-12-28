@@ -7,6 +7,7 @@ import {
 } from "@jamsync/shared";
 import { audioEngine } from "./engine";
 import { getCompensationSec } from "./latency";
+import { externalBridge } from "./midiBridge";
 import { PcmCapture } from "./pcmCapture";
 import { audioRecorder } from "./recorder";
 import { synthManager } from "./synth";
@@ -17,6 +18,8 @@ export type ContinuousTake =
       startBeat: number;
       durationBeats: number;
       pcm: Float32Array<ArrayBuffer>;
+      /** 1 (mono) or 2 (stereo) captured PCM channels. */
+      channels: Float32Array<ArrayBuffer>[];
       sampleRate: number;
     }
   | {
@@ -118,7 +121,9 @@ class ContinuousRecorder {
           this.teardown(session);
           return;
         }
-        session.capture = await PcmCapture.create(lease.stream);
+        session.capture = await PcmCapture.create(lease.stream, {
+          stereo: externalBridge.shouldCaptureStereo(),
+        });
       }
       if (this.session !== session) {
         // Cancelled while the worklet was starting.
@@ -130,7 +135,10 @@ class ContinuousRecorder {
       // loop change, and a suspended context reports no output latency.
       session.bpm = audioEngine.getBpm();
       session.loopLen = totalLoopBeats(audioEngine.getLoopBars());
-      session.compSec = kind === "audio" ? getCompensationSec() : 0;
+      session.compSec =
+        kind === "audio"
+          ? getCompensationSec() + externalBridge.getExtraLatencySec()
+          : 0;
 
       // Never restart a running transport; only start one that is not playing.
       const playing = audioEngine.isPlaying();
@@ -247,7 +255,8 @@ class ContinuousRecorder {
       if (signal.aborted) return;
       await capture.waitForFrame(startFrame + length);
       if (signal.aborted) return;
-      const pcm = capture.slice(startFrame, length);
+      const channels = capture.sliceChannels(startFrame, length);
+      const pcm = channels[0] ?? new Float32Array(length);
       capture.release(startFrame + length);
       await session.hooks.onTake(
         {
@@ -255,6 +264,7 @@ class ContinuousRecorder {
           startBeat: pass.beat,
           durationBeats,
           pcm,
+          channels,
           sampleRate: sr,
         },
         signal

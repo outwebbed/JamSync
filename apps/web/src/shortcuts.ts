@@ -12,6 +12,7 @@ export type ShortcutActionId =
   | "cycle-partner-mute"
   | "open-project-transfer"
   | "open-audio-export"
+  | "open-external-bridge"
   | "toggle-help";
 
 export interface ShortcutEntry {
@@ -115,6 +116,7 @@ export function matchCaptureShortcut(e: {
   if (lowerKey === "p") return "cycle-partner-mute";
   if (lowerKey === "b") return "open-project-transfer";
   if (lowerKey === "e") return "open-audio-export";
+  if (lowerKey === "i") return "open-external-bridge";
 
   return null;
 }
@@ -194,6 +196,12 @@ export const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
         keys: ["Shift", "E"],
         label: "Audio Export",
         description: "Open Master Mix & Stems WAV / MP3 export dialog",
+      },
+      {
+        id: "external-bridge",
+        keys: ["Shift", "I"],
+        label: "External VST / MIDI Bridge",
+        description: "Configure MIDI Output (REAPER / Keyscape) & Audio Loopback input",
       },
       {
         id: "help",

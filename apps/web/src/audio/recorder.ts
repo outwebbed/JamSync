@@ -1,6 +1,13 @@
 import * as Tone from "tone";
 import { serverHttpUrl } from "../config";
 import type { AudioUploadResponse } from "@jamsync/shared";
+import { externalBridge } from "./midiBridge";
+
+export interface AudioInputDeviceInfo {
+  deviceId: string;
+  label: string;
+  groupId: string;
+}
 
 export interface RecordedAudioTake {
   blob: Blob;
@@ -132,9 +139,41 @@ class AudioRecorderManager {
 
   private leases = new Set<object>();
   private opening: Promise<MediaStream> | null = null;
+  private openConfigKey = "";
   private legacyRelease: (() => void) | null = null;
   private continuousActive = false;
   private calibrating = false;
+
+  /** List available audio input devices (mic, PreSonus loopback, VB-Cable, BlackHole, etc.). */
+  async listAudioInputDevices(): Promise<AudioInputDeviceInfo[]> {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.enumerateDevices
+    ) {
+      return [];
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      return devices
+        .filter((d) => d.kind === "audioinput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label:
+            d.label?.trim() ||
+            (d.deviceId === "default"
+              ? "System Default Input"
+              : `Audio Input ${idx + 1}`),
+          groupId: d.groupId,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Current stream channel count (1 or 2) if active. */
+  getActiveChannelCount(): number {
+    return this.stream?.getAudioTracks()[0]?.getSettings().channelCount ?? 1;
+  }
 
   /** Mic is in use by a recording (count-in or continuous). */
   get isRecordingBusy(): boolean {
@@ -204,27 +243,65 @@ class AudioRecorderManager {
   }
 
   private async openStream(): Promise<MediaStream> {
-    if (this.stream && this.stream.active) {
+    const selectedDeviceId = externalBridge.getAudioInputDeviceId();
+    const stereo = externalBridge.shouldCaptureStereo();
+    const desiredConfigKey = `${selectedDeviceId}|${stereo ? "2" : "1"}`;
+
+    if (
+      this.stream &&
+      this.stream.active &&
+      this.openConfigKey === desiredConfigKey
+    ) {
       return this.stream;
     }
-    if (this.opening) return this.opening;
+    if (this.opening && this.openConfigKey === desiredConfigKey) {
+      return this.opening;
+    }
+    if (this.stream && this.leases.size <= 1) {
+      this.closeStream();
+    }
     if (
       typeof navigator === "undefined" ||
       !navigator.mediaDevices?.getUserMedia
     ) {
       throw new Error(
-        "Microphone recording is unavailable in this browser context (HTTPS or localhost required)."
+        "Audio input recording is unavailable in this browser context (HTTPS or localhost required)."
       );
     }
 
-    this.opening = navigator.mediaDevices
-      .getUserMedia({
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-      })
+    const buildConstraints = (deviceId: string): MediaTrackConstraints => ({
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      ...(stereo ? { channelCount: { ideal: 2 } } : {}),
+      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+    });
+
+    this.openConfigKey = desiredConfigKey;
+    const requestStream = async (): Promise<MediaStream> => {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: buildConstraints(selectedDeviceId),
+        });
+      } catch (err) {
+        // If a previously saved external audio interface / virtual cable was unplugged,
+        // fall back cleanly to the OS default input instead of deadlocking recording.
+        const name = err instanceof DOMException ? err.name : "";
+        if (
+          selectedDeviceId &&
+          (name === "OverconstrainedError" || name === "NotFoundError")
+        ) {
+          externalBridge.setAudioInputDeviceId("");
+          this.openConfigKey = `|${stereo ? "2" : "1"}`;
+          return await navigator.mediaDevices.getUserMedia({
+            audio: buildConstraints(""),
+          });
+        }
+        throw err;
+      }
+    };
+
+    this.opening = requestStream()
       .then((stream) => {
         this.stream = stream;
         this.startInputMeter(stream);
@@ -476,7 +553,9 @@ class AudioRecorderManager {
         outputLatency?: number;
       };
       const latencyCompensationSec =
-        (rawCtx.baseLatency ?? 0.01) + (rawCtx.outputLatency ?? 0.015);
+        (rawCtx.baseLatency ?? 0.01) +
+        (rawCtx.outputLatency ?? 0.015) +
+        externalBridge.getExtraLatencySec();
 
       const finalMime =
         recorder.mimeType || this.activeMimeType || "audio/webm;codecs=opus";
@@ -561,6 +640,7 @@ class AudioRecorderManager {
 
   private closeStream(): void {
     this.stopInputMeter();
+    this.openConfigKey = "";
     if (this.stream) {
       for (const track of this.stream.getTracks()) {
         track.stop();
