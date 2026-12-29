@@ -5,8 +5,12 @@ import {
   MIDI_QUANTIZE_BEATS,
   MIN_BPM,
   MIN_QUANTIZE_SWING,
+  type Clip,
+  type ClipResizePatch,
   type MidiNote,
   type MidiQuantizeGrid,
+  type TimelineSnapBeats,
+  type TimelineSnapGrid,
 } from "./types.js";
 
 /**
@@ -155,19 +159,348 @@ export function quantizeMidiNotes(
 }
 
 /**
+ * Parse/format a timeline snap division ("1/4" = 1 beat, "1/8" = 0.5 beat, "1/16" = 0.25 beat).
+ */
+export function snapBeatsToGridLabel(beats: TimelineSnapBeats): TimelineSnapGrid {
+  if (beats === 0.25) return "1/16";
+  if (beats === 0.5) return "1/8";
+  return "1/4";
+}
+
+export function nextTimelineSnapBeats(
+  current: TimelineSnapBeats
+): TimelineSnapBeats {
+  if (current === 1) return 0.5;
+  if (current === 0.5) return 0.25;
+  return 1;
+}
+
+export function parseTimelineSnapBeats(
+  raw: string | null | undefined
+): TimelineSnapBeats {
+  if (raw === "0.25" || raw === "1/16") return 0.25;
+  if (raw === "0.5" || raw === "1/8") return 0.5;
+  return 1;
+}
+
+/**
  * Clamp a clip's startBeat so it stays within [0, maxStartBeat].
- * Keeps at least 0.5 beat inside the loop if clip is longer than loop.
+ * Keeps at least 0.25 beat inside the loop if clip is longer than loop.
  */
 export function clampClipStartBeat(
   startBeat: number,
   durationBeats: number,
   loopBars: number,
-  gridSize = 0.5
+  gridSize = 1
 ): number {
   const loopLength = totalLoopBeats(loopBars);
   const maxStart = Math.max(0, loopLength - Math.min(durationBeats, loopLength));
   const snapped = quantizeBeat(startBeat, gridSize);
-  return Math.min(maxStart, Math.max(0, snapped));
+  return Number(Math.min(maxStart, Math.max(0, snapped)).toFixed(4));
+}
+
+/**
+ * Original recorded length of a clip in beats before any user trimming or
+ * stretch-looping. Legacy clips without `sourceDurationBeats` default to
+ * their current `durationBeats`.
+ */
+export function getClipSourceDurationBeats(
+  clip: Pick<Clip, "durationBeats" | "sourceDurationBeats">
+): number {
+  const raw =
+    typeof clip.sourceDurationBeats === "number" &&
+    Number.isFinite(clip.sourceDurationBeats) &&
+    clip.sourceDurationBeats > 0
+      ? clip.sourceDurationBeats
+      : clip.durationBeats;
+  return Math.max(0.25, raw);
+}
+
+/**
+ * Non-destructive beat offset into the clip's original recording/MIDI data.
+ */
+export function getClipSourceOffsetBeats(
+  clip: Pick<Clip, "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats">
+): number {
+  const sourceDur = getClipSourceDurationBeats(clip);
+  const raw =
+    typeof clip.sourceOffsetBeats === "number" &&
+    Number.isFinite(clip.sourceOffsetBeats)
+      ? clip.sourceOffsetBeats
+      : 0;
+  return Math.max(0, Math.min(Math.max(0, sourceDur - 0.25), raw));
+}
+
+/**
+ * Length in beats of one full cycle of the clip's source segment before it
+ * begins self-looping when stretched beyond its original length.
+ */
+export function getClipLoopCycleBeats(
+  clip: Pick<Clip, "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats">
+): number {
+  const sourceDur = getClipSourceDurationBeats(clip);
+  const offset = getClipSourceOffsetBeats(clip);
+  return Math.max(0.25, Number((sourceDur - offset).toFixed(4)));
+}
+
+/** True when a clip has been stretched past its source segment length and self-loops. */
+export function isClipSelfLooped(
+  clip: Pick<Clip, "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats">
+): boolean {
+  const cycle = getClipLoopCycleBeats(clip);
+  return clip.durationBeats > cycle + 1e-3;
+}
+
+/** True when a clip has been trimmed or stretched away from its original recording bounds. */
+export function isClipResized(
+  clip: Pick<Clip, "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats">
+): boolean {
+  const sourceDur = getClipSourceDurationBeats(clip);
+  const offset = getClipSourceOffsetBeats(clip);
+  return offset > 1e-3 || Math.abs(clip.durationBeats - sourceDur) > 1e-3;
+}
+
+export interface ComputeResizeInput {
+  edge: "left" | "right";
+  startBeat: number;
+  durationBeats: number;
+  sourceOffsetBeats?: number;
+  sourceDurationBeats?: number;
+  deltaBeats: number;
+  loopBars: number;
+  gridSize: number;
+}
+
+/**
+ * Compute non-destructive left- or right-edge DAW clip resize bounds snapped to
+ * `gridSize` (1/4 = 1 beat, 1/8 = 0.5 beat, 1/16 = 0.25 beat).
+ *
+ * - Right-edge drag shrinks/restores up to `sourceDurationBeats - sourceOffsetBeats`,
+ *   and smoothly stretches beyond it (triggering automatic self-looping) up to `loopLen`.
+ * - Left-edge drag trims inward (`sourceOffsetBeats` increases) or restores hidden
+ *   leading material back toward `sourceOffsetBeats = 0`, never dragging past `0`.
+ */
+export function computeResizedClipBounds(
+  input: ComputeResizeInput
+): ClipResizePatch {
+  const loopLen = totalLoopBeats(input.loopBars);
+  const step = Math.max(0.25, input.gridSize);
+  const minDur = Math.min(loopLen, step);
+  const sourceDurationBeats = Number(
+    getClipSourceDurationBeats(input).toFixed(4)
+  );
+  const sourceOffsetBeats = Number(
+    getClipSourceOffsetBeats({
+      durationBeats: input.durationBeats,
+      sourceOffsetBeats: input.sourceOffsetBeats,
+      sourceDurationBeats,
+    }).toFixed(4)
+  );
+
+  if (input.edge === "right") {
+    const rawEnd = input.startBeat + input.durationBeats + input.deltaBeats;
+    const snappedEnd = quantizeBeat(rawEnd, step);
+    const minEnd = Math.min(loopLen, input.startBeat + minDur);
+    const clampedEnd = Math.min(loopLen, Math.max(minEnd, snappedEnd));
+    const nextDuration = Number(
+      Math.max(0.25, clampedEnd - input.startBeat).toFixed(4)
+    );
+    return {
+      startBeat: Number(input.startBeat.toFixed(4)),
+      durationBeats: nextDuration,
+      sourceOffsetBeats,
+      sourceDurationBeats,
+    };
+  }
+
+  // Left-edge drag: keep clip end anchored while adjusting startBeat + sourceOffsetBeats.
+  const clipEnd = Math.min(loopLen, input.startBeat + input.durationBeats);
+  const rawStart = input.startBeat + input.deltaBeats;
+  const snappedStart = quantizeBeat(rawStart, step);
+  // Cannot reveal before beat 0 of the source recording, and cannot trim past source end - minDur,
+  // while preserving an existing finer offset if the user switched to a coarser snap grid.
+  const minStartBySource = input.startBeat - sourceOffsetBeats;
+  const maxOffset = Math.max(sourceOffsetBeats, sourceDurationBeats - minDur);
+  const maxStartBySource = input.startBeat + (maxOffset - sourceOffsetBeats);
+  const minStart = Math.max(0, minStartBySource);
+  const maxStart = Math.max(
+    minStart,
+    Math.min(clipEnd - minDur, maxStartBySource)
+  );
+  const clampedStart = Math.min(maxStart, Math.max(minStart, snappedStart));
+  const shift = clampedStart - input.startBeat;
+  if (Math.abs(shift) <= 1e-6) {
+    return {
+      startBeat: Number(input.startBeat.toFixed(4)),
+      durationBeats: Number(input.durationBeats.toFixed(4)),
+      sourceOffsetBeats,
+      sourceDurationBeats,
+    };
+  }
+  const nextOffset = Number(
+    Math.min(maxOffset, Math.max(0, sourceOffsetBeats + shift)).toFixed(4)
+  );
+  const nextDuration = Number(Math.max(0.25, clipEnd - clampedStart).toFixed(4));
+
+  return {
+    startBeat: Number(clampedStart.toFixed(4)),
+    durationBeats: nextDuration,
+    sourceOffsetBeats: nextOffset,
+    sourceDurationBeats,
+  };
+}
+
+/**
+ * Map a clip's `sourceStartBeat` proportionally into seconds within the
+ * recorded `AudioBuffer` duration, independent of timeline tempo changes.
+ */
+export function mapClipSourceOffsetToSeconds(
+  sourceStartBeat: number,
+  sourceDurationBeats: number,
+  bufferDurationSec: number
+): number {
+  if (!Number.isFinite(bufferDurationSec) || bufferDurationSec <= 0) return 0;
+  const safeSourceDur = Math.max(0.25, sourceDurationBeats);
+  const ratio = Math.min(
+    1,
+    Math.max(0, Number.isFinite(sourceStartBeat) ? sourceStartBeat / safeSourceDur : 0)
+  );
+  return ratio * bufferDurationSec;
+}
+
+export interface ExpandedAudioSegment {
+  timelineStartBeat: number;
+  sourceStartBeat: number;
+  durationBeats: number;
+  iteration: number;
+}
+
+/**
+ * Expand an audio clip into one or more playable timeline segments inside
+ * `[0, loopLen)`. Trimmed clips start at `sourceOffsetBeats`; clips stretched
+ * beyond `sourceDurationBeats - sourceOffsetBeats` automatically repeat from
+ * `sourceOffsetBeats` on every cycle until the clip (or session loop) ends.
+ */
+export function expandAudioClipSegments(
+  clip: Pick<
+    Clip,
+    "startBeat" | "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats"
+  >,
+  loopBars: number
+): ExpandedAudioSegment[] {
+  const loopLen = totalLoopBeats(loopBars);
+  if (clip.startBeat < 0 || clip.startBeat >= loopLen) return [];
+  const playableEnd = Math.min(clip.startBeat + clip.durationBeats, loopLen);
+  const totalPlayable = playableEnd - clip.startBeat;
+  if (totalPlayable <= 1e-4) return [];
+
+  const sourceStartBeat = getClipSourceOffsetBeats(clip);
+  const cycleBeats = getClipLoopCycleBeats(clip);
+  const segments: ExpandedAudioSegment[] = [];
+  let pos = 0;
+  let iteration = 0;
+  const maxIterations = 256;
+
+  while (pos < totalPlayable - 1e-4 && iteration < maxIterations) {
+    const segDur = Math.min(cycleBeats, totalPlayable - pos);
+    if (segDur <= 1e-4) break;
+    segments.push({
+      timelineStartBeat: Number((clip.startBeat + pos).toFixed(4)),
+      sourceStartBeat: Number(sourceStartBeat.toFixed(4)),
+      durationBeats: Number(segDur.toFixed(4)),
+      iteration,
+    });
+    pos += segDur;
+    iteration += 1;
+  }
+
+  return segments;
+}
+
+export interface ExpandedMidiEvent {
+  /** Absolute beat on the session timeline (`clip.startBeat + clipRelativeBeat`). */
+  timelineBeat: number;
+  /** Beat offset relative to `clip.startBeat` (for piano-roll rendering). */
+  clipRelativeBeat: number;
+  /** Remaining playable beats before the current cycle or clip/loop boundary. */
+  remainingBeats: number;
+  note: MidiNote;
+  iteration: number;
+}
+
+/**
+ * Expand a MIDI clip's source notes across its trimmed window and any
+ * stretch-looped repeats inside `[0, loopLen)`.
+ */
+export function expandMidiClipNotes(
+  clip: Pick<
+    Clip,
+    | "startBeat"
+    | "durationBeats"
+    | "sourceOffsetBeats"
+    | "sourceDurationBeats"
+    | "midiNotes"
+  >,
+  loopBars: number
+): ExpandedMidiEvent[] {
+  const notes = clip.midiNotes ?? [];
+  if (notes.length === 0) return [];
+  const loopLen = totalLoopBeats(loopBars);
+  if (clip.startBeat < 0 || clip.startBeat >= loopLen) return [];
+
+  const playableEnd = Math.min(clip.startBeat + clip.durationBeats, loopLen);
+  const totalPlayable = playableEnd - clip.startBeat;
+  if (totalPlayable <= 1e-4) return [];
+
+  const offset = getClipSourceOffsetBeats(clip);
+  const cycle = getClipLoopCycleBeats(clip);
+  const sourceWindowEnd = offset + cycle;
+  const events: ExpandedMidiEvent[] = [];
+  const maxIterations = 256;
+
+  for (
+    let iteration = 0, cycleStart = 0;
+    cycleStart < totalPlayable - 1e-4 && iteration < maxIterations;
+    iteration += 1, cycleStart += cycle
+  ) {
+    const cyclePlayable = Math.min(cycle, totalPlayable - cycleStart);
+    for (const n of notes) {
+      const noteStart = n.timeBeat;
+      const noteEnd = n.timeBeat + Math.max(0.01, n.durationBeats);
+      if (noteEnd <= offset + 1e-4 || noteStart >= sourceWindowEnd - 1e-4) {
+        continue;
+      }
+      const clippedStart = Math.max(offset, noteStart);
+      const clippedEnd = Math.min(sourceWindowEnd, noteEnd);
+      const clippedDur = Math.max(0.01, clippedEnd - clippedStart);
+      const inCycleBeat = Math.max(0, clippedStart - offset);
+      if (inCycleBeat >= cyclePlayable - 1e-4) continue;
+      const clipRelativeBeat = cycleStart + inCycleBeat;
+      const timelineBeat = clip.startBeat + clipRelativeBeat;
+      if (timelineBeat < 0 || timelineBeat >= loopLen - 1e-4) continue;
+      const remainingBeats = Math.max(
+        0.01,
+        Math.min(cyclePlayable - inCycleBeat, loopLen - timelineBeat)
+      );
+      const effectiveNote: MidiNote =
+        clippedStart > noteStart + 1e-4 || clippedDur < n.durationBeats - 1e-4
+          ? {
+              ...n,
+              timeBeat: Number(clippedStart.toFixed(4)),
+              durationBeats: Number(clippedDur.toFixed(4)),
+            }
+          : n;
+      events.push({
+        timelineBeat: Number(timelineBeat.toFixed(4)),
+        clipRelativeBeat: Number(clipRelativeBeat.toFixed(4)),
+        remainingBeats: Number(remainingBeats.toFixed(4)),
+        note: effectiveNote,
+        iteration,
+      });
+    }
+  }
+
+  return events;
 }
 
 /**

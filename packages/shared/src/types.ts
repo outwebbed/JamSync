@@ -45,6 +45,22 @@ export const MIDI_QUANTIZE_BEATS: Record<MidiQuantizeGrid, number> = {
   "1/16": 0.25,
 };
 
+/** Timeline drag & clip-resize snap grid options (fraction of a 4/4 measure). */
+export const TIMELINE_SNAP_GRIDS = ["1/4", "1/8", "1/16"] as const;
+export type TimelineSnapGrid = (typeof TIMELINE_SNAP_GRIDS)[number];
+export type TimelineSnapBeats = 1 | 0.5 | 0.25;
+
+export const TIMELINE_SNAP_BEATS_BY_GRID: Record<
+  TimelineSnapGrid,
+  TimelineSnapBeats
+> = {
+  "1/4": 1,
+  "1/8": 0.5,
+  "1/16": 0.25,
+};
+
+export const DEFAULT_TIMELINE_SNAP_BEATS: TimelineSnapBeats = 1;
+
 export const MIN_QUANTIZE_SWING = 0;
 export const MAX_QUANTIZE_SWING = 75;
 
@@ -95,6 +111,17 @@ export interface Clip {
   name?: string;
   startBeat: number;    // 0 to (loopBars * 4)
   durationBeats: number;
+  /**
+   * Non-destructive beat offset into the original recording/MIDI data where
+   * playback begins (non-zero when trimmed from the left edge). Defaults to 0.
+   */
+  sourceOffsetBeats?: number;
+  /**
+   * Original recorded length in beats before user trimming or stretch-looping.
+   * Restoring a trimmed clip reveals the full original take up to this length;
+   * extending beyond `sourceDurationBeats - sourceOffsetBeats` self-loops.
+   */
+  sourceDurationBeats?: number;
   muted?: boolean;      // Skipped by playback (older passes of a continuous recording)
   type: SubtrackType;
   audioUrl?: string;    // Optional server copy: "/api/audio/<clipId>" (legacy / server mode)
@@ -110,9 +137,18 @@ export interface Clip {
   createdAt?: number;   // Local epoch ms when the take was created (metadata)
 }
 
+export interface ClipResizePatch {
+  startBeat: number;
+  durationBeats: number;
+  sourceOffsetBeats: number;
+  sourceDurationBeats: number;
+}
+
 export interface DraggingClipPreview {
   clipId: string;
   previewStartBeat: number;
+  previewDurationBeats?: number;
+  previewSourceOffsetBeats?: number;
 }
 
 export interface UserAwareness {

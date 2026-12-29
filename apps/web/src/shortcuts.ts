@@ -177,7 +177,7 @@ export const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
         id: "snap",
         keys: ["Shift", "G"],
         label: "Snap Grid",
-        description: "Toggle clip drag snapping between 1/2 beat and 1 beat",
+        description: "Cycle clip drag & resize snap grid (1/4 → 1/8 → 1/16 measure)",
       },
       {
         id: "partner-mute",

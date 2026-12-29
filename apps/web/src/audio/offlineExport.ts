@@ -3,8 +3,12 @@ import { zip, type AsyncZippable } from "fflate";
 import {
   beatsToSeconds,
   clampBpm,
+  expandAudioClipSegments,
+  expandMidiClipNotes,
+  getClipSourceDurationBeats,
   isClipMutedByPartnerMode,
   loopDurationSeconds,
+  mapClipSourceOffsetToSeconds,
   totalLoopBeats,
   type Clip,
   type ContributorTrack,
@@ -261,14 +265,9 @@ async function decodeClipAudioBuffers(
   return { buffers, skippedAudioCount };
 }
 
-function hasPlayableMidiInLoop(clip: Clip, loopBeats: number): boolean {
-  if (clip.type !== "midi" || !clip.midiNotes || clip.midiNotes.length === 0) {
-    return false;
-  }
-  return clip.midiNotes.some((n) => {
-    const absBeat = clip.startBeat + n.timeBeat;
-    return absBeat >= 0 && absBeat < loopBeats;
-  });
+function hasPlayableMidiInLoop(clip: Clip, loopBars: number): boolean {
+  if (clip.type !== "midi") return false;
+  return expandMidiClipNotes(clip, loopBars).length > 0;
 }
 
 async function renderClipsOffline(params: {
@@ -323,8 +322,8 @@ async function renderClipsOffline(params: {
         const dest = getBus(clip.ownerId);
 
         if (clip.type === "midi") {
-          const notes = clip.midiNotes ?? [];
-          if (notes.length === 0) continue;
+          const expanded = expandMidiClipNotes(clip, loopBars);
+          if (expanded.length === 0) continue;
           const synth = new Tone.PolySynth(Tone.Synth, {
             oscillator: { type: "triangle" },
             envelope: {
@@ -336,24 +335,21 @@ async function renderClipsOffline(params: {
           }).connect(dest);
           synth.volume.value = -6;
 
-          const clipEnd = Math.min(clip.startBeat + clip.durationBeats, loopBeats);
           for (let pass = 0; pass < totalPasses; pass++) {
             const passOffsetSec = pass * loopSec;
-            for (const n of notes) {
-              const absBeat = clip.startBeat + n.timeBeat;
-              if (absBeat < 0 || absBeat >= loopBeats) continue;
-              const remainingBeats = Math.max(0.01, clipEnd - absBeat);
-              const maxSec = beatsToSeconds(remainingBeats, safeBpm);
+            for (const ev of expanded) {
+              const maxSec = beatsToSeconds(ev.remainingBeats, safeBpm);
               const durSec = Math.min(
                 maxSec,
-                Math.max(0.04, beatsToSeconds(n.durationBeats, safeBpm))
+                Math.max(0.04, beatsToSeconds(ev.note.durationBeats, safeBpm))
               );
-              const startSec = passOffsetSec + beatsToSeconds(absBeat, safeBpm);
+              const startSec =
+                passOffsetSec + beatsToSeconds(ev.timelineBeat, safeBpm);
               synth.triggerAttackRelease(
-                n.note,
+                ev.note.note,
                 durSec,
                 startSec,
-                Math.min(1, Math.max(0.05, n.velocity))
+                Math.min(1, Math.max(0.05, ev.note.velocity))
               );
             }
           }
@@ -364,19 +360,32 @@ async function renderClipsOffline(params: {
         const decoded = key ? audioBuffers.get(key) : undefined;
         if (!decoded) continue;
 
-        const maxDurSec = beatsToSeconds(
-          Math.max(0.25, Math.min(clip.durationBeats, loopBeats - clip.startBeat)),
-          safeBpm
-        );
-        const startOffsetSec = beatsToSeconds(clip.startBeat, safeBpm);
+        const segments = expandAudioClipSegments(clip, loopBars);
+        const sourceDurationBeats = getClipSourceDurationBeats(clip);
         for (let pass = 0; pass < totalPasses; pass++) {
-          const player = new Tone.Player({
-            url: decoded,
-            autostart: false,
-            fadeIn: 0.008,
-            fadeOut: 0.01,
-          }).connect(dest);
-          player.start(pass * loopSec + startOffsetSec, 0, maxDurSec);
+          for (const seg of segments) {
+            const offsetSec = mapClipSourceOffsetToSeconds(
+              seg.sourceStartBeat,
+              sourceDurationBeats,
+              decoded.duration
+            );
+            if (offsetSec >= decoded.duration - 0.005) continue;
+            const segDurSec = Math.max(
+              0.01,
+              Math.min(
+                beatsToSeconds(seg.durationBeats, safeBpm),
+                decoded.duration - offsetSec
+              )
+            );
+            const startOffsetSec = beatsToSeconds(seg.timelineStartBeat, safeBpm);
+            const player = new Tone.Player({
+              url: decoded,
+              autostart: false,
+              fadeIn: 0.008,
+              fadeOut: 0.01,
+            }).connect(dest);
+            player.start(pass * loopSec + startOffsetSec, offsetSec, segDurSec);
+          }
         }
       }
     },
@@ -534,7 +543,7 @@ export async function exportSessionAudio(
 
   const playableClips = audibleClips.filter((clip) => {
     if (clip.type === "midi") {
-      return hasPlayableMidiInLoop(clip, loopBeats);
+      return hasPlayableMidiInLoop(clip, loopBars);
     }
     const key = clipAudioKey(clip);
     return Boolean(key && audioBuffers.has(key));

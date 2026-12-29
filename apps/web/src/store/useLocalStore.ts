@@ -1,5 +1,9 @@
 import { create } from "zustand";
-import type { PartnerMuteMode } from "@jamsync/shared";
+import {
+  parseTimelineSnapBeats,
+  type PartnerMuteMode,
+  type TimelineSnapBeats,
+} from "@jamsync/shared";
 import {
   KEYBOARD_LAYOUTS,
   clampKeyboardOctaveShift,
@@ -26,7 +30,7 @@ interface LocalState {
   armedStartBeat: number | null; // continuous mode: armed, waiting for this bar line
   recordStarting: boolean; // continuous mode: waiting for audio / mic permission
   armedSubtrackId: string | null;
-  snapBeats: 0.5 | 1;
+  snapBeats: TimelineSnapBeats;
   showSynthKeyboard: boolean;
   keyboardKeyCount: KeyboardViewSize;
   keyboardOctaveShift: number;
@@ -53,7 +57,7 @@ interface LocalState {
   setArmedStartBeat: (beat: number | null) => void;
   setRecordStarting: (starting: boolean) => void;
   setArmedSubtrackId: (subtrackId: string | null) => void;
-  setSnapBeats: (snap: 0.5 | 1) => void;
+  setSnapBeats: (snap: TimelineSnapBeats) => void;
   setShowSynthKeyboard: (show: boolean) => void;
   setKeyboardKeyCount: (count: KeyboardViewSize) => void;
   setKeyboardOctaveShift: (shift: number) => void;
@@ -88,7 +92,7 @@ export const useLocalStore = create<LocalState>((set) => ({
   armedStartBeat: null,
   recordStarting: false,
   armedSubtrackId: null,
-  snapBeats: 0.5,
+  snapBeats: parseTimelineSnapBeats(readPref("jamsync_snap_beats")),
   showSynthKeyboard: false,
   keyboardKeyCount: parseKeyboardViewSize(readPref("jamsync_keyboard_keys")),
   keyboardOctaveShift: 0,
@@ -121,7 +125,10 @@ export const useLocalStore = create<LocalState>((set) => ({
   setArmedStartBeat: (armedStartBeat) => set({ armedStartBeat }),
   setRecordStarting: (recordStarting) => set({ recordStarting }),
   setArmedSubtrackId: (armedSubtrackId) => set({ armedSubtrackId }),
-  setSnapBeats: (snapBeats) => set({ snapBeats }),
+  setSnapBeats: (snapBeats) => {
+    writePref("jamsync_snap_beats", String(snapBeats));
+    set({ snapBeats });
+  },
   setShowSynthKeyboard: (showSynthKeyboard) => set({ showSynthKeyboard }),
   setKeyboardKeyCount: (keyboardKeyCount) => {
     writePref("jamsync_keyboard_keys", String(keyboardKeyCount));
