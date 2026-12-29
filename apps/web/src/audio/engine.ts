@@ -1,6 +1,11 @@
 import * as Tone from "tone";
 import { resolveAudioUrl } from "../config";
 import {
+  computeDecodeProgress,
+  type AudioDecodeState,
+} from "./clipDecodeStatus";
+import { externalBridge } from "./midiBridge";
+import {
   BEATS_PER_BAR,
   DEFAULT_BPM,
   DEFAULT_LOOP_BARS,
@@ -119,6 +124,11 @@ class AudioEngine {
   private bufferLoadPromises = new Map<string, Promise<void>>();
   /** URL currently being decoded for each in-flight buffer key (lets faster blob: URLs supersede HTTP). */
   private bufferLoadUrls = new Map<string, string>();
+  /** AbortControllers for in-flight fetches so superseded or removed clips stop cleanly. */
+  private bufferLoadControllers = new Map<string, AbortController>();
+  /** Live audio load/decode state per buffer key for real-time clip header indicators. */
+  private decodeStates = new Map<string, AudioDecodeState>();
+  private decodeListeners = new Set<() => void>();
   private pendingListener: PendingChangeListener | null = null;
   private partnerMute: {
     mode: PartnerMuteMode;
@@ -132,9 +142,53 @@ class AudioEngine {
   private mutedSubtrackIds = new Set<string>();
   private soloedSubtrackIds = new Set<string>();
   private mutedClipIds = new Set<string>();
+  private localUserId: string | null = null;
+
+  setLocalUserId(userId: string | null): void {
+    this.localUserId = userId;
+  }
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
     this.pendingListener = listener;
+  }
+
+  /** Subscribe to real-time audio clip fetch/decode state updates (`useSyncExternalStore`). */
+  subscribeDecodeState = (listener: () => void): (() => void) => {
+    this.decodeListeners.add(listener);
+    return () => {
+      this.decodeListeners.delete(listener);
+    };
+  };
+
+  /** Cached decode state snapshot for a clip (`null` for MIDI or before first load). */
+  getClipDecodeState(
+    clip: Pick<Clip, "type" | "audioHash" | "audioUrl">
+  ): AudioDecodeState | null {
+    if (clip.type !== "audio") return null;
+    const key = audioBufferKey(clip);
+    if (!key) return null;
+    return this.decodeStates.get(key) ?? null;
+  }
+
+  private emitDecodeState(): void {
+    for (const listener of this.decodeListeners) {
+      listener();
+    }
+  }
+
+  private setDecodeState(key: string, next: AudioDecodeState): void {
+    const prev = this.decodeStates.get(key);
+    if (prev && prev.phase === next.phase && prev.progress === next.progress) {
+      return;
+    }
+    this.decodeStates.set(key, next);
+    this.emitDecodeState();
+  }
+
+  private deleteDecodeState(key: string): void {
+    if (this.decodeStates.delete(key)) {
+      this.emitDecodeState();
+    }
   }
 
   /**
@@ -172,6 +226,9 @@ class AudioEngine {
     currentUserId: string | null,
     baselineClipIds: Record<string, boolean>
   ): void {
+    if (currentUserId) {
+      this.localUserId = currentUserId;
+    }
     this.partnerMute = { mode, currentUserId, baselineClipIds };
     this.recomputeMutedClips();
   }
@@ -225,6 +282,26 @@ class AudioEngine {
     }
 
     this.mutedClipIds = nextMuted;
+    this.cancelMutedExternalClipNotes();
+  }
+
+  private cancelMutedExternalClipNotes(): void {
+    const mutedOwners = this.getEffectivelyMutedOwners();
+    externalBridge.cancelClipNotesForPredicate((clipId) => {
+      if (this.mutedClipIds.has(clipId)) return true;
+      let ownerId =
+        this.scheduledClips.get(clipId)?.ownerId ??
+        this.latestClips.get(clipId)?.ownerId;
+      if (!ownerId) {
+        for (const r of this.retiringClips) {
+          if (r.entry.clipId === clipId) {
+            ownerId = r.entry.ownerId;
+            break;
+          }
+        }
+      }
+      return Boolean(ownerId && mutedOwners.has(ownerId));
+    });
   }
 
   private ensureMasterBus(): Tone.Limiter {
@@ -599,6 +676,7 @@ class AudioEngine {
         }
       }
     }
+    externalBridge.allNotesOff();
     this.disposeRetiringClipsImmediately();
   }
 
@@ -666,6 +744,7 @@ class AudioEngine {
         channel.volume.value = Tone.gainToDb(Math.min(1.25, item.volume));
       }
     }
+    this.cancelMutedExternalClipNotes();
   }
 
   /**
@@ -684,6 +763,14 @@ class AudioEngine {
         this.buffers.delete(key);
         this.bufferLoadPromises.delete(key);
         this.bufferLoadUrls.delete(key);
+        this.bufferLoadControllers.get(key)?.abort();
+        this.bufferLoadControllers.delete(key);
+        this.deleteDecodeState(key);
+      }
+    }
+    for (const key of Array.from(this.decodeStates.keys())) {
+      if (!keys.has(key)) {
+        this.deleteDecodeState(key);
       }
     }
     // Muted clips (older passes of a continuous recording) are simply not scheduled.
@@ -798,31 +885,111 @@ class AudioEngine {
     const url = clip.audioUrl;
     const key = audioBufferKey(clip);
     if (!url || !key) return false;
-    if (this.buffers.get(key)) return true;
+    if (this.buffers.get(key)) {
+      this.setDecodeState(key, { phase: "ready", progress: 100 });
+      return true;
+    }
     if (!this.buffers.has(key) || this.bufferLoadUrls.get(key) !== url) {
+      this.bufferLoadControllers.get(key)?.abort();
+      const controller = new AbortController();
+      this.bufferLoadControllers.set(key, controller);
       this.buffers.set(key, null);
       this.bufferLoadUrls.set(key, url);
-      const loadPromise: Promise<void> = Tone.ToneAudioBuffer.load(
-        resolveAudioUrl(url)
-      )
-        .then(
-          (buffer) => {
-            if (!this.buffers.has(key)) return; // clip gone meanwhile
-            if (this.buffers.get(key)) return; // already decoded by a faster source
-            this.buffers.set(key, buffer);
-            this.syncClips(this.allClips);
-          },
-          (err) => {
-            if (this.bufferLoadPromises.get(key) === loadPromise) {
-              this.buffers.delete(key); // retried on the next sync
+      this.setDecodeState(key, { phase: "loading", progress: 5 });
+
+      const loadPromise: Promise<void> = (async () => {
+        const isCurrent = () =>
+          this.bufferLoadPromises.get(key) === loadPromise &&
+          this.buffers.has(key) &&
+          !this.buffers.get(key);
+
+        const resolvedUrl = resolveAudioUrl(url);
+        const res = await fetch(resolvedUrl, { signal: controller.signal });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} loading audio take`);
+        }
+
+        let arrayBuffer: ArrayBuffer;
+        const totalBytes = Number(res.headers.get("content-length") ?? "0");
+        if (res.body && Number.isFinite(totalBytes) && totalBytes > 0) {
+          const reader = res.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let received = 0;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value || value.byteLength === 0) continue;
+              chunks.push(value);
+              received += value.byteLength;
+              if (isCurrent()) {
+                const loadPct = Math.min(
+                  50,
+                  Math.max(5, Math.round((received / totalBytes) * 50))
+                );
+                this.setDecodeState(key, { phase: "loading", progress: loadPct });
+              }
             }
-            console.warn("JamSync: could not load take audio", err);
+          } finally {
+            reader.releaseLock();
           }
-        )
+          const merged = new Uint8Array(received);
+          let offset = 0;
+          for (const chunk of chunks) {
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          arrayBuffer = merged.buffer;
+        } else {
+          arrayBuffer = await res.arrayBuffer();
+        }
+
+        if (!isCurrent()) return;
+
+        const byteLen = arrayBuffer.byteLength;
+        const decodeStartMs = performance.now();
+        this.setDecodeState(key, { phase: "decoding", progress: 52 });
+        const progressTimer = setInterval(() => {
+          if (!isCurrent()) {
+            clearInterval(progressTimer);
+            return;
+          }
+          this.setDecodeState(key, {
+            phase: "decoding",
+            progress: computeDecodeProgress(
+              performance.now() - decodeStartMs,
+              byteLen
+            ),
+          });
+        }, 75);
+
+        let buffer: AudioBuffer;
+        try {
+          buffer = await Tone.getContext().rawContext.decodeAudioData(
+            arrayBuffer
+          );
+        } finally {
+          clearInterval(progressTimer);
+        }
+
+        if (!isCurrent()) return;
+        this.buffers.set(key, buffer);
+        this.setDecodeState(key, { phase: "ready", progress: 100 });
+        this.syncClips(this.allClips);
+      })()
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          if (this.bufferLoadPromises.get(key) === loadPromise) {
+            this.buffers.delete(key); // retried on the next sync
+            this.setDecodeState(key, { phase: "error", progress: 0 });
+          }
+          console.warn("JamSync: could not load take audio", err);
+        })
         .finally(() => {
           if (this.bufferLoadPromises.get(key) === loadPromise) {
             this.bufferLoadPromises.delete(key);
             this.bufferLoadUrls.delete(key);
+            this.bufferLoadControllers.delete(key);
           }
         });
       this.bufferLoadPromises.set(key, loadPromise);
@@ -980,12 +1147,25 @@ class AudioEngine {
           maxSec,
           Math.max(0.04, beatsToSeconds(value.midi.durationBeats, this.bpm))
         );
-        synth.triggerAttackRelease(
-          value.midi.note,
-          durSec,
-          time,
-          Math.min(1, Math.max(0.05, value.midi.velocity))
-        );
+        const velocity = Math.min(1, Math.max(0.05, value.midi.velocity));
+        const routedExternally =
+          !this.isClipMuted(clip.id) &&
+          !this.getEffectivelyMutedOwners().has(clip.ownerId) &&
+          externalBridge.shouldRouteClipToMidiOut(clip.ownerId, this.localUserId);
+
+        if (routedExternally) {
+          externalBridge.scheduleClipNote(
+            clip.id,
+            value.midi.note,
+            velocity,
+            time,
+            durSec
+          );
+          if (externalBridge.shouldMuteLocalSynth()) {
+            return;
+          }
+        }
+        synth.triggerAttackRelease(value.midi.note, durSec, time, velocity);
       }, events);
 
       part.loop = false;
@@ -1054,6 +1234,7 @@ class AudioEngine {
   }
 
   private disposeClipResources(entry: ScheduledClipEntry): void {
+    externalBridge.cancelClipNotes(entry.clipId);
     if (entry.transportEventId !== undefined) {
       Tone.getTransport().clear(entry.transportEventId);
       entry.transportEventId = undefined;
@@ -1162,9 +1343,17 @@ class AudioEngine {
 
   disposeAll(): void {
     this.allClips = [];
+    for (const controller of this.bufferLoadControllers.values()) {
+      controller.abort();
+    }
+    this.bufferLoadControllers.clear();
     this.buffers.clear();
     this.bufferLoadPromises.clear();
     this.bufferLoadUrls.clear();
+    if (this.decodeStates.size > 0) {
+      this.decodeStates.clear();
+      this.emitDecodeState();
+    }
     this.stop();
     this.disposeRetiringClipsImmediately();
     for (const clipId of Array.from(this.scheduledClips.keys())) {

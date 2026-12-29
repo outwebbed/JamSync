@@ -3,9 +3,18 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useSyncExternalStore,
   type PointerEvent,
 } from "react";
-import { ChevronLeft, ChevronRight, Keyboard, Piano, X } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Keyboard,
+  Piano,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
 import {
   KEYBOARD_LAYOUTS,
   KEYBOARD_VIEW_SIZES,
@@ -16,6 +25,7 @@ import {
   type KeyboardKeySpec,
   type KeyboardViewSize,
 } from "../audio/keyboardLayout";
+import { externalBridge } from "../audio/midiBridge";
 import { synthManager } from "../audio/synth";
 import { useLocalStore } from "../store/useLocalStore";
 
@@ -48,6 +58,10 @@ export function VirtualKeyboard() {
   const setKeyboardKeyCount = useLocalStore((s) => s.setKeyboardKeyCount);
   const keyboardOctaveShift = useLocalStore((s) => s.keyboardOctaveShift);
   const setKeyboardOctaveShift = useLocalStore((s) => s.setKeyboardOctaveShift);
+  const bridge = useSyncExternalStore(
+    externalBridge.subscribe,
+    externalBridge.getSnapshot
+  );
 
   const activePointersRef = useRef<Map<number, string>>(new Map());
   const scrollerRef = useRef<HTMLDivElement | null>(null);
@@ -278,8 +292,47 @@ export function VirtualKeyboard() {
             </span>
             {midiDeviceName && (
               <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px]">
-                MIDI: {midiDeviceName}
+                MIDI In: {midiDeviceName}
               </span>
+            )}
+            {bridge.bridgeActive && (
+              <button
+                type="button"
+                data-testid="keyboard-polysynth-mute-toggle"
+                aria-pressed={bridge.muteLocalSynth}
+                onClick={() =>
+                  externalBridge.setMuteLocalSynth(!bridge.muteLocalSynth)
+                }
+                onKeyDown={stopSpace}
+                title={
+                  bridge.muteLocalSynth
+                    ? "Built-in PolySynth tones are muted while VST Bridge is active so they don't stack over your VST — click to unmute"
+                    : "Built-in PolySynth tones are audible alongside VST Bridge — click to mute"
+                }
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-400 ${
+                  bridge.muteLocalSynth
+                    ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/25"
+                    : "bg-sky-500/15 border-sky-500/35 text-sky-200 hover:bg-sky-500/25"
+                }`}
+              >
+                {bridge.muteLocalSynth ? (
+                  <VolumeX className="h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {bridge.midiOutputName
+                    ? `${bridge.midiOutputName} · `
+                    : "VST Bridge · "}
+                  Mute PolySynth
+                </span>
+                <span
+                  aria-hidden="true"
+                  className="rounded px-1 text-[10px] font-mono uppercase bg-black/25"
+                >
+                  {bridge.muteLocalSynth ? "On" : "Off"}
+                </span>
+              </button>
             )}
           </div>
 

@@ -65,3 +65,13 @@ export function encodeWavMono(pcm: Float32Array, sampleRate: number): Blob {
     type: "audio/wav",
   });
 }
+
+/** Encode 1- or 2-channel float PCM as a 16-bit PCM WAV blob. */
+export function encodeWavChannels(
+  channels: Float32Array[],
+  sampleRate: number
+): Blob {
+  return new Blob([encodeWavFromChannels(channels, sampleRate)], {
+    type: "audio/wav",
+  });
+}

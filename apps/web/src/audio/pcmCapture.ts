@@ -1,19 +1,31 @@
 import * as Tone from "tone";
 
-// Runs on the audio thread: forwards mic samples tagged with the AudioContext
-// frame they belong to, so takes can be cut on the exact Tone clock.
+// Runs on the audio thread: forwards 1- or 2-channel input samples tagged with
+// the AudioContext frame they belong to, so takes can be cut on the exact Tone clock.
 const WORKLET_SRC = `
 class JamsyncPcmTap extends AudioWorkletProcessor {
-  constructor() { super(); this.buf = new Float32Array(2048); this.n = 0; this.f0 = 0; }
+  constructor(options) {
+    super();
+    const ch = options && options.processorOptions && options.processorOptions.channelCount === 2 ? 2 : 1;
+    this.chCount = ch;
+    this.bufs = Array.from({ length: ch }, () => new Float32Array(2048));
+    this.n = 0;
+    this.f0 = 0;
+  }
   process(inputs) {
-    const ch = inputs[0] && inputs[0][0];
-    if (!ch) return true;
-    for (let i = 0; i < ch.length; i++) {
+    const input = inputs[0];
+    const ch0 = input && input[0];
+    if (!ch0) return true;
+    const ch1 = this.chCount === 2 ? (input[1] || ch0) : null;
+    for (let i = 0; i < ch0.length; i++) {
       if (this.n === 0) this.f0 = currentFrame + i;
-      this.buf[this.n++] = ch[i];
-      if (this.n === this.buf.length) {
-        this.port.postMessage({ frame: this.f0, data: this.buf }, [this.buf.buffer]);
-        this.buf = new Float32Array(2048);
+      this.bufs[0][this.n] = ch0[i];
+      if (ch1) this.bufs[1][this.n] = ch1[i];
+      this.n++;
+      if (this.n === this.bufs[0].length) {
+        const transfer = this.bufs.map((b) => b.buffer);
+        this.port.postMessage({ frame: this.f0, channels: this.bufs }, transfer);
+        this.bufs = Array.from({ length: this.chCount }, () => new Float32Array(2048));
         this.n = 0;
       }
     }
@@ -47,35 +59,39 @@ function ensureModule(): Promise<void> {
 
 interface Chunk {
   frame: number;
-  data: Float32Array;
+  channels: Float32Array[];
 }
 
 /**
- * Continuous mic PCM tap on Tone's AudioContext. Samples are indexed by
- * context frame (frame = time * sampleRate), so a take is just a slice.
+ * Continuous PCM tap on Tone's AudioContext (mono or stereo). Samples are
+ * indexed by context frame (frame = time * sampleRate), so a take is just a slice.
  */
 export class PcmCapture {
   readonly sampleRate: number;
+  readonly channelCount: 1 | 2;
   private chunks: Chunk[] = [];
   private disposed = false;
   private node: AudioWorkletNode;
   private source: MediaStreamAudioSourceNode;
   private sink: GainNode;
 
-  private constructor(stream: MediaStream) {
+  private constructor(stream: MediaStream, channelCount: 1 | 2) {
     const ctx = Tone.getContext();
     this.sampleRate = ctx.sampleRate;
+    this.channelCount = channelCount;
     this.source = ctx.createMediaStreamSource(stream);
     this.node = ctx.createAudioWorkletNode("jamsync-pcm-tap", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
-      channelCount: 1,
+      channelCount,
       channelCountMode: "explicit",
+      channelInterpretation: channelCount === 2 ? "discrete" : "speakers",
+      processorOptions: { channelCount },
     });
     this.node.port.onmessage = (e: MessageEvent<Chunk>) => {
       this.chunks.push(e.data);
     };
-    // Silent sink keeps the worklet pulled by the graph without monitoring the mic.
+    // Silent sink keeps the worklet pulled by the graph without monitoring the input.
     this.sink = ctx.createGain();
     this.sink.gain.value = 0;
     this.source.connect(this.node);
@@ -83,15 +99,22 @@ export class PcmCapture {
     Tone.connect(this.sink, Tone.getDestination());
   }
 
-  static async create(stream: MediaStream): Promise<PcmCapture> {
+  static async create(
+    stream: MediaStream,
+    options?: { stereo?: boolean }
+  ): Promise<PcmCapture> {
     await ensureModule();
-    return new PcmCapture(stream);
+    const trackChannels = stream.getAudioTracks()[0]?.getSettings().channelCount;
+    const useStereo =
+      Boolean(options?.stereo) && (trackChannels === undefined || trackChannels >= 2);
+    return new PcmCapture(stream, useStereo ? 2 : 1);
   }
 
   /** One past the newest captured frame. */
   latestFrame(): number {
     const last = this.chunks[this.chunks.length - 1];
-    return last ? last.frame + last.data.length : 0;
+    const len = last?.channels[0]?.length ?? 0;
+    return last ? last.frame + len : 0;
   }
 
   /** Resolves once frames up to `frame` arrived, on dispose, or after `timeoutMs`. */
@@ -106,23 +129,41 @@ export class PcmCapture {
     }
   }
 
-  /** Copy `length` frames from `startFrame`; gaps / not-yet-captured frames are silence. */
-  slice(startFrame: number, length: number): Float32Array<ArrayBuffer> {
-    const out = new Float32Array(length);
+  /** Copy `length` frames from `startFrame` for all captured channels (1 or 2). */
+  sliceChannels(
+    startFrame: number,
+    length: number
+  ): Float32Array<ArrayBuffer>[] {
+    const outs: Float32Array<ArrayBuffer>[] = Array.from(
+      { length: this.channelCount },
+      () => new Float32Array(length)
+    );
     const end = startFrame + length;
     for (const c of this.chunks) {
-      const cEnd = c.frame + c.data.length;
+      const ch0 = c.channels[0];
+      if (!ch0) continue;
+      const cEnd = c.frame + ch0.length;
       if (cEnd <= startFrame || c.frame >= end) continue;
       const from = Math.max(startFrame, c.frame);
       const to = Math.min(end, cEnd);
-      out.set(c.data.subarray(from - c.frame, to - c.frame), from - startFrame);
+      for (let ch = 0; ch < this.channelCount; ch++) {
+        const src = c.channels[ch] ?? ch0;
+        outs[ch]!.set(src.subarray(from - c.frame, to - c.frame), from - startFrame);
+      }
     }
-    return out;
+    return outs;
+  }
+
+  /** Copy `length` mono frames from `startFrame`; gaps / not-yet-captured frames are silence. */
+  slice(startFrame: number, length: number): Float32Array<ArrayBuffer> {
+    return this.sliceChannels(startFrame, length)[0] ?? new Float32Array(length);
   }
 
   /** Drop chunks that end before `frame`. */
   release(frame: number): void {
-    this.chunks = this.chunks.filter((c) => c.frame + c.data.length > frame);
+    this.chunks = this.chunks.filter(
+      (c) => c.frame + (c.channels[0]?.length ?? 0) > frame
+    );
   }
 
   dispose(): void {
