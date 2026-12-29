@@ -223,10 +223,11 @@ function WaveformCanvas({
         ctx.strokeStyle = "#f4f4f5";
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 3]);
+        let seamCount = 0;
         for (
           let seamBeat = cycleBeats;
-          seamBeat < safeDisplayDur - 1e-3;
-          seamBeat += cycleBeats
+          seamBeat < safeDisplayDur - 1e-3 && seamCount < 256;
+          seamBeat += cycleBeats, seamCount += 1
         ) {
           const seamX = Math.round((seamBeat / safeDisplayDur) * width) + 0.5;
           ctx.beginPath();
@@ -413,24 +414,54 @@ export function ClipBlock({
   const committedSourceOffsetBeats = getClipSourceOffsetBeats(clip);
 
   const isLocallyResizing = localResizePreview !== null;
+  const safeRemoteStart =
+    remoteDrag !== null && Number.isFinite(remoteDrag.previewStartBeat)
+      ? Math.min(
+          Math.max(0, totalBeats - 0.25),
+          Math.max(0, remoteDrag.previewStartBeat)
+        )
+      : null;
+  const safeRemoteDuration =
+    remoteDrag !== null &&
+    typeof remoteDrag.previewDurationBeats === "number" &&
+    Number.isFinite(remoteDrag.previewDurationBeats)
+      ? Math.min(
+          Math.max(0.25, totalBeats - (safeRemoteStart ?? clip.startBeat)),
+          Math.max(0.25, remoteDrag.previewDurationBeats)
+        )
+      : null;
+  const safeRemoteOffset =
+    remoteDrag !== null &&
+    typeof remoteDrag.previewSourceOffsetBeats === "number" &&
+    Number.isFinite(remoteDrag.previewSourceOffsetBeats)
+      ? Math.min(
+          Math.max(0, sourceDurationBeats - 0.25),
+          Math.max(0, remoteDrag.previewSourceOffsetBeats)
+        )
+      : null;
+
   const isRemoteResizing =
     !isLocallyResizing &&
     localDragStartBeat === null &&
-    remoteDrag !== null &&
-    remoteDrag.previewDurationBeats !== undefined;
+    safeRemoteDuration !== null;
 
   const displayStartBeat =
     localResizePreview?.startBeat ??
     localDragStartBeat ??
-    remoteDrag?.previewStartBeat ??
+    safeRemoteStart ??
     clip.startBeat;
-  const displayDurationBeats =
-    localResizePreview?.durationBeats ??
-    (isRemoteResizing ? remoteDrag!.previewDurationBeats! : clip.durationBeats);
+  const displayDurationBeats = Math.min(
+    Math.max(0.25, totalBeats - displayStartBeat),
+    Math.max(
+      0.25,
+      localResizePreview?.durationBeats ??
+        (isRemoteResizing ? safeRemoteDuration! : clip.durationBeats)
+    )
+  );
   const displaySourceOffsetBeats =
     localResizePreview?.sourceOffsetBeats ??
-    (isRemoteResizing && remoteDrag?.previewSourceOffsetBeats !== undefined
-      ? remoteDrag.previewSourceOffsetBeats
+    (isRemoteResizing && safeRemoteOffset !== null
+      ? safeRemoteOffset
       : committedSourceOffsetBeats);
 
   const isBeingDragged =
@@ -946,7 +977,7 @@ export function ClipBlock({
                 if (displayDurationBeats > cycleBeats + 1e-3) {
                   for (
                     let seam = cycleBeats;
-                    seam < displayDurationBeats - 1e-3;
+                    seam < displayDurationBeats - 1e-3 && seamPcts.length < 256;
                     seam += cycleBeats
                   ) {
                     seamPcts.push((seam / displayDurationBeats) * 100);

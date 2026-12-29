@@ -317,9 +317,10 @@ export function computeResizedClipBounds(
   const clipEnd = Math.min(loopLen, input.startBeat + input.durationBeats);
   const rawStart = input.startBeat + input.deltaBeats;
   const snappedStart = quantizeBeat(rawStart, step);
-  // Cannot reveal before beat 0 of the source recording, and cannot trim past source end - minDur.
+  // Cannot reveal before beat 0 of the source recording, and cannot trim past source end - minDur,
+  // while preserving an existing finer offset if the user switched to a coarser snap grid.
   const minStartBySource = input.startBeat - sourceOffsetBeats;
-  const maxOffset = Math.max(0, sourceDurationBeats - minDur);
+  const maxOffset = Math.max(sourceOffsetBeats, sourceDurationBeats - minDur);
   const maxStartBySource = input.startBeat + (maxOffset - sourceOffsetBeats);
   const minStart = Math.max(0, minStartBySource);
   const maxStart = Math.max(
@@ -328,6 +329,14 @@ export function computeResizedClipBounds(
   );
   const clampedStart = Math.min(maxStart, Math.max(minStart, snappedStart));
   const shift = clampedStart - input.startBeat;
+  if (Math.abs(shift) <= 1e-6) {
+    return {
+      startBeat: Number(input.startBeat.toFixed(4)),
+      durationBeats: Number(input.durationBeats.toFixed(4)),
+      sourceOffsetBeats,
+      sourceDurationBeats,
+    };
+  }
   const nextOffset = Number(
     Math.min(maxOffset, Math.max(0, sourceOffsetBeats + shift)).toFixed(4)
   );
@@ -339,6 +348,24 @@ export function computeResizedClipBounds(
     sourceOffsetBeats: nextOffset,
     sourceDurationBeats,
   };
+}
+
+/**
+ * Map a clip's `sourceStartBeat` proportionally into seconds within the
+ * recorded `AudioBuffer` duration, independent of timeline tempo changes.
+ */
+export function mapClipSourceOffsetToSeconds(
+  sourceStartBeat: number,
+  sourceDurationBeats: number,
+  bufferDurationSec: number
+): number {
+  if (!Number.isFinite(bufferDurationSec) || bufferDurationSec <= 0) return 0;
+  const safeSourceDur = Math.max(0.25, sourceDurationBeats);
+  const ratio = Math.min(
+    1,
+    Math.max(0, Number.isFinite(sourceStartBeat) ? sourceStartBeat / safeSourceDur : 0)
+  );
+  return ratio * bufferDurationSec;
 }
 
 export interface ExpandedAudioSegment {
@@ -438,10 +465,15 @@ export function expandMidiClipNotes(
   ) {
     const cyclePlayable = Math.min(cycle, totalPlayable - cycleStart);
     for (const n of notes) {
-      if (n.timeBeat < offset - 1e-4 || n.timeBeat >= sourceWindowEnd - 1e-4) {
+      const noteStart = n.timeBeat;
+      const noteEnd = n.timeBeat + Math.max(0.01, n.durationBeats);
+      if (noteEnd <= offset + 1e-4 || noteStart >= sourceWindowEnd - 1e-4) {
         continue;
       }
-      const inCycleBeat = Math.max(0, n.timeBeat - offset);
+      const clippedStart = Math.max(offset, noteStart);
+      const clippedEnd = Math.min(sourceWindowEnd, noteEnd);
+      const clippedDur = Math.max(0.01, clippedEnd - clippedStart);
+      const inCycleBeat = Math.max(0, clippedStart - offset);
       if (inCycleBeat >= cyclePlayable - 1e-4) continue;
       const clipRelativeBeat = cycleStart + inCycleBeat;
       const timelineBeat = clip.startBeat + clipRelativeBeat;
@@ -450,11 +482,19 @@ export function expandMidiClipNotes(
         0.01,
         Math.min(cyclePlayable - inCycleBeat, loopLen - timelineBeat)
       );
+      const effectiveNote: MidiNote =
+        clippedStart > noteStart + 1e-4 || clippedDur < n.durationBeats - 1e-4
+          ? {
+              ...n,
+              timeBeat: Number(clippedStart.toFixed(4)),
+              durationBeats: Number(clippedDur.toFixed(4)),
+            }
+          : n;
       events.push({
         timelineBeat: Number(timelineBeat.toFixed(4)),
         clipRelativeBeat: Number(clipRelativeBeat.toFixed(4)),
         remainingBeats: Number(remainingBeats.toFixed(4)),
-        note: n,
+        note: effectiveNote,
         iteration,
       });
     }

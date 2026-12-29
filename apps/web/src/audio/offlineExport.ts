@@ -5,8 +5,10 @@ import {
   clampBpm,
   expandAudioClipSegments,
   expandMidiClipNotes,
+  getClipSourceDurationBeats,
   isClipMutedByPartnerMode,
   loopDurationSeconds,
+  mapClipSourceOffsetToSeconds,
   totalLoopBeats,
   type Clip,
   type ContributorTrack,
@@ -359,11 +361,13 @@ async function renderClipsOffline(params: {
         if (!decoded) continue;
 
         const segments = expandAudioClipSegments(clip, loopBars);
+        const sourceDurationBeats = getClipSourceDurationBeats(clip);
         for (let pass = 0; pass < totalPasses; pass++) {
           for (const seg of segments) {
-            const offsetSec = Math.max(
-              0,
-              beatsToSeconds(seg.sourceStartBeat, safeBpm)
+            const offsetSec = mapClipSourceOffsetToSeconds(
+              seg.sourceStartBeat,
+              sourceDurationBeats,
+              decoded.duration
             );
             if (offsetSec >= decoded.duration - 0.005) continue;
             const segDurSec = Math.max(
