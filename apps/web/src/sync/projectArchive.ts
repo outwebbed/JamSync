@@ -2,9 +2,11 @@ import { strFromU8, strToU8, unzip, zip, type AsyncZippable } from "fflate";
 import {
   ALLOWED_LOOP_BARS,
   CONTRIBUTOR_COLORS,
+  MAX_FREEJAM_BARS_CEILING,
   MIDI_QUANTIZE_GRIDS,
   clampBpm,
   clampQuantizeSwing,
+  parseSessionMode,
   totalLoopBeats,
   type Clip,
   type ContributorTrack,
@@ -12,6 +14,7 @@ import {
   type MidiNote,
   type MidiQuantizeGrid,
   type SessionMeta,
+  type SessionMode,
   type Subtrack,
 } from "@jamsync/shared";
 import { HASH_RE, getBlob, sha256Hex } from "../audio/blobStore";
@@ -30,9 +33,7 @@ const MAX_CLIPS = 512;
 const MAX_MIDI_NOTES_PER_CLIP = 4096;
 const MAX_PEAKS_PER_CLIP = 512;
 const LEGACY_FETCH_TIMEOUT_MS = 15_000;
-const MAX_SUPPORTED_LOOP_BEATS = totalLoopBeats(
-  Math.max(...ALLOWED_LOOP_BARS)
-);
+const MAX_SUPPORTED_LOOP_BEATS = totalLoopBeats(MAX_FREEJAM_BARS_CEILING);
 
 export interface ProjectManifestAudioEntry {
   hash: string;
@@ -49,6 +50,7 @@ export interface ProjectManifest {
   meta: {
     bpm: number;
     loopBars: LoopBars;
+    mode?: SessionMode;
   };
   tracks: ContributorTrack[];
   subtracks: Subtrack[];
@@ -524,6 +526,7 @@ export async function exportProjectArchive(
     meta: {
       bpm: safeBpm,
       loopBars: safeLoopBars,
+      mode: parseSessionMode(meta.mode),
     },
     tracks: portableTracks,
     subtracks: portableSubtracks,
@@ -691,9 +694,10 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
       : {};
   const bpm = clampBpm(Number(rawMeta.bpm));
   const loopBars = coerceLoopBars(rawMeta.loopBars);
+  const mode = parseSessionMode(rawMeta.mode);
   // Validate clip positions, durations, and MIDI notes against the maximum
-  // supported loop geometry (8 bars) so shortening the playback loop before
-  // export never truncates clips or drops notes on import.
+  // supported timeline geometry (up to 240 bars for FreeJam) so switching mode
+  // or shortening the SyncLoop before export never truncates clips on import.
   const maxGeometryBeats = MAX_SUPPORTED_LOOP_BEATS;
 
   const rawTracks = Array.isArray(obj.tracks) ? obj.tracks : [];
@@ -918,7 +922,7 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
       typeof obj.sourceRoomId === "string" && obj.sourceRoomId.trim()
         ? obj.sourceRoomId.trim().slice(0, 64)
         : "imported-room",
-    meta: { bpm, loopBars },
+    meta: { bpm, loopBars, mode },
     tracks,
     subtracks,
     clips,

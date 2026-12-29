@@ -154,7 +154,7 @@ export const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
         id: "loop-bars",
         keys: ["Shift", "L"],
         label: "Loop Length",
-        description: "Cycle session loop length (2 → 4 → 8 bars)",
+        description: "Cycle SyncLoop length (2 → 4 → 8 → 16 → 32 bars)",
       },
     ],
   },
@@ -238,6 +238,10 @@ export const QUICK_TIPS: readonly QuickTip[] = [
   {
     title: "Glitch-free live clip edits",
     body: "Drag clips horizontally to rearrange them on the beat grid. Moving an actively playing clip shows an amber Next loop badge and swaps cleanly at the loop boundary.",
+  },
+  {
+    title: "SyncLoop vs. FreeJam mode",
+    body: "Use SyncLoop for tight 2–32 bar repeating grooves, or switch to FreeJam to record linearly up to 5 minutes—streaming 4-bar chunks to collaborators so they can jump in live without stopping.",
   },
   {
     title: "Continuous vs. Count-in takes",

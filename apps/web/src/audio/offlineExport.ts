@@ -3,16 +3,20 @@ import { zip, type AsyncZippable } from "fflate";
 import {
   beatsToSeconds,
   clampBpm,
+  computeFreeJamExportBars,
   expandAudioClipSegments,
   expandMidiClipNotes,
   getClipSourceDurationBeats,
   isClipMutedByPartnerMode,
   loopDurationSeconds,
   mapClipSourceOffsetToSeconds,
+  maxFreeJamBars,
+  parseSessionMode,
   totalLoopBeats,
   type Clip,
   type ContributorTrack,
   type PartnerMuteMode,
+  type SessionMode,
   type Subtrack,
 } from "@jamsync/shared";
 import type { LocalMixerOverride } from "../store/useLocalStore";
@@ -31,6 +35,7 @@ export interface AudioExportOptions {
   isPrivateRoom: boolean;
   bpm: number;
   loopBars: number;
+  sessionMode?: SessionMode;
   tracks: ContributorTrack[];
   subtracks: Subtrack[];
   clips: Clip[];
@@ -275,6 +280,7 @@ async function renderClipsOffline(params: {
   bpm: number;
   loopBars: number;
   repeats: ExportRepeats;
+  isFreeJam: boolean;
   audioBuffers: Map<string, AudioBuffer>;
   trackGains?: Map<string, number>;
   useMasterLimiter: boolean;
@@ -284,6 +290,7 @@ async function renderClipsOffline(params: {
     bpm,
     loopBars,
     repeats,
+    isFreeJam,
     audioBuffers,
     trackGains,
     useMasterLimiter,
@@ -292,11 +299,12 @@ async function renderClipsOffline(params: {
   const loopBeats = totalLoopBeats(loopBars);
   const loopSec = loopDurationSeconds(loopBars, safeBpm);
 
-  // Seamless 1x loop: render a 1-loop warm-up pass followed by the exported
-  // pass and crop the second pass so MIDI release tails at bar N wrap naturally
-  // onto beat 1 without cutting off.
-  const seamlessLoop = repeats === 1;
-  const totalPasses = seamlessLoop ? 2 : repeats;
+  // Seamless 1x loop in SyncLoop mode: render a 1-loop warm-up pass followed by
+  // the exported pass and crop the second pass so MIDI release tails at bar N
+  // wrap naturally onto beat 1 without cutting off.
+  // In FreeJam mode, render one linear pass with a 0.5s release tail.
+  const seamlessLoop = !isFreeJam && repeats === 1;
+  const totalPasses = isFreeJam ? 1 : seamlessLoop ? 2 : repeats;
   const tailSec = seamlessLoop ? 0 : 0.5;
   const renderSec = loopSec * totalPasses + tailSec;
 
@@ -397,7 +405,10 @@ async function renderClipsOffline(params: {
   const loopSamples = Math.max(1, Math.round(loopSec * EXPORT_SAMPLE_RATE));
   const outSamples = seamlessLoop
     ? loopSamples
-    : Math.max(1, Math.round((loopSec * repeats + tailSec) * EXPORT_SAMPLE_RATE));
+    : Math.max(
+        1,
+        Math.round((loopSec * (isFreeJam ? 1 : repeats) + tailSec) * EXPORT_SAMPLE_RATE)
+      );
 
   const raw = toneBuf.get();
   if (!raw) {
@@ -457,6 +468,7 @@ export async function exportSessionAudio(
     isPrivateRoom,
     bpm,
     loopBars,
+    sessionMode,
     tracks,
     subtracks,
     clips,
@@ -475,7 +487,10 @@ export async function exportSessionAudio(
   } = options;
 
   const safeBpm = clampBpm(bpm);
-  const loopBeats = totalLoopBeats(loopBars);
+  const isFreeJam = parseSessionMode(sessionMode) === "freejam";
+  const maxAllowedBeats = totalLoopBeats(
+    isFreeJam ? maxFreeJamBars(safeBpm) : loopBars
+  );
   const safeRoom = sanitizeName(roomId, "jamsync").toLowerCase();
   const ext = format;
   const mimeType = format === "mp3" ? "audio/mpeg" : "audio/wav";
@@ -507,10 +522,10 @@ export async function exportSessionAudio(
   );
   const hasSubtrackSolo = respectLocalMixer && soloedSubtrackIds.size > 0;
 
-  // Exclude clips starting outside the current loop before decoding/scheduling
+  // Exclude clips starting outside the current timeline before decoding/scheduling
   const audibleClips = clips.filter((clip) => {
     if (clip.muted) return false;
-    if (clip.startBeat < 0 || clip.startBeat >= loopBeats) return false;
+    if (clip.startBeat < 0 || clip.startBeat >= maxAllowedBeats) return false;
     if (!respectLocalMixer) return true;
     if (mutedOwnerIds.has(clip.ownerId)) return false;
     if (localSubtrackMutes[clip.subtrackId]) return false;
@@ -533,9 +548,16 @@ export async function exportSessionAudio(
 
   if (audibleClips.length === 0) {
     throw new Error(
-      "No audible clips to export within the current loop. Record a take or unmute at least one lane."
+      isFreeJam
+        ? "No audible clips to export in this FreeJam session. Record a take or unmute at least one lane."
+        : "No audible clips to export within the current loop. Record a take or unmute at least one lane."
     );
   }
+
+  const effectiveBars = isFreeJam
+    ? computeFreeJamExportBars(safeBpm, audibleClips)
+    : loopBars;
+  const effectiveRepeats: ExportRepeats = isFreeJam ? 1 : repeats;
 
   onProgress?.("Decoding audio takes…", 8);
   const { buffers: audioBuffers, skippedAudioCount } =
@@ -543,7 +565,7 @@ export async function exportSessionAudio(
 
   const playableClips = audibleClips.filter((clip) => {
     if (clip.type === "midi") {
-      return hasPlayableMidiInLoop(clip, loopBars);
+      return hasPlayableMidiInLoop(clip, effectiveBars);
     }
     const key = clipAudioKey(clip);
     return Boolean(key && audioBuffers.has(key));
@@ -553,7 +575,9 @@ export async function exportSessionAudio(
     throw new Error(
       skippedAudioCount > 0
         ? "No playable audio or MIDI notes found — selected audio recordings are still fetching or unavailable."
-        : "No playable audio or MIDI notes found within the current loop."
+        : isFreeJam
+          ? "No playable audio or MIDI notes found in this FreeJam session."
+          : "No playable audio or MIDI notes found within the current loop."
     );
   }
 
@@ -563,8 +587,9 @@ export async function exportSessionAudio(
     const mixChannels = await renderClipsOffline({
       clips: playableClips,
       bpm: safeBpm,
-      loopBars,
-      repeats,
+      loopBars: effectiveBars,
+      repeats: effectiveRepeats,
+      isFreeJam,
       audioBuffers,
       trackGains: trackGainById,
       useMasterLimiter: true,
@@ -602,8 +627,14 @@ export async function exportSessionAudio(
   const totalFiles = 1 + activeTrackIds.size + activeSubtracks.length;
 
   // Enforce upfront ZIP memory budget so huge multi-pass WAV stem exports fail cleanly
-  const loopSec = loopDurationSeconds(loopBars, safeBpm);
-  const outputSec = repeats === 1 ? loopSec : loopSec * repeats + 0.5;
+  const loopSec = loopDurationSeconds(effectiveBars, safeBpm);
+  const outputSec =
+    isFreeJam
+      ? loopSec + 0.5
+      : effectiveRepeats === 1
+        ? loopSec
+        : loopSec * effectiveRepeats + 0.5;
+  const applyFadeTail = isFreeJam || effectiveRepeats > 1;
   const bytesPerSec =
     format === "wav"
       ? EXPORT_SAMPLE_RATE * 4
@@ -639,8 +670,9 @@ export async function exportSessionAudio(
     const stereo = await renderClipsOffline({
       clips: clipsBySubtrack.get(st.id) ?? [],
       bpm: safeBpm,
-      loopBars,
-      repeats,
+      loopBars: effectiveBars,
+      repeats: effectiveRepeats,
+      isFreeJam,
       audioBuffers,
       useMasterLimiter: false,
     });
@@ -656,7 +688,7 @@ export async function exportSessionAudio(
     if (respectLocalMixer) {
       scaleStereoInPlace(stereo, trackGain);
     }
-    if (repeats > 1) {
+    if (applyFadeTail) {
       applyTailFade(stereo, EXPORT_SAMPLE_RATE);
     }
 
@@ -675,7 +707,7 @@ export async function exportSessionAudio(
     if (!trackBuf) continue;
     addStereoInto(masterMix, trackBuf, 1);
     applyPeakCeiling(trackBuf);
-    if (repeats > 1) {
+    if (applyFadeTail) {
       applyTailFade(trackBuf, EXPORT_SAMPLE_RATE);
     }
     const prefix = String(trackIdx).padStart(2, "0");
@@ -701,7 +733,7 @@ export async function exportSessionAudio(
 
   onProgress?.(`Encoding Master Mix (${format.toUpperCase()})…`, 92);
   applyPeakCeiling(masterMix);
-  if (repeats > 1) {
+  if (applyFadeTail) {
     applyTailFade(masterMix, EXPORT_SAMPLE_RATE);
   }
   zipEntries[uniqueStemPath("", "00-Master-Mix", ext, usedPaths)] = [

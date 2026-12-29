@@ -9,6 +9,8 @@ import {
   BEATS_PER_BAR,
   DEFAULT_BPM,
   DEFAULT_LOOP_BARS,
+  DEFAULT_SESSION_MODE,
+  MAX_FREEJAM_SECONDS,
   beatsToSeconds,
   beatsToToneTime,
   clampBpm,
@@ -18,12 +20,15 @@ import {
   getClipSourceOffsetBeats,
   isClipMutedByPartnerMode,
   mapClipSourceOffsetToSeconds,
+  maxFreeJamBars,
+  parseSessionMode,
   secondsToBeats,
   totalLoopBeats,
   type Clip,
   type ContributorTrack,
   type MidiNote,
   type PartnerMuteMode,
+  type SessionMode,
 } from "@jamsync/shared";
 
 const AUDIO_BUFFER_WAIT_TIMEOUT_MS = 2500;
@@ -73,7 +78,11 @@ function audioBufferKey(
   return clip.audioHash ?? clip.audioUrl ?? null;
 }
 
-function clipSignature(clip: Clip, loopBars: number): string {
+function clipSignature(
+  clip: Clip,
+  effectiveBars: number,
+  sessionMode: SessionMode
+): string {
   const midiKey = clip.midiNotes
     ? clip.midiNotes
         .map(
@@ -87,7 +96,7 @@ function clipSignature(clip: Clip, loopBars: number): string {
   const audioKey = clip.audioHash ?? clip.audioUrl ?? "";
   const sourceOffset = getClipSourceOffsetBeats(clip).toFixed(4);
   const sourceDuration = getClipSourceDurationBeats(clip).toFixed(4);
-  return `${loopBars}|${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${sourceOffset}|${sourceDuration}|${audioKey}|${midiKey}`;
+  return `${sessionMode}|${effectiveBars}|${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${sourceOffset}|${sourceDuration}|${audioKey}|${midiKey}`;
 }
 
 const METRONOME_GAIN = 0.45;
@@ -107,7 +116,10 @@ class AudioEngine {
   private playRequestId = 0;
   private bpm = DEFAULT_BPM;
   private loopBars: number = DEFAULT_LOOP_BARS;
+  private sessionMode: SessionMode = DEFAULT_SESSION_MODE;
   private metronomeEnabled = true;
+  private onMaxDurationReached: (() => void) | null = null;
+  private maxDurationTriggered = false;
 
   private metronomeSynth: Tone.MembraneSynth | null = null;
   private metronomeGain: Tone.Gain | null = null;
@@ -157,6 +169,47 @@ class AudioEngine {
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
     this.pendingListener = listener;
+  }
+
+  setOnMaxDurationReached(listener: (() => void) | null): void {
+    this.onMaxDurationReached = listener;
+  }
+
+  getSessionMode(): SessionMode {
+    return this.sessionMode;
+  }
+
+  getMaxTimelineBars(): number {
+    return this.sessionMode === "freejam"
+      ? maxFreeJamBars(this.bpm)
+      : this.loopBars;
+  }
+
+  setSessionMode(nextMode: SessionMode): void {
+    const safeMode = parseSessionMode(nextMode);
+    if (this.sessionMode === safeMode) return;
+    this.sessionMode = safeMode;
+    this.maxDurationTriggered = false;
+    if (!this.started) return;
+
+    const transport = Tone.getTransport();
+    const rawBeat = secondsToBeats(transport.seconds, this.bpm);
+    this.configureTransport();
+
+    if (safeMode === "syncloop") {
+      if (rawBeat >= totalLoopBeats(this.loopBars)) {
+        transport.seconds = 0;
+        this.stopActivePlayback();
+        this.flushPendingSwapsImmediately();
+      }
+    } else {
+      // Linear FreeJam mode does not emit "loopStart"; flush any queued swaps now.
+      this.flushPendingSwapsImmediately();
+    }
+
+    if (this.allClips.length > 0) {
+      this.syncClips(this.allClips);
+    }
   }
 
   /** Subscribe to real-time audio clip fetch/decode state updates (`useSyncExternalStore`). */
@@ -379,7 +432,7 @@ class AudioEngine {
     const transport = Tone.getTransport();
     transport.bpm.value = this.bpm;
     transport.timeSignature = [BEATS_PER_BAR, 4];
-    transport.loop = true;
+    transport.loop = this.sessionMode === "syncloop";
     transport.loopStart = 0;
     transport.loopEnd = `${this.loopBars}:0:0`;
   }
@@ -392,6 +445,29 @@ class AudioEngine {
     }
     this.ensureMetronome();
     this.metronomeEventId = transport.scheduleRepeat((time) => {
+      if (this.sessionMode === "freejam") {
+        const capSec = beatsToSeconds(
+          totalLoopBeats(maxFreeJamBars(this.bpm)),
+          this.bpm
+        );
+        const effectiveCap = Math.min(MAX_FREEJAM_SECONDS, capSec);
+        if (transport.seconds >= effectiveCap - 0.05) {
+          if (!this.maxDurationTriggered) {
+            this.maxDurationTriggered = true;
+            setTimeout(() => {
+              if (
+                this.sessionMode === "freejam" &&
+                this.isPlaying() &&
+                Tone.getTransport().seconds >= effectiveCap - 0.2
+              ) {
+                this.pause();
+                this.onMaxDurationReached?.();
+              }
+            }, 0);
+          }
+          return;
+        }
+      }
       if (!this.metronomeEnabled || !this.metronomeSynth) return;
       const currentBeat = Math.round(this.getBeatAtTransportTime());
       const isDownbeat = currentBeat % BEATS_PER_BAR === 0;
@@ -428,6 +504,9 @@ class AudioEngine {
     this.bpm = safeBpm;
     if (!this.started) return;
     Tone.getTransport().bpm.value = safeBpm;
+    if (this.sessionMode === "freejam" && this.allClips.length > 0) {
+      this.syncClips(this.allClips);
+    }
   }
 
   getBpm(): number {
@@ -446,12 +525,12 @@ class AudioEngine {
     // shortening the loop past the playhead is not masked by modulo wrapping.
     const rawBeat = secondsToBeats(transport.seconds, this.bpm);
     this.loopBars = safeBars;
-    transport.loop = true;
+    transport.loop = this.sessionMode === "syncloop";
     transport.loopStart = 0;
     transport.loopEnd = `${safeBars}:0:0`;
 
-    // If transport is past the shortened loop boundary, wrap cleanly
-    if (rawBeat >= totalLoopBeats(safeBars)) {
+    // If transport is past the shortened loop boundary in SyncLoop mode, wrap cleanly
+    if (this.sessionMode === "syncloop" && rawBeat >= totalLoopBeats(safeBars)) {
       transport.seconds = 0;
       this.stopActivePlayback();
       this.flushPendingSwapsImmediately();
@@ -573,6 +652,16 @@ class AudioEngine {
     }
     if (playRequestId !== this.playRequestId) return false;
     const transport = Tone.getTransport();
+    if (this.sessionMode === "freejam") {
+      const capSec = Math.min(
+        MAX_FREEJAM_SECONDS,
+        beatsToSeconds(totalLoopBeats(maxFreeJamBars(this.bpm)), this.bpm)
+      );
+      if (transport.seconds >= capSec - 0.1) {
+        transport.seconds = 0;
+      }
+      this.maxDurationTriggered = false;
+    }
     if (transport.state !== "started") {
       transport.start();
     }
@@ -597,6 +686,7 @@ class AudioEngine {
     const transport = Tone.getTransport();
     transport.stop();
     transport.seconds = 0;
+    this.maxDurationTriggered = false;
     this.metronomeBeatCounter = 0;
     this.stopActivePlayback();
     this.flushPendingSwapsImmediately();
@@ -622,14 +712,18 @@ class AudioEngine {
   }
 
   /**
-   * Next bar line (beat within the loop, wrapping to 0) at least `minLeadSec`
-   * ahead of the playhead, so scheduling it is never late.
+   * Next bar line (wrapping to 0 in SyncLoop, or linear unwrapped in FreeJam)
+   * at least `minLeadSec` ahead of the playhead, so scheduling it is never late.
    */
   getNextBarBeat(minLeadSec = 0.12): number {
-    const loopLen = totalLoopBeats(this.loopBars);
     const beat = this.getCurrentBeat();
     let next = Math.ceil(beat / BEATS_PER_BAR) * BEATS_PER_BAR;
     if (beatsToSeconds(next - beat, this.bpm) < minLeadSec) next += BEATS_PER_BAR;
+    if (this.sessionMode === "freejam") {
+      const maxBeats = totalLoopBeats(maxFreeJamBars(this.bpm));
+      return Math.min(Math.max(0, maxBeats - BEATS_PER_BAR), next);
+    }
+    const loopLen = totalLoopBeats(this.loopBars);
     return next % loopLen;
   }
 
@@ -652,9 +746,16 @@ class AudioEngine {
   }
 
   private applySeekBeat(beat: number): void {
+    this.stopActivePlayback();
+    this.maxDurationTriggered = false;
+    if (this.sessionMode === "freejam") {
+      const maxBeats = totalLoopBeats(maxFreeJamBars(this.bpm));
+      const clamped = Math.max(0, Math.min(Math.max(0, maxBeats - 0.25), beat));
+      Tone.getTransport().seconds = beatsToSeconds(clamped, this.bpm);
+      return;
+    }
     const loopLen = totalLoopBeats(this.loopBars);
     const wrapped = ((beat % loopLen) + loopLen) % loopLen;
-    this.stopActivePlayback();
     Tone.getTransport().seconds = beatsToSeconds(wrapped, this.bpm);
   }
 
@@ -701,17 +802,25 @@ class AudioEngine {
   }
 
   private getBeatAtTransportTime(): number {
-    const loopLen = totalLoopBeats(this.loopBars);
     const rawBeats = secondsToBeats(Tone.getTransport().seconds, this.bpm);
+    if (this.sessionMode === "freejam") {
+      const maxBeats = totalLoopBeats(maxFreeJamBars(this.bpm));
+      return Math.max(0, Math.min(maxBeats, rawBeats));
+    }
+    const loopLen = totalLoopBeats(this.loopBars);
     return ((rawBeats % loopLen) + loopLen) % loopLen;
   }
 
   /**
-   * Returns smooth floating-point beat in [0, loopBars * 4) for 60fps UI playhead.
+   * Returns smooth floating-point beat in [0, effectiveBars * 4) for 60fps UI playhead.
    */
   getCurrentBeat(): number {
     if (!this.started) {
       if (this.pendingSeekBeat === null) return 0;
+      if (this.sessionMode === "freejam") {
+        const maxBeats = totalLoopBeats(maxFreeJamBars(this.bpm));
+        return Math.max(0, Math.min(maxBeats, this.pendingSeekBeat));
+      }
       const loopLen = totalLoopBeats(this.loopBars);
       return ((this.pendingSeekBeat % loopLen) + loopLen) % loopLen;
     }
@@ -831,17 +940,22 @@ class AudioEngine {
 
     const playing = this.isPlaying();
     const currentBeat = this.getCurrentBeat();
+    const effectiveBars = this.getMaxTimelineBars();
+    const isFreeJam = this.sessionMode === "freejam";
 
     // 2. Schedule new or changed clips with boundary safety
     for (const clip of clips) {
-      const sig = clipSignature(clip, this.loopBars);
+      const sig = clipSignature(clip, effectiveBars, this.sessionMode);
       const existing = this.scheduledClips.get(clip.id);
       const pending = this.pendingSwaps.get(clip.id);
 
       if (existing && existing.signature === sig && !pending) {
         continue; // Unchanged
       }
-      if (pending && clipSignature(pending.clip, this.loopBars) === sig) {
+      if (
+        pending &&
+        clipSignature(pending.clip, effectiveBars, this.sessionMode) === sig
+      ) {
         continue; // Already queued identically for next loop
       }
 
@@ -855,8 +969,13 @@ class AudioEngine {
         existing!.startBeat <= currentBeat + 0.02 &&
         currentBeat < existing!.startBeat + existing!.clip.durationBeats;
 
-      if (!playing || (aheadOfPlayhead && !existingActivelyPlaying)) {
-        // Safe to apply immediately on the current pass
+      if (
+        isFreeJam ||
+        !playing ||
+        (aheadOfPlayhead && !existingActivelyPlaying)
+      ) {
+        // Safe to apply immediately on the current pass (and in linear FreeJam
+        // mode, where Tone.Transport.loop is false so "loopStart" never fires).
         this.cancelPendingSwap(clip.id);
         this.disposeScheduledClip(clip.id);
         this.scheduleClipNow(clip);
@@ -882,6 +1001,7 @@ class AudioEngine {
       // Keep playing the outgoing take until its replacement can be heard.
       if (next.some((c) => !this.ensureLoaded(c))) continue;
       if (
+        !isFreeJam &&
         playing &&
         (this.deferredMutes.has(clipId) ||
           next.some((c) => this.pendingSwaps.has(c.id)))
@@ -1127,7 +1247,8 @@ class AudioEngine {
 
   private scheduleClipNow(clip: Clip): void {
     const channel = this.getOrCreateTrackChannel(clip.ownerId);
-    const sig = clipSignature(clip, this.loopBars);
+    const effectiveBars = this.getMaxTimelineBars();
+    const sig = clipSignature(clip, effectiveBars, this.sessionMode);
 
     if (clip.type === "midi") {
       const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
@@ -1142,7 +1263,7 @@ class AudioEngine {
       }).connect(muteGain);
       synth.volume.value = -6;
 
-      const expanded = expandMidiClipNotes(clip, this.loopBars);
+      const expanded = expandMidiClipNotes(clip, effectiveBars);
       const events: ScheduledMidiEvent[] = expanded.map((ev) => ({
         time: beatsToToneTime(ev.timelineBeat),
         midi: ev.note,
@@ -1197,7 +1318,7 @@ class AudioEngine {
     const key = audioBufferKey(clip);
     const buffer = key ? this.buffers.get(key) : null;
     if (clip.type === "audio" && buffer) {
-      const segments = expandAudioClipSegments(clip, this.loopBars);
+      const segments = expandAudioClipSegments(clip, effectiveBars);
       if (segments.length === 0) return;
       const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
       const makePlayer = () =>

@@ -5,11 +5,12 @@ import {
   type DialogHTMLAttributes,
   type RefObject,
 } from "react";
-import type {
-  Clip,
-  ContributorTrack,
-  SessionMeta,
-  Subtrack,
+import {
+  parseSessionMode,
+  type Clip,
+  type ContributorTrack,
+  type SessionMeta,
+  type Subtrack,
 } from "@jamsync/shared";
 import {
   AlertTriangle,
@@ -292,10 +293,13 @@ export function ProjectTransferDialog({
               <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5 grid grid-cols-3 gap-2 text-center">
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                    Tempo / Loop
+                    Tempo / Mode
                   </div>
                   <div className="text-sm font-mono font-semibold text-zinc-100">
-                    {meta.bpm} BPM · {meta.loopBars}b
+                    {meta.bpm} BPM ·{" "}
+                    {parseSessionMode(meta.mode) === "freejam"
+                      ? "FreeJam"
+                      : `${meta.loopBars}b`}
                   </div>
                 </div>
                 <div>
@@ -460,7 +464,10 @@ export function ProjectTransferDialog({
                       </span>
                       <span className="font-mono text-zinc-300">
                         {parsedBundle.manifest.meta.bpm} BPM ·{" "}
-                        {parsedBundle.manifest.meta.loopBars}b
+                        {parseSessionMode(parsedBundle.manifest.meta.mode) ===
+                        "freejam"
+                          ? "FreeJam"
+                          : `${parsedBundle.manifest.meta.loopBars}b`}
                       </span>
                     </div>
                     <div className="text-zinc-400">
@@ -538,8 +545,11 @@ export function ProjectTransferDialog({
                         className="accent-sky-400 cursor-pointer"
                       />
                       <span>
-                        Apply project BPM ({parsedBundle.manifest.meta.bpm}) &
-                        loop length ({parsedBundle.manifest.meta.loopBars} bars)
+                        Apply project BPM ({parsedBundle.manifest.meta.bpm}) &{" "}
+                        {parseSessionMode(parsedBundle.manifest.meta.mode) ===
+                        "freejam"
+                          ? "FreeJam mode"
+                          : `SyncLoop (${parsedBundle.manifest.meta.loopBars} bars)`}
                       </span>
                     </label>
                   </div>

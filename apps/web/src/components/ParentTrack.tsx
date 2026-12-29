@@ -132,7 +132,7 @@ export function ParentTrack({
             width: TRACK_HEADER_WIDTH_PX,
             borderLeftColor: track.color,
           }}
-          className="shrink-0 border-r border-zinc-800 border-l-4 px-2.5 py-2 flex flex-col justify-center gap-1"
+          className="sticky left-0 z-[25] shrink-0 border-r border-zinc-800 border-l-4 bg-zinc-900 px-2.5 py-2 flex flex-col justify-center gap-1"
         >
           <div className="flex items-center justify-between gap-1.5">
             <button

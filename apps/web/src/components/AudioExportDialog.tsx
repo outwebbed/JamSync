@@ -4,11 +4,15 @@ import {
   type DialogHTMLAttributes,
   type RefObject,
 } from "react";
-import type {
-  Clip,
-  ContributorTrack,
-  SessionMeta,
-  Subtrack,
+import {
+  computeFreeJamExportBars,
+  formatElapsedClock,
+  loopDurationSeconds,
+  parseSessionMode,
+  type Clip,
+  type ContributorTrack,
+  type SessionMeta,
+  type Subtrack,
 } from "@jamsync/shared";
 import {
   AlertTriangle,
@@ -119,6 +123,15 @@ export function AudioExportDialog({
     if (!exporting) dialogRef.current?.close();
   };
 
+  const sessionMode = parseSessionMode(meta.mode);
+  const isFreeJam = sessionMode === "freejam";
+  const freeJamExportBars = isFreeJam
+    ? computeFreeJamExportBars(meta.bpm, clips)
+    : meta.loopBars;
+  const freeJamDurationLabel = formatElapsedClock(
+    loopDurationSeconds(freeJamExportBars, meta.bpm)
+  );
+
   const handleExport = async () => {
     setExporting(true);
     setNotice(null);
@@ -129,6 +142,7 @@ export function AudioExportDialog({
         isPrivateRoom,
         bpm: meta.bpm,
         loopBars: meta.loopBars,
+        sessionMode,
         tracks,
         subtracks,
         clips,
@@ -198,7 +212,10 @@ export function AudioExportDialog({
                 Export Audio (WAV / MP3)
               </h2>
               <p className="text-[11px] text-zinc-400">
-                Offline render at 48 kHz · {meta.bpm} BPM · {meta.loopBars} bars
+                Offline render at 48 kHz · {meta.bpm} BPM ·{" "}
+                {isFreeJam
+                  ? `FreeJam ${freeJamExportBars} bars (${freeJamDurationLabel})`
+                  : `${meta.loopBars} bars`}{" "}
                 ({activeClipCount} active clip{activeClipCount === 1 ? "" : "s"})
               </p>
             </div>
@@ -297,26 +314,35 @@ export function AudioExportDialog({
 
             <div className="space-y-1.5">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Loop Passes
+                {isFreeJam ? "Timeline Span" : "Loop Passes"}
               </div>
-              <div className="grid grid-cols-3 gap-1 rounded-xl border border-zinc-800 bg-zinc-950/60 p-1">
-                {([1, 2, 4] as const).map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    aria-pressed={repeats === n}
-                    disabled={exporting}
-                    onClick={() => setRepeats(n)}
-                    className={`h-8 rounded-lg text-xs font-mono font-semibold transition cursor-pointer ${
-                      repeats === n
-                        ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    {n}×
-                  </button>
-                ))}
-              </div>
+              {isFreeJam ? (
+                <div className="h-10 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 flex items-center justify-between text-xs font-mono text-emerald-300">
+                  <span>Linear 1×</span>
+                  <span>
+                    {freeJamExportBars}b · {freeJamDurationLabel}
+                  </span>
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-1 rounded-xl border border-zinc-800 bg-zinc-950/60 p-1">
+                  {([1, 2, 4] as const).map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      aria-pressed={repeats === n}
+                      disabled={exporting}
+                      onClick={() => setRepeats(n)}
+                      className={`h-8 rounded-lg text-xs font-mono font-semibold transition cursor-pointer ${
+                        repeats === n
+                          ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {n}×
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 

@@ -1,9 +1,13 @@
 import * as Tone from "tone";
 import {
+  BEATS_PER_BAR,
+  FREEJAM_CHUNK_BARS,
   beatsToSeconds,
+  maxFreeJamBars,
   secondsToBeats,
   totalLoopBeats,
   type MidiNote,
+  type SessionMode,
 } from "@jamsync/shared";
 import { audioEngine } from "./engine";
 import { getCompensationSec } from "./latency";
@@ -21,12 +25,16 @@ export type ContinuousTake =
       /** 1 (mono) or 2 (stereo) captured PCM channels. */
       channels: Float32Array<ArrayBuffer>[];
       sampleRate: number;
+      /** True when emitted as a sequential non-muting chunk in FreeJam mode. */
+      isFreeJamChunk?: boolean;
     }
   | {
       kind: "midi";
       startBeat: number;
       durationBeats: number;
       midiNotes: MidiNote[];
+      /** True when emitted as a sequential non-muting chunk in FreeJam mode. */
+      isFreeJamChunk?: boolean;
     };
 
 export interface ContinuousHooks {
@@ -36,23 +44,28 @@ export interface ContinuousHooks {
   onArmed(startBeat: number): void;
   /** The scheduled bar line was reached; recording is live. */
   onStarted(): void;
-  /** One finished pass. Awaited, so takes arrive in order. */
+  /** One finished pass (or 4-bar FreeJam chunk). Awaited, so takes arrive in order. */
   onTake(take: ContinuousTake, signal: AbortSignal): void | Promise<void>;
   /** Session over (stopped, cancelled, or failed to start). */
   onFinished(): void;
+  /** Optional callback when a FreeJam recording hits the 5-minute timeline cap. */
+  onMaxDurationReached?: () => void;
   onError(message: string): void;
 }
 
 interface Pass {
   time: number; // AudioContext time the pass began
-  beat: number; // loop beat the pass began at
+  beat: number; // timeline beat the pass began at
 }
 
 interface Session {
   kind: "audio" | "midi";
+  mode: SessionMode;
   hooks: ContinuousHooks;
   bpm: number;
   loopLen: number;
+  maxBeats: number;
+  chunkBeats: number;
   compSec: number;
   capture: PcmCapture | null;
   /** Releases this session's own mic lease (never anyone else's). */
@@ -61,6 +74,7 @@ interface Session {
   /** Shared by repeated stop() calls while finalizing. */
   stopping: Promise<void> | null;
   startEventId: number | null;
+  chunkEventId: number | null;
   offLoopStart: (() => void) | null;
   pass: Pass | null;
   chain: Promise<void>;
@@ -92,16 +106,20 @@ class ContinuousRecorder {
     }
     const session: Session = {
       kind,
+      mode: "syncloop",
       hooks,
       // Set just before the start beat is scheduled.
       bpm: 0,
       loopLen: 0,
+      maxBeats: 0,
+      chunkBeats: FREEJAM_CHUNK_BARS * BEATS_PER_BAR,
       compSec: 0,
       capture: null,
       releaseMic: null,
       abortCtl: new AbortController(),
       stopping: null,
       startEventId: null,
+      chunkEventId: null,
       offLoopStart: null,
       pass: null,
       chain: Promise.resolve(),
@@ -133,8 +151,13 @@ class ContinuousRecorder {
 
       // Read these only now: the permission prompt can outlast a peer's tempo or
       // loop change, and a suspended context reports no output latency.
+      session.mode = audioEngine.getSessionMode();
       session.bpm = audioEngine.getBpm();
       session.loopLen = totalLoopBeats(audioEngine.getLoopBars());
+      session.maxBeats =
+        session.mode === "freejam"
+          ? totalLoopBeats(maxFreeJamBars(session.bpm))
+          : session.loopLen;
       session.compSec =
         kind === "audio"
           ? getCompensationSec() + externalBridge.getExtraLatencySec()
@@ -142,6 +165,18 @@ class ContinuousRecorder {
 
       // Never restart a running transport; only start one that is not playing.
       const playing = audioEngine.isPlaying();
+      if (
+        session.mode === "freejam" &&
+        playing &&
+        audioEngine.getCurrentBeat() >= session.maxBeats - BEATS_PER_BAR
+      ) {
+        session.hooks.onError(
+          "Near the 5:00 FreeJam ceiling — press Stop to rewind before starting a new take."
+        );
+        this.teardown(session);
+        return;
+      }
+
       const startBeat = playing ? audioEngine.getNextBarBeat() : 0;
       session.startEventId = audioEngine.scheduleOnceAtBeat(startBeat, (time) =>
         this.begin(session, startBeat, time)
@@ -176,17 +211,24 @@ class ContinuousRecorder {
   }
 
   private async finalize(session: Session, pass: Pass): Promise<void> {
-
     // Close the partial pass now (before any transport stop), rounded to the beat grid.
+    if (session.chunkEventId !== null) {
+      audioEngine.clearEvent(session.chunkEventId);
+      session.chunkEventId = null;
+    }
     session.offLoopStart?.();
     session.offLoopStart = null;
     // immediate(), not now(): now() is ahead by the scheduling look-ahead.
     const elapsed = secondsToBeats(Tone.immediate() - pass.time, session.bpm);
+    const maxRemaining =
+      session.mode === "freejam"
+        ? session.maxBeats - pass.beat
+        : session.loopLen - pass.beat;
     // Minimum length is judged before rounding: 0.6 beat is not a take.
     const beats =
       elapsed < MIN_TAKE_BEATS
         ? 0
-        : Math.min(session.loopLen - pass.beat, Math.round(elapsed));
+        : Math.min(maxRemaining, Math.round(elapsed));
     this.endPass(session, pass, beats, false);
     session.pass = null;
     try {
@@ -201,8 +243,60 @@ class ContinuousRecorder {
     session.startEventId = null;
     session.pass = { time, beat: startBeat };
     if (session.kind === "midi") synthManager.startCapture(startBeat, time);
-    session.offLoopStart = audioEngine.onLoopStart((t) => this.wrap(session, t));
+    if (session.mode === "freejam") {
+      this.scheduleNextFreeJamChunk(session);
+    } else {
+      session.offLoopStart = audioEngine.onLoopStart((t) => this.wrap(session, t));
+    }
     session.hooks.onStarted();
+  }
+
+  private scheduleNextFreeJamChunk(session: Session): void {
+    const pass = session.pass;
+    if (this.session !== session || !pass) return;
+    // Align chunk boundaries to the global 4-bar FreeJam grid so collaborators
+    // who jump in on any bar line stream cleanly aligned sequential chunks.
+    const alignedNext =
+      (Math.floor(pass.beat / session.chunkBeats) + 1) * session.chunkBeats;
+    const boundaryBeat = Math.min(session.maxBeats, alignedNext);
+    if (boundaryBeat <= pass.beat) {
+      void this.stop();
+      return;
+    }
+    session.chunkEventId = audioEngine.scheduleOnceAtBeat(boundaryBeat, (time) =>
+      this.handleFreeJamBoundary(session, boundaryBeat, time)
+    );
+  }
+
+  private handleFreeJamBoundary(
+    session: Session,
+    boundaryBeat: number,
+    time: number
+  ): void {
+    session.chunkEventId = null;
+    const pass = session.pass;
+    if (this.session !== session || !pass) return;
+    const beats = boundaryBeat - pass.beat;
+    const reachedCap = boundaryBeat >= session.maxBeats;
+
+    if (reachedCap) {
+      session.pass = null;
+      this.endPass(session, pass, beats, false, time, boundaryBeat);
+      session.stopping = (async () => {
+        try {
+          await session.chain;
+        } finally {
+          audioEngine.pause();
+          session.hooks.onMaxDurationReached?.();
+          this.teardown(session);
+        }
+      })();
+      return;
+    }
+
+    session.pass = { time, beat: boundaryBeat };
+    this.endPass(session, pass, beats, true, time, boundaryBeat);
+    this.scheduleNextFreeJamChunk(session);
   }
 
   private wrap(session: Session, time: number): void {
@@ -212,22 +306,24 @@ class ContinuousRecorder {
     if (Math.abs(time - pass.time) < 0.01) return;
     const beats = session.loopLen - pass.beat;
     session.pass = { time, beat: 0 };
-    this.endPass(session, pass, beats, true, time);
+    this.endPass(session, pass, beats, true, time, 0);
   }
 
-  /** Turn one pass into a take (queued so takes are delivered in order). */
+  /** Turn one pass (or FreeJam chunk) into a take (queued so takes arrive in order). */
   private endPass(
     session: Session,
     pass: Pass,
     durationBeats: number,
     continuing: boolean,
-    nextPassTime = 0
+    nextPassTime = 0,
+    nextStartBeat = 0
   ): void {
+    const isFreeJamChunk = session.mode === "freejam";
     if (session.kind === "midi") {
       // MIDI notes are only in memory: always roll the capture, then filter.
       const r = synthManager.rollCapture(
         durationBeats,
-        continuing ? 0 : null,
+        continuing ? nextStartBeat : null,
         nextPassTime
       );
       if (durationBeats < MIN_TAKE_BEATS || r.midiNotes.length === 0) return;
@@ -236,6 +332,7 @@ class ContinuousRecorder {
         startBeat: pass.beat,
         durationBeats,
         midiNotes: r.midiNotes,
+        ...(isFreeJamChunk ? { isFreeJamChunk: true } : {}),
       };
       session.chain = session.chain.then(() => {
         if (session.abortCtl.signal.aborted) return;
@@ -266,6 +363,7 @@ class ContinuousRecorder {
           pcm,
           channels,
           sampleRate: sr,
+          ...(isFreeJamChunk ? { isFreeJamChunk: true } : {}),
         },
         signal
       );
@@ -293,6 +391,10 @@ class ContinuousRecorder {
     if (session.startEventId !== null) {
       audioEngine.clearEvent(session.startEventId);
       session.startEventId = null;
+    }
+    if (session.chunkEventId !== null) {
+      audioEngine.clearEvent(session.chunkEventId);
+      session.chunkEventId = null;
     }
     session.offLoopStart?.();
     session.offLoopStart = null;

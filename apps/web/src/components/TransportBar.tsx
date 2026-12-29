@@ -2,12 +2,17 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   ALLOWED_LOOP_BARS,
   BEATS_PER_BAR,
+  FREEJAM_CHUNK_BARS,
   MAX_BPM,
+  MAX_FREEJAM_SECONDS,
   MIN_BPM,
+  beatsToSeconds,
   formatBarBeat,
+  formatElapsedClock,
   nextTimelineSnapBeats,
   snapBeatsToGridLabel,
   totalLoopBeats,
+  type SessionMode,
 } from "@jamsync/shared";
 import {
   Cable,
@@ -22,6 +27,8 @@ import {
   LockOpen,
   Pause,
   Play,
+  Radio,
+  Repeat,
   Square,
 } from "lucide-react";
 import { audioEngine } from "../audio/engine";
@@ -46,11 +53,13 @@ interface TransportBarProps {
   roomKey?: string;
   bpm: number;
   loopBars: number;
+  sessionMode: SessionMode;
   syncStatus: SyncStatus;
   shortcutsEnabled?: boolean;
   partnerClipIds?: string[];
   onChangeBpm: (bpm: number) => void;
   onChangeLoopBars: (bars: number) => void;
+  onChangeSessionMode: (mode: SessionMode) => void;
   onTogglePlay: () => void;
   onStop: () => void;
   onToggleRecord?: () => void;
@@ -84,11 +93,13 @@ export function TransportBar({
   roomKey = "",
   bpm,
   loopBars,
+  sessionMode,
   syncStatus,
   shortcutsEnabled = true,
   partnerClipIds = [],
   onChangeBpm,
   onChangeLoopBars,
+  onChangeSessionMode,
   onTogglePlay,
   onStop,
   onToggleRecord,
@@ -97,6 +108,7 @@ export function TransportBar({
   onOpenAudioExport,
 }: TransportBarProps) {
   const isPrivateRoom = roomKey.length > 0;
+  const isFreeJam = sessionMode === "freejam";
   const isPlaying = useLocalStore((s) => s.isPlaying);
   const isRecording = useLocalStore((s) => s.isRecording);
   const countInBeat = useLocalStore((s) => s.countInBeat);
@@ -114,6 +126,8 @@ export function TransportBar({
   const setPartnerMuteMode = useLocalStore((s) => s.setPartnerMuteMode);
 
   const [barBeatDisplay, setBarBeatDisplay] = useState("1.1");
+  const [elapsedDisplay, setElapsedDisplay] = useState("0:00");
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [currentBeatInBar, setCurrentBeatInBar] = useState(0);
   const [copiedLink, setCopiedLink] = useState(false);
   const [armedLeft, setArmedLeft] = useState(0);
@@ -145,26 +159,40 @@ export function TransportBar({
     const loopLen = totalLoopBeats(loopBars);
     let frameId = 0;
     const tick = () => {
-      const left =
-        (armedStartBeat - audioEngine.getCurrentBeat() + loopLen) % loopLen;
+      const current = audioEngine.getCurrentBeat();
+      const left = isFreeJam
+        ? Math.max(0, armedStartBeat - current)
+        : (armedStartBeat - current + loopLen) % loopLen;
       setArmedLeft(Math.max(1, Math.ceil(left)));
       frameId = requestAnimationFrame(tick);
     };
     frameId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frameId);
-  }, [armedStartBeat, loopBars]);
+  }, [armedStartBeat, isFreeJam, loopBars]);
 
-  // Smooth rAF readout for Bar.Beat display & beat-locked visual metronome pips
+  // Smooth rAF readout for Bar.Beat display, FreeJam clock & beat-locked visual metronome pips
   useEffect(() => {
     let frameId = 0;
     let lastFormatted = "";
     let lastBeatIdx = -1;
+    let lastSec = -1;
     const tick = () => {
       const beat = audioEngine.getCurrentBeat();
       const formatted = formatBarBeat(beat);
       if (formatted !== lastFormatted) {
         lastFormatted = formatted;
         setBarBeatDisplay(formatted);
+      }
+      if (isFreeJam) {
+        const sec = Math.min(
+          MAX_FREEJAM_SECONDS,
+          Math.max(0, Math.floor(beatsToSeconds(beat, bpm)))
+        );
+        if (sec !== lastSec) {
+          lastSec = sec;
+          setElapsedSeconds(sec);
+          setElapsedDisplay(formatElapsedClock(sec));
+        }
       }
       const beatIdx =
         ((Math.floor(beat) % BEATS_PER_BAR) + BEATS_PER_BAR) % BEATS_PER_BAR;
@@ -176,7 +204,7 @@ export function TransportBar({
     };
     frameId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frameId);
-  }, []);
+  }, [bpm, isFreeJam]);
 
   // Global keyboard shortcuts (capture phase for Shift+<key>, R, Home, and ? so
   // they never trigger QWERTY synth notes; bubble phase for unshifted Space so
@@ -229,7 +257,7 @@ export function TransportBar({
           if (!e.repeat) onToggleRecord();
           break;
         case "toggle-record-mode":
-          if (recordBusy) return;
+          if (recordBusy || isFreeJam) return;
           e.preventDefault();
           e.stopPropagation();
           if (!e.repeat) {
@@ -257,7 +285,7 @@ export function TransportBar({
           if (!e.repeat) setSnapBeats(nextTimelineSnapBeats(snapBeats));
           break;
         case "cycle-loop-bars": {
-          if (recordBusy) return;
+          if (recordBusy || isFreeJam) return;
           e.preventDefault();
           e.stopPropagation();
           if (!e.repeat) {
@@ -326,6 +354,7 @@ export function TransportBar({
     };
   }, [
     canRecord,
+    isFreeJam,
     loopBars,
     metronomeEnabled,
     onChangeLoopBars,
@@ -504,9 +533,11 @@ export function TransportBar({
             title={
               !canRecord
                 ? "Arm one of your subtracks to record (R)"
-                : recordMode === "continuous"
-                  ? "Record into armed subtrack: starts on the next bar, one take per loop pass (R)"
-                  : "Record into armed subtrack with 1-bar count-in (R)"
+                : isFreeJam
+                  ? `FreeJam linear record: streams ${FREEJAM_CHUNK_BARS}-bar chunks continuously up to 5:00 so collaborators can join in live (R)`
+                  : recordMode === "continuous"
+                    ? "Record into armed subtrack: starts on the next bar, one take per loop pass (R)"
+                    : "Record into armed subtrack with 1-bar count-in (R)"
             }
             className={`h-9 px-3.5 rounded-lg font-medium text-sm flex items-center gap-2 transition ${
               recordBusy
@@ -531,35 +562,46 @@ export function TransportBar({
           </button>
         )}
 
-        {/* Record mode: continuous (default) vs 1-bar count-in */}
-        <div
-          className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 h-9"
-          title="Continuous: keep looping, start on the next bar, one take per pass. Count-in: restart loop with a 1-bar count-in, record one pass. (Shift+R)"
-        >
-          {(["continuous", "countin"] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              data-testid={`mode-${mode}`}
-              disabled={recordBusy}
-              onClick={() => setRecordMode(mode)}
-              className={`px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition cursor-pointer disabled:cursor-not-allowed ${
-                recordMode === mode
-                  ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              {mode === "continuous" ? "Continuous" : "Count-in"}
-            </button>
-          ))}
-        </div>
+        {/* Record mode: SyncLoop (Continuous vs Count-in) or FreeJam 4-bar streaming */}
+        {isFreeJam ? (
+          <div
+            data-testid="freejam-stream-badge"
+            title={`FreeJam streams gap-free ${FREEJAM_CHUNK_BARS}-bar chunks to peers while you keep playing (up to 5:00 max)`}
+            className="flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 h-9 text-[11px] font-medium text-emerald-300 whitespace-nowrap"
+          >
+            <Radio className="h-3.5 w-3.5 shrink-0" />
+            <span>{FREEJAM_CHUNK_BARS}b Stream</span>
+          </div>
+        ) : (
+          <div
+            className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 h-9"
+            title="Continuous: keep looping, start on the next bar, one take per pass. Count-in: restart loop with a 1-bar count-in, record one pass. (Shift+R)"
+          >
+            {(["continuous", "countin"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                data-testid={`mode-${mode}`}
+                disabled={recordBusy}
+                onClick={() => setRecordMode(mode)}
+                className={`px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition cursor-pointer disabled:cursor-not-allowed ${
+                  recordMode === mode
+                    ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {mode === "continuous" ? "Continuous" : "Count-in"}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Bar.Beat Readout */}
         <div className="px-3 h-9 rounded-lg border border-zinc-800 bg-zinc-900 flex items-center gap-2 font-mono">
           <span className="text-[10px] uppercase tracking-wider text-zinc-500">
             Pos
           </span>
-          <span className="text-sm font-semibold text-sky-400 w-8 text-right tabular-nums">
+          <span className="text-sm font-semibold text-sky-400 min-w-[2.75rem] text-right tabular-nums">
             {barBeatDisplay}
           </span>
         </div>
@@ -669,29 +711,99 @@ export function TransportBar({
           />
         </div>
 
-        {/* Loop Bars Selector */}
+        {/* Session Mode Switcher: SyncLoop (default) vs FreeJam (linear up to 5 min) */}
         <div
+          role="group"
+          aria-label="JamSync session mode"
           className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 h-9"
-          title="Cycle loop length: 2, 4, or 8 bars (Shift+L)"
+          title={
+            recordBusy
+              ? "Stop recording before switching session mode"
+              : "Switch between SyncLoop (2–32 bar loop) and FreeJam (linear continuous jam up to 5:00)"
+          }
         >
-          <span className="px-2 text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">
-            Loop
-          </span>
-          {ALLOWED_LOOP_BARS.map((bars) => (
-            <button
-              key={bars}
-              type="button"
-              onClick={() => onChangeLoopBars(bars)}
-              className={`px-2 py-1 rounded-md text-xs font-mono font-semibold transition cursor-pointer ${
-                loopBars === bars
-                  ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              {bars}b
-            </button>
-          ))}
+          <button
+            type="button"
+            data-testid="mode-syncloop-btn"
+            aria-pressed={!isFreeJam}
+            disabled={recordBusy}
+            onClick={() => onChangeSessionMode("syncloop")}
+            onKeyDown={(e) => {
+              if (e.code === "Space") e.stopPropagation();
+            }}
+            className={`px-2 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+              !isFreeJam
+                ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Repeat className="h-3 w-3 shrink-0" />
+            <span>SyncLoop</span>
+          </button>
+          <button
+            type="button"
+            data-testid="mode-freejam-btn"
+            aria-pressed={isFreeJam}
+            disabled={recordBusy}
+            onClick={() => onChangeSessionMode("freejam")}
+            onKeyDown={(e) => {
+              if (e.code === "Space") e.stopPropagation();
+            }}
+            className={`px-2 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+              isFreeJam
+                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Radio className="h-3 w-3 shrink-0" />
+            <span>FreeJam</span>
+          </button>
         </div>
+
+        {/* Loop Bars Selector (SyncLoop) or Elapsed Cap Readout (FreeJam) */}
+        {isFreeJam ? (
+          <div
+            data-testid="freejam-clock"
+            title="FreeJam linear session elapsed time (5:00 maximum cap to keep browser storage bounded)"
+            className={`flex items-center gap-1.5 rounded-lg border px-2.5 h-9 font-mono text-xs tabular-nums ${
+              elapsedSeconds >= MAX_FREEJAM_SECONDS - 30
+                ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+            }`}
+          >
+            <span className="font-semibold">{elapsedDisplay}</span>
+            <span className="text-zinc-500">/</span>
+            <span className="text-zinc-400">
+              {formatElapsedClock(MAX_FREEJAM_SECONDS)}
+            </span>
+          </div>
+        ) : (
+          <div
+            className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 h-9"
+            title="Cycle loop length: 2, 4, 8, 16, or 32 bars (Shift+L)"
+          >
+            <span className="px-2 text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">
+              Loop
+            </span>
+            {ALLOWED_LOOP_BARS.map((bars) => (
+              <button
+                key={bars}
+                type="button"
+                data-testid={`loop-bars-${bars}`}
+                aria-pressed={loopBars === bars}
+                disabled={recordBusy}
+                onClick={() => onChangeLoopBars(bars)}
+                className={`px-2 py-1 rounded-md text-xs font-mono font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                  loopBars === bars
+                    ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {bars}b
+              </button>
+            ))}
+          </div>
+        )}
 
         <LatencyPopover />
 

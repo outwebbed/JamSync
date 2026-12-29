@@ -2,9 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   DEFAULT_BPM,
   DEFAULT_LOOP_BARS,
+  DEFAULT_SESSION_MODE,
   clampBpm,
   clampQuantizeSwing,
   getClipSourceDurationBeats,
+  maxFreeJamBars,
+  parseSessionMode,
   quantizeMidiNotes,
   totalLoopBeats,
   type Clip,
@@ -12,6 +15,7 @@ import {
   type ContributorTrack,
   type MidiQuantizeGrid,
   type SessionMeta,
+  type SessionMode,
   type Subtrack,
   type UserAwareness,
 } from "@jamsync/shared";
@@ -55,6 +59,7 @@ export function useSession({
     id: roomId,
     bpm: DEFAULT_BPM,
     loopBars: DEFAULT_LOOP_BARS,
+    mode: DEFAULT_SESSION_MODE,
   });
   const [tracks, setTracks] = useState<ContributorTrack[]>([]);
   const [subtracks, setSubtracks] = useState<Subtrack[]>([]);
@@ -69,6 +74,9 @@ export function useSession({
         }
         if (!client.metaMap.has("loopBars")) {
           client.metaMap.set("loopBars", DEFAULT_LOOP_BARS);
+        }
+        if (!client.metaMap.has("mode")) {
+          client.metaMap.set("mode", DEFAULT_SESSION_MODE);
         }
 
         const existingTrack = client.tracksMap.get(userId);
@@ -155,6 +163,7 @@ export function useSession({
 
       audioEngine.setBpm(nextMeta.bpm);
       audioEngine.setLoopBars(nextMeta.loopBars);
+      audioEngine.setSessionMode(parseSessionMode(nextMeta.mode));
       // Hash-addressed takes get their blob: URL once local/peer bytes exist.
       audioEngine.syncClips(clipAudio.playable(nextClips));
     };
@@ -227,6 +236,16 @@ export function useSession({
     if (!client) return;
     client.doc.transact(() => {
       client.metaMap.set("loopBars", bars);
+    });
+  }, []);
+
+  const setSessionMode = useCallback((mode: SessionMode) => {
+    const safeMode = parseSessionMode(mode);
+    audioEngine.setSessionMode(safeMode);
+    const client = clientRef.current;
+    if (!client) return;
+    client.doc.transact(() => {
+      client.metaMap.set("mode", safeMode);
     });
   }, []);
 
@@ -480,11 +499,20 @@ export function useSession({
       if (!existing || existing.ownerId !== userId) return;
 
       const rawLoopBars = client.metaMap.get("loopBars");
-      const loopLen = totalLoopBeats(
-        typeof rawLoopBars === "number" && Number.isFinite(rawLoopBars)
-          ? rawLoopBars
-          : DEFAULT_LOOP_BARS
+      const rawBpm = client.metaMap.get("bpm");
+      const mode = parseSessionMode(client.metaMap.get("mode"));
+      const safeBpm = clampBpm(
+        typeof rawBpm === "number" && Number.isFinite(rawBpm)
+          ? rawBpm
+          : DEFAULT_BPM
       );
+      const effectiveBars =
+        mode === "freejam"
+          ? maxFreeJamBars(safeBpm)
+          : typeof rawLoopBars === "number" && Number.isFinite(rawLoopBars)
+            ? rawLoopBars
+            : DEFAULT_LOOP_BARS;
+      const loopLen = totalLoopBeats(effectiveBars);
       const sourceDurationBeats = Number(
         Math.max(
           0.25,
@@ -660,10 +688,13 @@ export function useSession({
         const { manifest } = bundle;
         if (applyTempoAndLoop) {
           const safeBpm = clampBpm(manifest.meta.bpm);
+          const nextMode = parseSessionMode(manifest.meta.mode);
           client.metaMap.set("bpm", safeBpm);
           client.metaMap.set("loopBars", manifest.meta.loopBars);
+          client.metaMap.set("mode", nextMode);
           audioEngine.setBpm(safeBpm);
           audioEngine.setLoopBars(manifest.meta.loopBars);
+          audioEngine.setSessionMode(nextMode);
         }
 
         const sourceTrackById = new Map(
@@ -805,6 +836,7 @@ export function useSession({
     awarenessUsers,
     setBpm,
     setLoopBars,
+    setSessionMode,
     toggleTrackExpanded,
     addSubtrack,
     renameSubtrack,
