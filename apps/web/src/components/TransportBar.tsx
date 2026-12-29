@@ -4,6 +4,8 @@ import {
   MAX_BPM,
   MIN_BPM,
   formatBarBeat,
+  nextTimelineSnapBeats,
+  snapBeatsToGridLabel,
   totalLoopBeats,
 } from "@jamsync/shared";
 import {
@@ -234,7 +236,7 @@ export function TransportBar({
         case "toggle-snap":
           e.preventDefault();
           e.stopPropagation();
-          if (!e.repeat) setSnapBeats(snapBeats === 0.5 ? 1 : 0.5);
+          if (!e.repeat) setSnapBeats(nextTimelineSnapBeats(snapBeats));
           break;
         case "cycle-loop-bars": {
           if (recordBusy) return;
@@ -592,11 +594,11 @@ export function TransportBar({
         {/* Snap Grid */}
         <button
           type="button"
-          onClick={() => setSnapBeats(snapBeats === 0.5 ? 1 : 0.5)}
-          title="Toggle clip drag snap grid: 1/2 beat vs 1 beat (Shift+G)"
+          onClick={() => setSnapBeats(nextTimelineSnapBeats(snapBeats))}
+          title="Cycle clip drag & resize snap grid: 1/4, 1/8, or 1/16 measure (Shift+G)"
           className="h-9 px-2.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-mono text-zinc-300 transition cursor-pointer"
         >
-          Snap {snapBeats === 0.5 ? "1/2" : "1"}b
+          Snap {snapBeatsToGridLabel(snapBeats)}
         </button>
 
         {/* Metronome Toggle */}

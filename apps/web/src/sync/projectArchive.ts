@@ -791,10 +791,10 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
     const rawStart = Number(c.startBeat);
     const rawDur = Number(c.durationBeats);
     const startBeat = Number.isFinite(rawStart)
-      ? Math.min(Math.max(0, maxGeometryBeats - 0.5), Math.max(0, rawStart))
+      ? Math.min(Math.max(0, maxGeometryBeats - 0.25), Math.max(0, rawStart))
       : 0;
     const durationBeats = Number.isFinite(rawDur)
-      ? Math.min(maxGeometryBeats - startBeat, Math.max(0.5, rawDur))
+      ? Math.min(maxGeometryBeats - startBeat, Math.max(0.25, rawDur))
       : Math.min(4, maxGeometryBeats - startBeat);
     const audioHash =
       type === "audio" && typeof c.audioHash === "string" && HASH_RE.test(c.audioHash)
@@ -827,6 +827,26 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
         ? sanitizedOriginals
         : undefined;
 
+    const rawSourceDuration =
+      typeof c.sourceDurationBeats === "number" &&
+      Number.isFinite(c.sourceDurationBeats) &&
+      c.sourceDurationBeats >= 0.25 &&
+      c.sourceDurationBeats <= MAX_SUPPORTED_LOOP_BEATS
+        ? Number(c.sourceDurationBeats.toFixed(4))
+        : undefined;
+    const effectiveSourceDuration = rawSourceDuration ?? durationBeats;
+    const rawSourceOffset =
+      typeof c.sourceOffsetBeats === "number" &&
+      Number.isFinite(c.sourceOffsetBeats) &&
+      c.sourceOffsetBeats > 0
+        ? Number(
+            Math.min(
+              Math.max(0, effectiveSourceDuration - 0.25),
+              c.sourceOffsetBeats
+            ).toFixed(4)
+          )
+        : undefined;
+
     const clip: Clip = {
       id,
       subtrackId: sub.id,
@@ -837,6 +857,12 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
           : undefined,
       startBeat: Number(startBeat.toFixed(4)),
       durationBeats: Number(durationBeats.toFixed(4)),
+      ...(rawSourceOffset !== undefined
+        ? { sourceOffsetBeats: rawSourceOffset }
+        : {}),
+      ...(rawSourceDuration !== undefined
+        ? { sourceDurationBeats: rawSourceDuration }
+        : {}),
       muted: Boolean(c.muted) || undefined,
       type,
       audioHash,

@@ -93,6 +93,7 @@ export default function App() {
     setImportedClipAudioUrl,
     renameClip,
     moveClip,
+    resizeClip,
     quantizeClip,
     deleteClip,
     importProject,
@@ -448,10 +449,26 @@ export default function App() {
   );
 
   const handleDragPreview = useCallback(
-    (clipId: string, previewStartBeat: number | null) => {
+    (
+      clipId: string,
+      previewStartBeat: number | null,
+      previewDurationBeats?: number,
+      previewSourceOffsetBeats?: number
+    ) => {
       updateAwareness({
         draggingClip:
-          previewStartBeat !== null ? { clipId, previewStartBeat } : null,
+          previewStartBeat !== null
+            ? {
+                clipId,
+                previewStartBeat,
+                ...(previewDurationBeats !== undefined
+                  ? { previewDurationBeats }
+                  : {}),
+                ...(previewSourceOffsetBeats !== undefined
+                  ? { previewSourceOffsetBeats }
+                  : {}),
+              }
+            : null,
       });
     },
     [updateAwareness]
@@ -996,6 +1013,8 @@ export default function App() {
       if (u.draggingClip) {
         byClip[u.draggingClip.clipId] = {
           previewStartBeat: u.draggingClip.previewStartBeat,
+          previewDurationBeats: u.draggingClip.previewDurationBeats,
+          previewSourceOffsetBeats: u.draggingClip.previewSourceOffsetBeats,
           userName: u.name,
           color: u.color,
         };
@@ -1105,6 +1124,7 @@ export default function App() {
               onDeleteSubtrack={handleDeleteSubtrack}
               onDragPreview={handleDragPreview}
               onCommitMoveClip={moveClip}
+              onCommitResizeClip={resizeClip}
               onQuantizeClip={quantizeClip}
               onRenameClip={renameClip}
               onDeleteClip={deleteClip}

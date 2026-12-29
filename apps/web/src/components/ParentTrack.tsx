@@ -1,5 +1,6 @@
 import type {
   Clip,
+  ClipResizePatch,
   ContributorTrack,
   MidiQuantizeGrid,
   Subtrack,
@@ -33,8 +34,14 @@ interface ParentTrackProps {
   onAddSubtrack: (trackId: string, type: "audio" | "midi") => void;
   onRenameSubtrack?: (subtrackId: string, name: string) => void;
   onDeleteSubtrack?: (subtrackId: string) => void;
-  onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
+  onDragPreview?: (
+    clipId: string,
+    previewStartBeat: number | null,
+    previewDurationBeats?: number,
+    previewSourceOffsetBeats?: number
+  ) => void;
   onCommitMoveClip: (clipId: string, newStartBeat: number) => void;
+  onCommitResizeClip?: (clipId: string, patch: ClipResizePatch) => void;
   onQuantizeClip?: (
     clipId: string,
     grid: MidiQuantizeGrid | null,
@@ -63,6 +70,7 @@ export function ParentTrack({
   onDeleteSubtrack,
   onDragPreview,
   onCommitMoveClip,
+  onCommitResizeClip,
   onQuantizeClip,
   onRenameClip,
   onDeleteClip,
@@ -331,6 +339,7 @@ export function ParentTrack({
               onDeleteSubtrack={onDeleteSubtrack}
               onDragPreview={onDragPreview}
               onCommitMoveClip={onCommitMoveClip}
+              onCommitResizeClip={onCommitResizeClip}
               onQuantizeClip={onQuantizeClip}
               onRenameClip={onRenameClip}
               onDeleteClip={onDeleteClip}

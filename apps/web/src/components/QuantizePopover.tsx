@@ -41,6 +41,7 @@ interface QuantizePopoverProps {
     swingPct?: number
   ) => void;
   onRename?: () => void;
+  onResetLength?: () => void;
   onToggleMute?: () => void;
   onDelete?: () => void;
 }
@@ -80,6 +81,7 @@ export function QuantizePopover({
   onOpenChange,
   onQuantize,
   onRename,
+  onResetLength,
   onToggleMute,
   onDelete,
 }: QuantizePopoverProps) {
@@ -484,11 +486,39 @@ export function QuantizePopover({
               </>
             )}
 
+            {/* Optional Restore Full Length action when clip is trimmed or stretch-looped */}
+            {onResetLength && (
+              <div
+                className={
+                  showQuantize ? "border-t border-zinc-800 pt-2.5" : ""
+                }
+              >
+                <button
+                  type="button"
+                  data-testid="clip-reset-length-btn"
+                  onClick={() => {
+                    onResetLength();
+                    closePopover(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.code === "Space") e.stopPropagation();
+                  }}
+                  aria-label={`Restore original length for ${clipName}`}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 transition cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3 shrink-0" />
+                  <span>Restore Original Length</span>
+                </button>
+              </div>
+            )}
+
             {/* Clip Actions (always reachable even on narrow short takes) */}
             {hasActions && (
               <div
                 className={`grid grid-cols-3 gap-1.5 ${
-                  showQuantize ? "border-t border-zinc-800 pt-2.5" : ""
+                  showQuantize || onResetLength
+                    ? "border-t border-zinc-800 pt-2.5"
+                    : ""
                 }`}
               >
                 {onRename && (

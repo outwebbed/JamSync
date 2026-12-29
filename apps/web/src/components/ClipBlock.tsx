@@ -3,6 +3,7 @@ import {
   useSyncExternalStore,
   useRef,
   useState,
+  type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
   type RefObject,
@@ -11,14 +12,22 @@ import {
   AudioWaveform,
   GripVertical,
   Music,
+  Repeat,
   VolumeX,
 } from "lucide-react";
 import {
   clampClipStartBeat,
+  computeResizedClipBounds,
+  expandMidiClipNotes,
   formatBarBeat,
+  getClipLoopCycleBeats,
+  getClipSourceDurationBeats,
+  getClipSourceOffsetBeats,
   isClipMutedByPartnerMode,
+  isClipResized,
   totalLoopBeats,
   type Clip,
+  type ClipResizePatch,
   type MidiQuantizeGrid,
 } from "@jamsync/shared";
 import { clipAudio } from "../audio/clipAudio";
@@ -27,6 +36,8 @@ import { QuantizePopover } from "./QuantizePopover";
 
 export interface RemoteDragInfo {
   previewStartBeat: number;
+  previewDurationBeats?: number;
+  previewSourceOffsetBeats?: number;
   userName: string;
   color: string;
 }
@@ -40,8 +51,14 @@ interface ClipBlockProps {
   isMutedBySubtrackSolo?: boolean;
   laneRef: RefObject<HTMLDivElement | null>;
   remoteDrag?: RemoteDragInfo | null;
-  onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
+  onDragPreview?: (
+    clipId: string,
+    previewStartBeat: number | null,
+    previewDurationBeats?: number,
+    previewSourceOffsetBeats?: number
+  ) => void;
   onCommitMove?: (clipId: string, newStartBeat: number) => void;
+  onCommitResize?: (clipId: string, patch: ClipResizePatch) => void;
   onQuantize?: (
     clipId: string,
     grid: MidiQuantizeGrid | null,
@@ -106,12 +123,29 @@ function noteToNormalizedY(
   return 1 - Math.min(1, Math.max(0, ratio));
 }
 
+function formatCompactBeats(beats: number): string {
+  const rounded = Math.round(beats * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+}
+
+function formatRepeatFactor(displayDurationBeats: number, cycleBeats: number): string {
+  const ratio = displayDurationBeats / Math.max(0.25, cycleBeats);
+  const rounded = Math.round(ratio * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}x` : `${rounded.toFixed(1)}x`;
+}
+
 function WaveformCanvas({
   peaks,
   color,
+  sourceOffsetBeats,
+  sourceDurationBeats,
+  displayDurationBeats,
 }: {
   peaks: number[];
   color: string;
+  sourceOffsetBeats: number;
+  sourceDurationBeats: number;
+  displayDurationBeats: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -156,7 +190,13 @@ function WaveformCanvas({
         return;
       }
 
-      const barCount = peaks.length;
+      const safeSourceDur = Math.max(0.25, sourceDurationBeats);
+      const safeOffset = Math.max(0, Math.min(safeSourceDur - 0.25, sourceOffsetBeats));
+      const cycleBeats = Math.max(0.25, safeSourceDur - safeOffset);
+      const safeDisplayDur = Math.max(0.25, displayDurationBeats);
+
+      // Scale bar resolution proportionally with rendered width so trimmed & looped waveforms stay crisp.
+      const barCount = Math.max(12, Math.min(256, Math.round(width / 3.2)));
       const step = width / barCount;
       const barWidth = Math.max(1.2, step * 0.68);
 
@@ -164,10 +204,37 @@ function WaveformCanvas({
       ctx.globalAlpha = 0.9;
 
       for (let i = 0; i < barCount; i++) {
-        const amp = Math.min(1, Math.max(0.04, peaks[i] ?? 0));
+        const beatInClip = ((i + 0.5) / barCount) * safeDisplayDur;
+        const beatInCycle = beatInClip % cycleBeats;
+        const sourceBeat = safeOffset + beatInCycle;
+        const peakIdx = Math.min(
+          peaks.length - 1,
+          Math.max(0, Math.floor((sourceBeat / safeSourceDur) * peaks.length))
+        );
+        const amp = Math.min(1, Math.max(0.04, peaks[peakIdx] ?? 0));
         const barHalfHeight = Math.max(1.5, amp * (height * 0.44));
         const x = i * step + (step - barWidth) / 2;
         ctx.fillRect(x, midY - barHalfHeight, barWidth, barHalfHeight * 2);
+      }
+
+      // Draw subtle dashed loop-seam dividers when stretched beyond one source cycle.
+      if (safeDisplayDur > cycleBeats + 1e-3) {
+        ctx.globalAlpha = 0.7;
+        ctx.strokeStyle = "#f4f4f5";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        for (
+          let seamBeat = cycleBeats;
+          seamBeat < safeDisplayDur - 1e-3;
+          seamBeat += cycleBeats
+        ) {
+          const seamX = Math.round((seamBeat / safeDisplayDur) * width) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(seamX, 0);
+          ctx.lineTo(seamX, height);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
       }
 
       ctx.restore();
@@ -177,7 +244,7 @@ function WaveformCanvas({
     const observer = new ResizeObserver(draw);
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [peaks, color]);
+  }, [peaks, color, sourceOffsetBeats, sourceDurationBeats, displayDurationBeats]);
 
   return <canvas ref={canvasRef} className="w-full h-full block" />;
 }
@@ -193,6 +260,7 @@ export function ClipBlock({
   remoteDrag = null,
   onDragPreview,
   onCommitMove,
+  onCommitResize,
   onQuantize,
   onRename,
   onDelete,
@@ -233,6 +301,12 @@ export function ClipBlock({
   const [localDragStartBeat, setLocalDragStartBeat] = useState<number | null>(
     null
   );
+  const [localResizePreview, setLocalResizePreview] =
+    useState<ClipResizePatch | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const announcementTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
   const clipDisplayName =
     clip.name ?? (clip.type === "midi" ? "MIDI Take" : "Audio Take");
   const [editingName, setEditingName] = useState(false);
@@ -253,6 +327,24 @@ export function ClipBlock({
       renameInputRef.current?.select();
     }
   }, [editingName]);
+
+  useEffect(() => {
+    return () => {
+      if (announcementTimerRef.current !== null) {
+        clearTimeout(announcementTimerRef.current);
+      }
+    };
+  }, []);
+
+  const announce = (text: string) => {
+    setLiveAnnouncement(text);
+    if (announcementTimerRef.current !== null) {
+      clearTimeout(announcementTimerRef.current);
+    }
+    announcementTimerRef.current = setTimeout(() => {
+      setLiveAnnouncement("");
+    }, 1200);
+  };
 
   const startRename = () => {
     if (!isOwner || !onRename) return;
@@ -291,37 +383,253 @@ export function ClipBlock({
     moved: boolean;
   } | null>(null);
 
+  const resizeOriginRef = useRef<{
+    edge: "left" | "right";
+    pointerId: number;
+    startClientX: number;
+    laneWidth: number;
+    initialStartBeat: number;
+    initialDurationBeats: number;
+    initialSourceOffsetBeats: number;
+    sourceDurationBeats: number;
+    lastPatch: ClipResizePatch;
+    moved: boolean;
+  } | null>(null);
+
   const canQuantizeClip =
     clip.type === "midi" &&
     (clip.midiNotes?.length ?? 0) > 0 &&
     Boolean(onQuantize);
+  const canResizeClip =
+    isOwner && !clip.muted && !editingName && Boolean(onCommitResize);
+  const canResetLength = canResizeClip && isClipResized(clip);
   const hasActionsMenu =
     isOwner &&
     !editingName &&
-    Boolean(canQuantizeClip || onRename || onToggleMute || onDelete);
+    Boolean(canQuantizeClip || canResetLength || onRename || onToggleMute || onDelete);
 
   const totalBeats = totalLoopBeats(loopBars);
-  const widthPct = Math.min(
-    100,
-    Math.max(2, (clip.durationBeats / totalBeats) * 100)
-  );
+  const sourceDurationBeats = getClipSourceDurationBeats(clip);
+  const committedSourceOffsetBeats = getClipSourceOffsetBeats(clip);
 
-  const activePreviewBeat =
-    localDragStartBeat !== null
-      ? localDragStartBeat
-      : remoteDrag !== null
-        ? remoteDrag.previewStartBeat
-        : null;
+  const isLocallyResizing = localResizePreview !== null;
+  const isRemoteResizing =
+    !isLocallyResizing &&
+    localDragStartBeat === null &&
+    remoteDrag !== null &&
+    remoteDrag.previewDurationBeats !== undefined;
 
-  const isBeingDragged = activePreviewBeat !== null;
-  const displayStartBeat = activePreviewBeat ?? clip.startBeat;
+  const displayStartBeat =
+    localResizePreview?.startBeat ??
+    localDragStartBeat ??
+    remoteDrag?.previewStartBeat ??
+    clip.startBeat;
+  const displayDurationBeats =
+    localResizePreview?.durationBeats ??
+    (isRemoteResizing ? remoteDrag!.previewDurationBeats! : clip.durationBeats);
+  const displaySourceOffsetBeats =
+    localResizePreview?.sourceOffsetBeats ??
+    (isRemoteResizing && remoteDrag?.previewSourceOffsetBeats !== undefined
+      ? remoteDrag.previewSourceOffsetBeats
+      : committedSourceOffsetBeats);
+
+  const isBeingDragged =
+    localDragStartBeat !== null ||
+    isLocallyResizing ||
+    remoteDrag !== null;
 
   const committedLeftPct = (clip.startBeat / totalBeats) * 100;
+  const committedWidthPct = Math.min(
+    100,
+    Math.max(1.5, (clip.durationBeats / totalBeats) * 100)
+  );
   const displayLeftPct = (displayStartBeat / totalBeats) * 100;
+  const displayWidthPct = Math.min(
+    100 - displayLeftPct,
+    Math.max(1.5, (displayDurationBeats / totalBeats) * 100)
+  );
 
-  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (!isOwner || e.button !== 0 || editingName) return;
-    // Ignore clicks on action buttons or inline rename inputs inside the clip header
+  const cycleBeats = getClipLoopCycleBeats({
+    durationBeats: displayDurationBeats,
+    sourceOffsetBeats: displaySourceOffsetBeats,
+    sourceDurationBeats,
+  });
+  const isSelfLooped = displayDurationBeats > cycleBeats + 1e-3;
+  const repeatLabel = isSelfLooped
+    ? formatRepeatFactor(displayDurationBeats, cycleBeats)
+    : null;
+
+  const handleResetLength = () => {
+    if (!onCommitResize) return;
+    const restoredDuration = Number(
+      Math.min(sourceDurationBeats, totalBeats).toFixed(4)
+    );
+    const clampedStart = clampClipStartBeat(
+      clip.startBeat,
+      restoredDuration,
+      loopBars,
+      snapBeats
+    );
+    onCommitResize(clip.id, {
+      startBeat: clampedStart,
+      durationBeats: restoredDuration,
+      sourceOffsetBeats: 0,
+      sourceDurationBeats,
+    });
+    announce(
+      `${clipDisplayName} restored to full ${formatCompactBeats(restoredDuration)} beat length`
+    );
+  };
+
+  const handleResizePointerDown = (
+    edge: "left" | "right",
+    e: PointerEvent<HTMLButtonElement>
+  ) => {
+    if (!canResizeClip || e.button !== 0) return;
+    e.stopPropagation();
+    const laneEl = laneRef.current;
+    if (!laneEl) return;
+    const laneRect = laneEl.getBoundingClientRect();
+    if (laneRect.width <= 0) return;
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const initialPatch: ClipResizePatch = {
+      startBeat: clip.startBeat,
+      durationBeats: clip.durationBeats,
+      sourceOffsetBeats: committedSourceOffsetBeats,
+      sourceDurationBeats,
+    };
+    resizeOriginRef.current = {
+      edge,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      laneWidth: laneRect.width,
+      initialStartBeat: clip.startBeat,
+      initialDurationBeats: clip.durationBeats,
+      initialSourceOffsetBeats: committedSourceOffsetBeats,
+      sourceDurationBeats,
+      lastPatch: initialPatch,
+      moved: false,
+    };
+    setLocalResizePreview(initialPatch);
+    onDragPreview?.(
+      clip.id,
+      initialPatch.startBeat,
+      initialPatch.durationBeats,
+      initialPatch.sourceOffsetBeats
+    );
+  };
+
+  const handleResizePointerMove = (e: PointerEvent<HTMLButtonElement>) => {
+    const origin = resizeOriginRef.current;
+    if (!origin || origin.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+
+    const dx = e.clientX - origin.startClientX;
+    if (Math.abs(dx) > 3) {
+      origin.moved = true;
+    }
+    const deltaBeats = (dx / origin.laneWidth) * totalBeats;
+    const nextPatch = computeResizedClipBounds({
+      edge: origin.edge,
+      startBeat: origin.initialStartBeat,
+      durationBeats: origin.initialDurationBeats,
+      sourceOffsetBeats: origin.initialSourceOffsetBeats,
+      sourceDurationBeats: origin.sourceDurationBeats,
+      deltaBeats,
+      loopBars,
+      gridSize: snapBeats,
+    });
+
+    if (
+      nextPatch.startBeat !== origin.lastPatch.startBeat ||
+      nextPatch.durationBeats !== origin.lastPatch.durationBeats ||
+      nextPatch.sourceOffsetBeats !== origin.lastPatch.sourceOffsetBeats
+    ) {
+      origin.moved = true;
+      origin.lastPatch = nextPatch;
+      setLocalResizePreview(nextPatch);
+      onDragPreview?.(
+        clip.id,
+        nextPatch.startBeat,
+        nextPatch.durationBeats,
+        nextPatch.sourceOffsetBeats
+      );
+    }
+  };
+
+  const finishResize = (
+    e: PointerEvent<HTMLButtonElement>,
+    commit: boolean
+  ) => {
+    const origin = resizeOriginRef.current;
+    if (!origin || origin.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+
+    resizeOriginRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+
+    const finalPatch = origin.lastPatch;
+    setLocalResizePreview(null);
+    onDragPreview?.(clip.id, null);
+
+    // Invariant 2: only commit to Y.Doc & reschedule audio on pointerup!
+    const changed =
+      Math.abs(finalPatch.startBeat - origin.initialStartBeat) > 1e-4 ||
+      Math.abs(finalPatch.durationBeats - origin.initialDurationBeats) > 1e-4 ||
+      Math.abs(
+        finalPatch.sourceOffsetBeats - origin.initialSourceOffsetBeats
+      ) > 1e-4;
+    if (commit && changed) {
+      onCommitResize?.(clip.id, finalPatch);
+      const nextCycle = getClipLoopCycleBeats(finalPatch);
+      const looped = finalPatch.durationBeats > nextCycle + 1e-3;
+      announce(
+        `${clipDisplayName} resized to ${formatCompactBeats(finalPatch.durationBeats)} beats${looped ? `, self-looping ${formatRepeatFactor(finalPatch.durationBeats, nextCycle)}` : ""}`
+      );
+    }
+  };
+
+  const handleResizeKeyDown = (
+    edge: "left" | "right",
+    e: KeyboardEvent<HTMLButtonElement>
+  ) => {
+    if (!canResizeClip || !onCommitResize) return;
+    if (e.code === "Space") {
+      e.stopPropagation();
+      return;
+    }
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const deltaBeats = e.key === "ArrowRight" ? snapBeats : -snapBeats;
+    const nextPatch = computeResizedClipBounds({
+      edge,
+      startBeat: clip.startBeat,
+      durationBeats: clip.durationBeats,
+      sourceOffsetBeats: committedSourceOffsetBeats,
+      sourceDurationBeats,
+      deltaBeats,
+      loopBars,
+      gridSize: snapBeats,
+    });
+    const changed =
+      Math.abs(nextPatch.startBeat - clip.startBeat) > 1e-4 ||
+      Math.abs(nextPatch.durationBeats - clip.durationBeats) > 1e-4 ||
+      Math.abs(nextPatch.sourceOffsetBeats - committedSourceOffsetBeats) > 1e-4;
+    if (changed) {
+      onCommitResize(clip.id, nextPatch);
+      announce(
+        `${clipDisplayName} resized to ${formatCompactBeats(nextPatch.durationBeats)} beats`
+      );
+    }
+  };
+
+    const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (!isOwner || e.button !== 0 || editingName || resizeOriginRef.current) return;
+    // Ignore clicks on action buttons, resize handles, or inline rename inputs
     if ((e.target as HTMLElement).closest("button, input")) return;
 
     const laneEl = laneRef.current;
@@ -406,12 +714,16 @@ export function ClipBlock({
 
   return (
     <>
-      {/* Dashed ghost outline at the old committed position while dragging */}
+      <div className="sr-only" aria-live="polite">
+        {liveAnnouncement}
+      </div>
+
+      {/* Dashed ghost outline at the old committed position while dragging or resizing */}
       {isBeingDragged && (
         <div
           style={{
             left: `${committedLeftPct}%`,
-            width: `${Math.min(100 - committedLeftPct, widthPct)}%`,
+            width: `${Math.min(100 - committedLeftPct, committedWidthPct)}%`,
             borderColor: `${color}aa`,
           }}
           className="pointer-events-none absolute top-1 bottom-1 rounded-md border-2 border-dashed bg-zinc-900/40 flex items-end justify-start p-1 z-0"
@@ -434,13 +746,16 @@ export function ClipBlock({
         title={
           hasActionsMenu
             ? canQuantizeClip
-              ? "Drag to move · Double-click for clip settings & quantize"
-              : "Drag to move · Double-click for clip settings"
+              ? "Drag to move · Drag edges to trim or stretch-loop · Double-click for settings & quantize"
+              : "Drag to move · Drag edges to trim or stretch-loop · Double-click for clip settings"
             : undefined
         }
         data-clip-id={clip.id}
         data-start-beat={clip.startBeat}
         data-duration-beats={clip.durationBeats}
+        data-source-offset-beats={committedSourceOffsetBeats}
+        data-source-duration-beats={sourceDurationBeats}
+        data-self-looped={isSelfLooped ? "true" : "false"}
         data-audio={audioStatus}
         data-audio-hash={clip.audioHash}
         data-muted={clip.muted ? "true" : "false"}
@@ -448,7 +763,7 @@ export function ClipBlock({
         data-quantize-swing={clip.quantizeSwing ?? 0}
         style={{
           left: `${displayLeftPct}%`,
-          width: `${Math.min(100 - displayLeftPct, widthPct)}%`,
+          width: `${displayWidthPct}%`,
           ...(clip.muted
             ? { top: "auto", bottom: 2 + muteSlot * 17, height: 16 }
             : {}),
@@ -537,14 +852,36 @@ export function ClipBlock({
             </span>
 
             <div className="flex items-center gap-1 shrink-0">
-              {localDragStartBeat !== null && (
+              {isLocallyResizing && (
+                <span
+                  data-testid="clip-resize-preview-badge"
+                  className="px-1 rounded bg-sky-400 text-zinc-950 font-mono font-bold text-[9px] tabular-nums"
+                >
+                  {formatCompactBeats(displayDurationBeats)}b
+                  {repeatLabel ? ` · ↻ ${repeatLabel}` : ""}
+                </span>
+              )}
+              {!isLocallyResizing && localDragStartBeat !== null && (
                 <span className="px-1 rounded bg-sky-400 text-zinc-950 font-mono font-bold text-[9px]">
                   → {formatBarBeat(localDragStartBeat)}
                 </span>
               )}
-              {localDragStartBeat === null && remoteDrag && (
+              {!isLocallyResizing && localDragStartBeat === null && remoteDrag && (
                 <span className="px-1 rounded bg-zinc-950/80 text-zinc-100 font-mono text-[9px]">
                   {remoteDrag.userName} → {formatBarBeat(remoteDrag.previewStartBeat)}
+                  {remoteDrag.previewDurationBeats !== undefined
+                    ? ` (${formatCompactBeats(remoteDrag.previewDurationBeats)}b)`
+                    : ""}
+                </span>
+              )}
+              {!isLocallyResizing && !clip.muted && repeatLabel && (
+                <span
+                  data-testid="clip-loop-badge"
+                  title={`Self-looping ${formatCompactBeats(cycleBeats)}-beat segment across ${formatCompactBeats(displayDurationBeats)} beats`}
+                  className="inline-flex items-center gap-0.5 px-1 rounded bg-zinc-950/80 border border-emerald-400/40 text-emerald-200 font-mono text-[9px] tabular-nums"
+                >
+                  <Repeat className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                  <span>{repeatLabel}</span>
                 </span>
               )}
               {audioStatus === "fetching" && (
@@ -582,26 +919,61 @@ export function ClipBlock({
           {/* Body: HTML5 Canvas Waveform or MIDI piano-roll notes */}
           <div className="relative w-full h-[calc(100%-20px)]">
             {clip.type === "audio" && (
-              <WaveformCanvas peaks={clip.peaks ?? []} color={color} />
+              <WaveformCanvas
+                peaks={clip.peaks ?? []}
+                color={color}
+                sourceOffsetBeats={displaySourceOffsetBeats}
+                sourceDurationBeats={sourceDurationBeats}
+                displayDurationBeats={displayDurationBeats}
+              />
             )}
 
             {clip.type === "midi" &&
               clip.midiNotes &&
               clip.midiNotes.length > 0 && (() => {
                 const pitchBounds = computeClipPitchBounds(clip.midiNotes);
+                const expandedNotes = expandMidiClipNotes(
+                  {
+                    startBeat: displayStartBeat,
+                    durationBeats: displayDurationBeats,
+                    sourceOffsetBeats: displaySourceOffsetBeats,
+                    sourceDurationBeats,
+                    midiNotes: clip.midiNotes,
+                  },
+                  loopBars
+                );
+                const seamPcts: number[] = [];
+                if (displayDurationBeats > cycleBeats + 1e-3) {
+                  for (
+                    let seam = cycleBeats;
+                    seam < displayDurationBeats - 1e-3;
+                    seam += cycleBeats
+                  ) {
+                    seamPcts.push((seam / displayDurationBeats) * 100);
+                  }
+                }
                 return (
                   <div className="absolute inset-1">
-                    {clip.midiNotes.map((n, idx) => {
-                      const xPct =
-                        (n.timeBeat / Math.max(0.25, clip.durationBeats)) * 100;
-                      const wPct = Math.max(
-                        2,
-                        (n.durationBeats / Math.max(0.25, clip.durationBeats)) * 100
+                    {seamPcts.map((pct, idx) => (
+                      <div
+                        key={`seam-${idx}`}
+                        aria-hidden="true"
+                        style={{ left: `${pct}%` }}
+                        className="pointer-events-none absolute inset-y-0 border-l border-dashed border-zinc-200/60"
+                      />
+                    ))}
+                    {expandedNotes.map((ev, idx) => {
+                      const safeDur = Math.max(0.25, displayDurationBeats);
+                      const xPct = (ev.clipRelativeBeat / safeDur) * 100;
+                      const noteDur = Math.min(
+                        ev.remainingBeats,
+                        ev.note.durationBeats
                       );
-                      const yPct = noteToNormalizedY(n.note, pitchBounds) * 82;
+                      const wPct = Math.max(2, (noteDur / safeDur) * 100);
+                      const yPct = noteToNormalizedY(ev.note.note, pitchBounds) * 82;
                       return (
                         <div
-                          key={`${n.note}-${idx}`}
+                          key={`${ev.note.note}-${ev.iteration}-${idx}`}
                           style={{
                             left: `${Math.min(98, xPct)}%`,
                             width: `${Math.min(100 - xPct, wPct)}%`,
@@ -618,6 +990,60 @@ export function ClipBlock({
           </div>
         </div>
 
+        {/* Left & Right DAW Edge Resize Handles (owner-only, non-destructive trim & stretch-loop) */}
+        {canResizeClip && (
+          <>
+            <button
+              type="button"
+              data-testid="clip-resize-left"
+              aria-label={`Trim or restore start of ${clipDisplayName}. Drag or use Left and Right arrow keys.`}
+              title="Drag left edge to trim or restore start (snaps to active Grid)"
+              onPointerDown={(e) => handleResizePointerDown("left", e)}
+              onPointerMove={handleResizePointerMove}
+              onPointerUp={(e) => finishResize(e, true)}
+              onPointerCancel={(e) => finishResize(e, false)}
+              onLostPointerCapture={(e) => finishResize(e, false)}
+              onKeyDown={(e) => handleResizeKeyDown("left", e)}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              style={{ touchAction: "none", WebkitUserSelect: "none", userSelect: "none" }}
+              className={`absolute left-0 top-0 bottom-0 w-2.5 z-30 cursor-ew-resize flex items-center justify-start pl-0.5 transition-opacity focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-sky-400 ${
+                isLocallyResizing ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className="h-5 w-1 rounded-full bg-zinc-100/85 shadow-sm"
+              />
+            </button>
+            <button
+              type="button"
+              data-testid="clip-resize-right"
+              aria-label={`Resize or stretch-loop end of ${clipDisplayName}. Drag or use Left and Right arrow keys.`}
+              title="Drag right edge to trim, restore original length, or stretch past end to self-loop"
+              onPointerDown={(e) => handleResizePointerDown("right", e)}
+              onPointerMove={handleResizePointerMove}
+              onPointerUp={(e) => finishResize(e, true)}
+              onPointerCancel={(e) => finishResize(e, false)}
+              onLostPointerCapture={(e) => finishResize(e, false)}
+              onKeyDown={(e) => handleResizeKeyDown("right", e)}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              style={{ touchAction: "none", WebkitUserSelect: "none", userSelect: "none" }}
+              className={`absolute right-0 ${
+                hasActionsMenu ? "top-5" : "top-0"
+              } bottom-0 w-2.5 z-30 cursor-ew-resize flex items-center justify-end pr-0.5 transition-opacity focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-sky-400 ${
+                isLocallyResizing ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className="h-5 w-1 rounded-full bg-zinc-100/85 shadow-sm"
+              />
+            </button>
+          </>
+        )}
+
         {/* Always-reachable owner clip menu trigger rendered outside the clipped header */}
         {hasActionsMenu && (
           <QuantizePopover
@@ -629,11 +1055,12 @@ export function ClipBlock({
             activeSwing={clip.quantizeSwing ?? 0}
             muted={Boolean(clip.muted)}
             compact={Boolean(clip.muted)}
-            anchorLeft={displayLeftPct < 3 && widthPct < 6}
+            anchorLeft={displayLeftPct < 3 && displayWidthPct < 6}
             open={menuOpen}
             onOpenChange={setMenuOpen}
             onQuantize={onQuantize}
             onRename={onRename ? startRename : undefined}
+            onResetLength={canResetLength ? handleResetLength : undefined}
             onToggleMute={
               onToggleMute
                 ? () => onToggleMute(clip.id, !clip.muted)

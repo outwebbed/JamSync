@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   BEATS_PER_BAR,
   type Clip,
+  type ClipResizePatch,
   type MidiQuantizeGrid,
   type Subtrack,
 } from "@jamsync/shared";
@@ -22,8 +23,14 @@ interface SubtrackLaneProps {
   remoteDragsByClipId?: Record<string, RemoteDragInfo>;
   onRenameSubtrack?: (subtrackId: string, name: string) => void;
   onDeleteSubtrack?: (subtrackId: string) => void;
-  onDragPreview?: (clipId: string, previewStartBeat: number | null) => void;
+  onDragPreview?: (
+    clipId: string,
+    previewStartBeat: number | null,
+    previewDurationBeats?: number,
+    previewSourceOffsetBeats?: number
+  ) => void;
   onCommitMoveClip?: (clipId: string, newStartBeat: number) => void;
+  onCommitResizeClip?: (clipId: string, patch: ClipResizePatch) => void;
   onQuantizeClip?: (
     clipId: string,
     grid: MidiQuantizeGrid | null,
@@ -49,6 +56,7 @@ export function SubtrackLane({
   onDeleteSubtrack,
   onDragPreview,
   onCommitMoveClip,
+  onCommitResizeClip,
   onQuantizeClip,
   onRenameClip,
   onDeleteClip,
@@ -490,6 +498,7 @@ export function SubtrackLane({
             remoteDrag={remoteDragsByClipId[clip.id] ?? null}
             onDragPreview={onDragPreview}
             onCommitMove={onCommitMoveClip}
+            onCommitResize={onCommitResizeClip}
             onQuantize={onQuantizeClip}
             onRename={onRenameClip}
             onDelete={onDeleteClip}

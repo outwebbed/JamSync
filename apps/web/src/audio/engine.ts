@@ -7,6 +7,10 @@ import {
   beatsToSeconds,
   beatsToToneTime,
   clampBpm,
+  expandAudioClipSegments,
+  expandMidiClipNotes,
+  getClipSourceDurationBeats,
+  getClipSourceOffsetBeats,
   isClipMutedByPartnerMode,
   secondsToBeats,
   totalLoopBeats,
@@ -31,11 +35,11 @@ interface ScheduledClipEntry {
   ownerId: string;
   startBeat: number;
   type: "audio" | "midi";
-  player?: Tone.Player;
+  players?: Tone.Player[];
   part?: Tone.Part<ScheduledMidiEvent>;
   synth?: Tone.PolySynth;
   muteGain?: Tone.Gain;
-  transportEventId?: number;
+  transportEventIds?: number[];
   clip: Clip;
 }
 
@@ -75,7 +79,9 @@ function clipSignature(clip: Clip): string {
   // The hash identifies the audio itself: gaining a server URL, or switching
   // between it and a local blob: URL, is not a change to the clip.
   const audioKey = clip.audioHash ?? clip.audioUrl ?? "";
-  return `${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${audioKey}|${midiKey}`;
+  const sourceOffset = getClipSourceOffsetBeats(clip).toFixed(4);
+  const sourceDuration = getClipSourceDurationBeats(clip).toFixed(4);
+  return `${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${sourceOffset}|${sourceDuration}|${audioKey}|${midiKey}`;
 }
 
 /**
@@ -561,11 +567,13 @@ class AudioEngine {
   private stopActivePlayback(): void {
     const now = Tone.now();
     for (const entry of this.scheduledClips.values()) {
-      if (entry.player) {
-        try {
-          entry.player.stop(now);
-        } catch {
-          // Ignore already-stopped or unloaded player
+      if (entry.players) {
+        for (const player of entry.players) {
+          try {
+            player.stop(now);
+          } catch {
+            // Ignore already-stopped or unloaded player
+          }
         }
       }
       if (entry.synth) {
@@ -925,7 +933,6 @@ class AudioEngine {
     const sig = clipSignature(clip);
 
     if (clip.type === "midi") {
-      const notes = clip.midiNotes ?? [];
       const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
       const synth = new Tone.PolySynth(Tone.Synth, {
         oscillator: { type: "triangle" },
@@ -938,18 +945,12 @@ class AudioEngine {
       }).connect(muteGain);
       synth.volume.value = -6;
 
-      const loopLen = totalLoopBeats(this.loopBars);
-      const events: ScheduledMidiEvent[] = [];
-      for (const n of notes) {
-        const absoluteBeat = clip.startBeat + n.timeBeat;
-        if (absoluteBeat < 0 || absoluteBeat >= loopLen) continue;
-        const clipEnd = Math.min(clip.startBeat + clip.durationBeats, loopLen);
-        events.push({
-          time: beatsToToneTime(absoluteBeat),
-          midi: n,
-          remainingBeats: Math.max(0.01, clipEnd - absoluteBeat),
-        });
-      }
+      const expanded = expandMidiClipNotes(clip, this.loopBars);
+      const events: ScheduledMidiEvent[] = expanded.map((ev) => ({
+        time: beatsToToneTime(ev.timelineBeat),
+        midi: ev.note,
+        remainingBeats: ev.remainingBeats,
+      }));
 
       const part = new Tone.Part<ScheduledMidiEvent>((time, value) => {
         const maxSec = beatsToSeconds(value.remainingBeats, this.bpm);
@@ -982,39 +983,45 @@ class AudioEngine {
       return;
     }
 
-    // Audio clip scheduling
+    // Audio clip scheduling (supports non-destructive left/right trim & self-looping)
     const key = audioBufferKey(clip);
     const buffer = key ? this.buffers.get(key) : null;
     if (clip.type === "audio" && buffer) {
+      const segments = expandAudioClipSegments(clip, this.loopBars);
+      if (segments.length === 0) return;
       const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
-      const player = new Tone.Player({
-        url: buffer,
-        autostart: false,
-        fadeIn: 0.008,
-        fadeOut: 0.01,
-      }).connect(muteGain);
+      const makePlayer = () =>
+        new Tone.Player({
+          url: buffer,
+          autostart: false,
+          fadeIn: 0.008,
+          fadeOut: 0.01,
+        }).connect(muteGain);
+      // Alternate two lightweight Tone.Player wrappers (sharing the same AudioBuffer)
+      // when self-looped so fadeOut/fadeIn across back-to-back loop seams never click.
+      const players =
+        segments.length > 1 ? [makePlayer(), makePlayer()] : [makePlayer()];
 
-      const startPos = beatsToToneTime(clip.startBeat);
-      const maxDurationSec = beatsToSeconds(
-        Math.max(
-          0.25,
-          Math.min(
-            clip.durationBeats,
-            totalLoopBeats(this.loopBars) - clip.startBeat
-          )
-        ),
-        this.bpm
-      );
-
-      const transportEventId = Tone.getTransport().schedule((time) => {
-        if (player.loaded && Tone.getTransport().state === "started") {
+      const transportEventIds: number[] = [];
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]!;
+        const player = players[i % players.length]!;
+        const startPos = beatsToToneTime(seg.timelineStartBeat);
+        const offsetSec = Math.max(0, beatsToSeconds(seg.sourceStartBeat, this.bpm));
+        const segDurSec = beatsToSeconds(seg.durationBeats, this.bpm);
+        const eventId = Tone.getTransport().schedule((time) => {
+          if (!player.loaded || Tone.getTransport().state !== "started") return;
+          const bufDur = buffer.duration;
+          if (offsetSec >= bufDur - 0.005) return;
+          const safeDur = Math.max(0.01, Math.min(segDurSec, bufDur - offsetSec));
           try {
-            player.start(time, 0, maxDurationSec);
+            player.start(time, offsetSec, safeDur);
           } catch {
             // Guard against rapid transport boundary edge cases
           }
-        }
-      }, startPos);
+        }, startPos);
+        transportEventIds.push(eventId);
+      }
 
       this.scheduledClips.set(clip.id, {
         clipId: clip.id,
@@ -1022,27 +1029,31 @@ class AudioEngine {
         ownerId: clip.ownerId,
         startBeat: clip.startBeat,
         type: "audio",
-        player,
+        players,
         muteGain,
-        transportEventId,
+        transportEventIds,
         clip,
       });
     }
   }
 
   private disposeClipResources(entry: ScheduledClipEntry): void {
-    if (entry.transportEventId !== undefined) {
-      Tone.getTransport().clear(entry.transportEventId);
-      entry.transportEventId = undefined;
-    }
-    if (entry.player) {
-      try {
-        entry.player.stop();
-        entry.player.dispose();
-      } catch {
-        // Ignore already-disposed player
+    if (entry.transportEventIds) {
+      for (const id of entry.transportEventIds) {
+        Tone.getTransport().clear(id);
       }
-      entry.player = undefined;
+      entry.transportEventIds = undefined;
+    }
+    if (entry.players) {
+      for (const player of entry.players) {
+        try {
+          player.stop();
+          player.dispose();
+        } catch {
+          // Ignore already-disposed player
+        }
+      }
+      entry.players = undefined;
     }
     if (entry.part) {
       try {
@@ -1076,9 +1087,11 @@ class AudioEngine {
     if (!entry) return;
     this.scheduledClips.delete(clipId);
 
-    if (entry.transportEventId !== undefined) {
-      Tone.getTransport().clear(entry.transportEventId);
-      entry.transportEventId = undefined;
+    if (entry.transportEventIds) {
+      for (const id of entry.transportEventIds) {
+        Tone.getTransport().clear(id);
+      }
+      entry.transportEventIds = undefined;
     }
     if (entry.part) {
       try {
@@ -1094,11 +1107,13 @@ class AudioEngine {
     const stopAt = Math.max(now, boundaryTime);
     let tailMs = 100;
 
-    if (entry.player) {
-      try {
-        entry.player.stop(stopAt);
-      } catch {
-        // Ignore already-stopped player
+    if (entry.players) {
+      for (const player of entry.players) {
+        try {
+          player.stop(stopAt);
+        } catch {
+          // Ignore already-stopped player
+        }
       }
     }
     if (entry.synth) {

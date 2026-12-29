@@ -4,8 +4,11 @@ import {
   DEFAULT_LOOP_BARS,
   clampBpm,
   clampQuantizeSwing,
+  getClipSourceDurationBeats,
   quantizeMidiNotes,
+  totalLoopBeats,
   type Clip,
+  type ClipResizePatch,
   type ContributorTrack,
   type MidiQuantizeGrid,
   type SessionMeta,
@@ -469,6 +472,51 @@ export function useSession({
     [userId]
   );
 
+  const resizeClip = useCallback(
+    (clipId: string, patch: ClipResizePatch) => {
+      const client = clientRef.current;
+      if (!client) return;
+      const existing = client.clipsMap.get(clipId);
+      if (!existing || existing.ownerId !== userId) return;
+
+      const rawLoopBars = client.metaMap.get("loopBars");
+      const loopLen = totalLoopBeats(
+        typeof rawLoopBars === "number" && Number.isFinite(rawLoopBars)
+          ? rawLoopBars
+          : DEFAULT_LOOP_BARS
+      );
+      const sourceDurationBeats = Number(
+        Math.max(
+          0.25,
+          existing.sourceDurationBeats ?? patch.sourceDurationBeats ?? existing.durationBeats
+        ).toFixed(4)
+      );
+      const sourceOffsetBeats = Number(
+        Math.max(
+          0,
+          Math.min(Math.max(0, sourceDurationBeats - 0.25), patch.sourceOffsetBeats)
+        ).toFixed(4)
+      );
+      const startBeat = Number(
+        Math.max(0, Math.min(Math.max(0, loopLen - 0.25), patch.startBeat)).toFixed(4)
+      );
+      const durationBeats = Number(
+        Math.max(0.25, Math.min(loopLen - startBeat, patch.durationBeats)).toFixed(4)
+      );
+
+      client.doc.transact(() => {
+        client.clipsMap.set(clipId, {
+          ...existing,
+          startBeat,
+          durationBeats,
+          sourceOffsetBeats,
+          sourceDurationBeats,
+        });
+      });
+    },
+    [userId]
+  );
+
   const quantizeClip = useCallback(
     (clipId: string, grid: MidiQuantizeGrid | null, swingPct?: number) => {
       const client = clientRef.current;
@@ -522,7 +570,7 @@ export function useSession({
       const quantized = quantizeMidiNotes(
         sourceNotes,
         grid,
-        existing.durationBeats,
+        getClipSourceDurationBeats(existing),
         nextSwing
       );
       const { quantizeSwing: _prevSwing, ...base } = existing;
@@ -768,6 +816,7 @@ export function useSession({
     setImportedClipAudioUrl,
     renameClip,
     moveClip,
+    resizeClip,
     quantizeClip,
     deleteClip,
     importProject,

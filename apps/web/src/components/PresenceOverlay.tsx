@@ -1,9 +1,19 @@
 import {
+  TIMELINE_SNAP_BEATS_BY_GRID,
+  TIMELINE_SNAP_GRIDS,
   formatBarBeat,
   type PartnerMuteMode,
+  type TimelineSnapGrid,
   type UserAwareness,
 } from "@jamsync/shared";
-import { MoveHorizontal, Radio, Users, Volume2, VolumeX } from "lucide-react";
+import {
+  Grid3X3,
+  MoveHorizontal,
+  Radio,
+  Users,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 
 interface PresenceOverlayProps {
@@ -67,6 +77,8 @@ export function PresenceOverlay({
     (s) => s.partnerMuteBaselineClipIds
   );
   const setPartnerMuteMode = useLocalStore((s) => s.setPartnerMuteMode);
+  const snapBeats = useLocalStore((s) => s.snapBeats);
+  const setSnapBeats = useLocalStore((s) => s.setSnapBeats);
 
   // Deduplicate by userId (in case of rapid reconnect)
   const uniqueUsers = Array.from(
@@ -127,8 +139,45 @@ export function PresenceOverlay({
         })}
       </div>
 
-      {/* Right: Local-only 3-tiered Partner Mute toggle */}
+      {/* Right: Local Snap Grid selector (1/4, 1/8, 1/16) + 3-tiered Partner Mute toggle */}
       <div className="flex items-center gap-2 flex-wrap max-w-full">
+        <div
+          data-testid="grid-snap-group"
+          className="inline-flex flex-wrap items-center gap-1 max-w-full rounded-md border border-zinc-800 bg-zinc-950/80 p-0.5"
+          role="group"
+          aria-label="Clip drag and resize snap grid"
+          title="Snap grid for dragging and resizing clips (Shift+G)"
+        >
+          <span className="inline-flex items-center gap-1 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+            <Grid3X3 className="h-3 w-3 text-sky-400" aria-hidden="true" />
+            <span>Grid</span>
+          </span>
+          {TIMELINE_SNAP_GRIDS.map((grid: TimelineSnapGrid) => {
+            const beats = TIMELINE_SNAP_BEATS_BY_GRID[grid];
+            const active = snapBeats === beats;
+            return (
+              <button
+                key={grid}
+                type="button"
+                data-testid={`grid-snap-${grid}`}
+                aria-pressed={active}
+                title={`Snap clip move & resize to ${grid} measure (${beats} beat${beats === 1 ? "" : "s"})`}
+                onClick={() => setSnapBeats(beats)}
+                onKeyDown={(e) => {
+                  if (e.code === "Space") e.stopPropagation();
+                }}
+                className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium transition cursor-pointer ${
+                  active
+                    ? "bg-sky-500 text-zinc-950 font-semibold"
+                    : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/70"
+                }`}
+              >
+                {grid}
+              </button>
+            );
+          })}
+        </div>
+
         <div
           className="inline-flex flex-wrap items-center gap-1 max-w-full rounded-md border border-zinc-800 bg-zinc-950/80 p-0.5"
           role="group"
