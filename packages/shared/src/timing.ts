@@ -86,7 +86,8 @@ export function computeFreeJamTimelineBars(
   const cap = maxFreeJamBars(bpm);
   let furthestBeat = Number.isFinite(playheadBeat) ? Math.max(0, playheadBeat) : 0;
   for (const clip of clips) {
-    if (clip.muted) continue;
+    // Include muted clips in visible geometry so muting a late clip never
+    // shrinks the timeline and hides its individual unmute/delete controls.
     const endBeat = clip.startBeat + clip.durationBeats;
     if (Number.isFinite(endBeat) && endBeat > furthestBeat) {
       furthestBeat = endBeat;
@@ -476,7 +477,7 @@ export function expandAudioClipSegments(
   const segments: ExpandedAudioSegment[] = [];
   let pos = 0;
   let iteration = 0;
-  const maxIterations = 256;
+  const maxIterations = Math.ceil(totalPlayable / cycleBeats) + 1;
 
   while (pos < totalPlayable - 1e-4 && iteration < maxIterations) {
     const segDur = Math.min(cycleBeats, totalPlayable - pos);
@@ -533,7 +534,7 @@ export function expandMidiClipNotes(
   const cycle = getClipLoopCycleBeats(clip);
   const sourceWindowEnd = offset + cycle;
   const events: ExpandedMidiEvent[] = [];
-  const maxIterations = 256;
+  const maxIterations = Math.ceil(totalPlayable / cycle) + 1;
 
   for (
     let iteration = 0, cycleStart = 0;

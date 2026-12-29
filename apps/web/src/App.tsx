@@ -232,9 +232,13 @@ export default function App() {
     return () => audioEngine.setPendingChangeListener(null);
   }, [setPendingNextLoop]);
 
-  // Wire FreeJam 5-minute ceiling auto-pause notification
+  // Wire FreeJam 5-minute ceiling auto-pause notification (finalize active
+  // continuous recording too so BPM-induced cap reductions never leave mic capture open).
   useEffect(() => {
     audioEngine.setOnMaxDurationReached(() => {
+      if (continuousRecorder.phase !== "idle") {
+        void continuousRecorder.stop();
+      }
       setIsPlaying(false);
       setStatusMessage(
         `FreeJam reached the ${formatElapsedClock(MAX_FREEJAM_SECONDS)} limit — press Stop to rewind or Export Audio to save your session.`
@@ -242,6 +246,40 @@ export default function App() {
     });
     return () => audioEngine.setOnMaxDurationReached(null);
   }, [setIsPlaying, setStatusMessage]);
+
+  // If a remote peer switches session mode while a Count-in recording is in
+  // progress, cancel/finalize it cleanly so timers and mic leases never strand.
+  const prevSessionModeRef = useRef<SessionMode>(sessionMode);
+  useEffect(() => {
+    const prev = prevSessionModeRef.current;
+    prevSessionModeRef.current = sessionMode;
+    if (prev === sessionMode) return;
+    if (
+      activeRecordingSessionRef.current !== null ||
+      activeRecordingTypeRef.current !== null
+    ) {
+      activeRecordingSessionRef.current = null;
+      if (recordTimerRef.current !== null) {
+        window.clearTimeout(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      if (activeRecordingTypeRef.current === "midi") {
+        synthManager.stopCapture(meta.loopBars);
+      } else {
+        audioRecorder.cancel();
+      }
+      activeRecordingTypeRef.current = null;
+      setCountInBeat(null);
+      setIsRecording(false);
+      setStatusMessage(
+        `Room switched to ${sessionMode === "freejam" ? "FreeJam" : "SyncLoop"} mode — stopped count-in recording.`
+      );
+    } else if (continuousRecorder.phase !== "idle") {
+      setStatusMessage(
+        `Room switched to ${sessionMode === "freejam" ? "FreeJam" : "SyncLoop"} mode — finalized your current take.`
+      );
+    }
+  }, [meta.loopBars, sessionMode, setCountInBeat, setIsRecording, setStatusMessage]);
 
   // Expand FreeJam timeline cleanly ahead of the live playhead (updates only on bar crossings).
   useEffect(() => {

@@ -21,6 +21,7 @@ import {
 } from "@jamsync/shared";
 import { audioEngine } from "../audio/engine";
 import { clipAudio } from "../audio/clipAudio";
+import { continuousRecorder } from "../audio/continuousRecord";
 import { requestPersistentStorage } from "../audio/blobStore";
 import { HAS_SERVER, resolveAudioUrl } from "../config";
 import type { ParsedProjectBundle } from "./projectArchive";
@@ -49,6 +50,7 @@ export function useSession({
 }: UseSessionOptions) {
   const clientRef = useRef<JamSyncYjsClient | null>(null);
   const importedClipIdsRef = useRef<Set<string>>(new Set());
+  const modeTransitioningRef = useRef(false);
 
   const [syncStatus, setSyncStatus] = useState<SyncStatus>({
     transport: "loading",
@@ -163,7 +165,30 @@ export function useSession({
 
       audioEngine.setBpm(nextMeta.bpm);
       audioEngine.setLoopBars(nextMeta.loopBars);
-      audioEngine.setSessionMode(parseSessionMode(nextMeta.mode));
+      const nextMode = parseSessionMode(nextMeta.mode);
+      if (
+        nextMode !== audioEngine.getSessionMode() &&
+        continuousRecorder.phase !== "idle"
+      ) {
+        // Remote mode switch arrived mid-recording: finalize the active local
+        // recording cleanly under its original mode before reconfiguring transport
+        // so chunk/loop boundaries are never stranded.
+        if (!modeTransitioningRef.current) {
+          modeTransitioningRef.current = true;
+          void continuousRecorder.stop().finally(() => {
+            modeTransitioningRef.current = false;
+            if (clientRef.current !== client) return;
+            const latestMeta = client.getMeta();
+            audioEngine.setBpm(latestMeta.bpm);
+            audioEngine.setLoopBars(latestMeta.loopBars);
+            audioEngine.setSessionMode(parseSessionMode(latestMeta.mode));
+            audioEngine.syncClips(clipAudio.playable(client.getClips()));
+          });
+        }
+        audioEngine.syncClips(clipAudio.playable(nextClips));
+        return;
+      }
+      audioEngine.setSessionMode(nextMode);
       // Hash-addressed takes get their blob: URL once local/peer bytes exist.
       audioEngine.syncClips(clipAudio.playable(nextClips));
     };

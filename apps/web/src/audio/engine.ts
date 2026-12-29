@@ -51,6 +51,8 @@ interface ScheduledClipEntry {
   synth?: Tone.PolySynth;
   muteGain?: Tone.Gain;
   transportEventIds?: number[];
+  /** Non-null when only triggers >= this beat were scheduled to protect a still-sounding edit. */
+  partialMinStartBeat?: number;
   clip: Clip;
 }
 
@@ -96,7 +98,13 @@ function clipSignature(
   const audioKey = clip.audioHash ?? clip.audioUrl ?? "";
   const sourceOffset = getClipSourceOffsetBeats(clip).toFixed(4);
   const sourceDuration = getClipSourceDurationBeats(clip).toFixed(4);
-  return `${sessionMode}|${effectiveBars}|${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${sourceOffset}|${sourceDuration}|${audioKey}|${midiKey}`;
+  // Key by the clip's clamped playable end rather than raw effectiveBars so
+  // BPM changes in FreeJam never invalidate or cut off unaffected clips.
+  const clampedEnd = Math.min(
+    clip.startBeat + clip.durationBeats,
+    totalLoopBeats(effectiveBars)
+  ).toFixed(4);
+  return `${sessionMode}|${clampedEnd}|${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${sourceOffset}|${sourceDuration}|${audioKey}|${midiKey}`;
 }
 
 const METRONOME_GAIN = 0.45;
@@ -129,6 +137,12 @@ class AudioEngine {
   private masterLimiter: Tone.Limiter | null = null;
   private trackChannels = new Map<string, Tone.Channel>();
   private scheduledClips = new Map<string, ScheduledClipEntry>();
+  /** Transient bar-aligned live auditions for newly arriving remote FreeJam chunks. */
+  private freeJamLiveEntries = new Map<string, ScheduledClipEntry>();
+  /** Per-subtrack end beat cursor so consecutive remote FreeJam chunks stream gap-free. */
+  private freeJamStreamCursorBySubtrack = new Map<string, number>();
+  /** Clips already known (while stopped or previously auditioned) so only fresh live chunks stream. */
+  private seenFreeJamClipIds = new Set<string>();
   private retiringClips = new Set<RetiringClipEntry>();
   private pendingSwaps = new Map<string, PendingSwap>();
   /** Clips muted mid-pass whose removal waits for the same boundary as their replacement. */
@@ -194,6 +208,7 @@ class AudioEngine {
 
     const transport = Tone.getTransport();
     const rawBeat = secondsToBeats(transport.seconds, this.bpm);
+    this.clearFreeJamLiveAuditions();
     this.configureTransport();
 
     if (safeMode === "syncloop") {
@@ -329,6 +344,11 @@ class AudioEngine {
           entry.muteGain?.gain.rampTo(nextMuted.has(clipId) ? 0 : 1, 0.01, now);
         }
       }
+      for (const [clipId, entry] of this.freeJamLiveEntries) {
+        if (this.mutedClipIds.has(clipId) !== nextMuted.has(clipId)) {
+          entry.muteGain?.gain.rampTo(nextMuted.has(clipId) ? 0 : 1, 0.01, now);
+        }
+      }
       for (const retiring of this.retiringClips) {
         const clipId = retiring.entry.clipId;
         if (this.mutedClipIds.has(clipId) !== nextMuted.has(clipId)) {
@@ -351,6 +371,7 @@ class AudioEngine {
       if (this.mutedClipIds.has(clipId)) return true;
       let ownerId =
         this.scheduledClips.get(clipId)?.ownerId ??
+        this.freeJamLiveEntries.get(clipId)?.ownerId ??
         this.latestClips.get(clipId)?.ownerId;
       if (!ownerId) {
         for (const r of this.retiringClips) {
@@ -659,6 +680,7 @@ class AudioEngine {
       );
       if (transport.seconds >= capSec - 0.1) {
         transport.seconds = 0;
+        this.restorePartiallyScheduledClips();
       }
       this.maxDurationTriggered = false;
     }
@@ -689,6 +711,7 @@ class AudioEngine {
     this.maxDurationTriggered = false;
     this.metronomeBeatCounter = 0;
     this.stopActivePlayback();
+    this.restorePartiallyScheduledClips();
     this.flushPendingSwapsImmediately();
   }
 
@@ -747,6 +770,7 @@ class AudioEngine {
 
   private applySeekBeat(beat: number): void {
     this.stopActivePlayback();
+    this.restorePartiallyScheduledClips();
     this.maxDurationTriggered = false;
     if (this.sessionMode === "freejam") {
       const maxBeats = totalLoopBeats(maxFreeJamBars(this.bpm));
@@ -773,6 +797,7 @@ class AudioEngine {
    * voices so Stop/Pause/Seek never leave unsynced audio clips ringing out.
    */
   private stopActivePlayback(): void {
+    this.clearFreeJamLiveAuditions();
     const now = Tone.now();
     for (const entry of this.scheduledClips.values()) {
       if (entry.players) {
@@ -794,6 +819,30 @@ class AudioEngine {
     }
     externalBridge.allNotesOff();
     this.disposeRetiringClipsImmediately();
+  }
+
+  /**
+   * Any FreeJam clip edited while actively sounding had its earlier triggers
+   * skipped to avoid double-triggering; restore full schedules once stopped/seeked.
+   */
+  private restorePartiallyScheduledClips(): void {
+    for (const [clipId, entry] of Array.from(this.scheduledClips.entries())) {
+      if (entry.partialMinStartBeat !== undefined) {
+        this.disposeScheduledClip(clipId);
+        const latest = this.latestClips.get(clipId) ?? entry.clip;
+        if (latest && this.ensureLoaded(latest)) {
+          this.scheduleClipNow(latest);
+        }
+      }
+    }
+  }
+
+  private clearFreeJamLiveAuditions(): void {
+    for (const entry of this.freeJamLiveEntries.values()) {
+      this.disposeClipResources(entry);
+    }
+    this.freeJamLiveEntries.clear();
+    this.freeJamStreamCursorBySubtrack.clear();
   }
 
   isPlaying(): boolean {
@@ -937,6 +986,17 @@ class AudioEngine {
         this.cancelPendingSwap(clipId);
       }
     }
+    for (const [clipId, entry] of Array.from(this.freeJamLiveEntries.entries())) {
+      if (!incomingMap.has(clipId)) {
+        this.freeJamLiveEntries.delete(clipId);
+        this.disposeClipResources(entry);
+      }
+    }
+    for (const clipId of Array.from(this.seenFreeJamClipIds)) {
+      if (!incomingMap.has(clipId)) {
+        this.seenFreeJamClipIds.delete(clipId);
+      }
+    }
 
     const playing = this.isPlaying();
     const currentBeat = this.getCurrentBeat();
@@ -948,6 +1008,10 @@ class AudioEngine {
       const sig = clipSignature(clip, effectiveBars, this.sessionMode);
       const existing = this.scheduledClips.get(clip.id);
       const pending = this.pendingSwaps.get(clip.id);
+
+      if (!playing || !isFreeJam) {
+        this.seenFreeJamClipIds.add(clip.id);
+      }
 
       if (existing && existing.signature === sig && !pending) {
         continue; // Unchanged
@@ -963,19 +1027,50 @@ class AudioEngine {
       // for this clip stays; loading re-runs this sync.
       if (!this.ensureLoaded(clip)) continue;
 
+      const isFreshRemoteLiveFreeJamChunk =
+        isFreeJam &&
+        playing &&
+        !existing &&
+        !this.seenFreeJamClipIds.has(clip.id) &&
+        Boolean(this.localUserId) &&
+        clip.ownerId !== this.localUserId &&
+        clip.createdAt !== undefined &&
+        Date.now() - clip.createdAt < 45_000 &&
+        clip.startBeat <= currentBeat + 0.08;
+
+      this.seenFreeJamClipIds.add(clip.id);
+
       const aheadOfPlayhead = clip.startBeat > currentBeat + 0.08;
       const existingActivelyPlaying =
         Boolean(existing) &&
         existing!.startBeat <= currentBeat + 0.02 &&
         currentBeat < existing!.startBeat + existing!.clip.durationBeats;
 
-      if (
-        isFreeJam ||
-        !playing ||
-        (aheadOfPlayhead && !existingActivelyPlaying)
-      ) {
-        // Safe to apply immediately on the current pass (and in linear FreeJam
-        // mode, where Tone.Transport.loop is false so "loopStart" never fires).
+      if (isFreeJam) {
+        this.cancelPendingSwap(clip.id);
+        if (playing && existing && existingActivelyPlaying) {
+          // Preserve active audio/MIDI until its natural end while replacing future
+          // triggers cleanly so edits never cut off sounding notes or double-trigger.
+          const existingEndBeat = existing.startBeat + existing.clip.durationBeats;
+          const remainSec = Math.max(
+            0,
+            beatsToSeconds(existingEndBeat - currentBeat, this.bpm)
+          );
+          this.retireScheduledClipAt(clip.id, Tone.now() + remainSec);
+          this.scheduleClipNow(clip, { minStartBeat: existingEndBeat });
+        } else {
+          this.disposeScheduledClip(clip.id);
+          this.scheduleClipNow(clip);
+        }
+
+        if (isFreshRemoteLiveFreeJamChunk) {
+          // A remote peer's FreeJam chunk arrived after its recorded beat window
+          // already passed our live playhead: audition it bar-aligned without
+          // altering its canonical timeline position.
+          this.scheduleFreeJamLiveAudition(clip);
+        }
+      } else if (!playing || (aheadOfPlayhead && !existingActivelyPlaying)) {
+        // Safe to apply immediately on the current pass
         this.cancelPendingSwap(clip.id);
         this.disposeScheduledClip(clip.id);
         this.scheduleClipNow(clip);
@@ -1245,10 +1340,14 @@ class AudioEngine {
     }
   }
 
-  private scheduleClipNow(clip: Clip): void {
+  private buildScheduledClipEntry(
+    clip: Clip,
+    effectiveBars: number,
+    options?: { minStartBeat?: number; oneShot?: boolean }
+  ): ScheduledClipEntry | null {
     const channel = this.getOrCreateTrackChannel(clip.ownerId);
-    const effectiveBars = this.getMaxTimelineBars();
     const sig = clipSignature(clip, effectiveBars, this.sessionMode);
+    const minStartBeat = options?.minStartBeat;
 
     if (clip.type === "midi") {
       const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
@@ -1263,7 +1362,9 @@ class AudioEngine {
       }).connect(muteGain);
       synth.volume.value = -6;
 
-      const expanded = expandMidiClipNotes(clip, effectiveBars);
+      const expanded = expandMidiClipNotes(clip, effectiveBars).filter(
+        (ev) => minStartBeat === undefined || ev.timelineBeat >= minStartBeat - 1e-4
+      );
       const events: ScheduledMidiEvent[] = expanded.map((ev) => ({
         time: beatsToToneTime(ev.timelineBeat),
         midi: ev.note,
@@ -1300,7 +1401,7 @@ class AudioEngine {
       part.loop = false;
       part.start(0);
 
-      this.scheduledClips.set(clip.id, {
+      return {
         clipId: clip.id,
         signature: sig,
         ownerId: clip.ownerId,
@@ -1309,17 +1410,35 @@ class AudioEngine {
         part,
         synth,
         muteGain,
+        ...(minStartBeat !== undefined ? { partialMinStartBeat: minStartBeat } : {}),
         clip,
-      });
-      return;
+      };
     }
 
     // Audio clip scheduling (supports non-destructive left/right trim & self-looping)
     const key = audioBufferKey(clip);
     const buffer = key ? this.buffers.get(key) : null;
     if (clip.type === "audio" && buffer) {
-      const segments = expandAudioClipSegments(clip, effectiveBars);
-      if (segments.length === 0) return;
+      const segments = expandAudioClipSegments(clip, effectiveBars).filter(
+        (seg) =>
+          minStartBeat === undefined || seg.timelineStartBeat >= minStartBeat - 1e-4
+      );
+      if (segments.length === 0) {
+        if (minStartBeat !== undefined) {
+          // Keep entry registered with its new signature so syncClips does not
+          // re-churn; full triggers restore on stop/seek.
+          return {
+            clipId: clip.id,
+            signature: sig,
+            ownerId: clip.ownerId,
+            startBeat: clip.startBeat,
+            type: "audio",
+            partialMinStartBeat: minStartBeat,
+            clip,
+          };
+        }
+        return null;
+      }
       const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
       const makePlayer = () =>
         new Tone.Player({
@@ -1339,7 +1458,10 @@ class AudioEngine {
         const seg = segments[i]!;
         const player = players[i % players.length]!;
         const startPos = beatsToToneTime(seg.timelineStartBeat);
-        const eventId = Tone.getTransport().schedule((time) => {
+        const scheduleFn = options?.oneShot
+          ? Tone.getTransport().scheduleOnce.bind(Tone.getTransport())
+          : Tone.getTransport().schedule.bind(Tone.getTransport());
+        const eventId = scheduleFn((time) => {
           if (!player.loaded || Tone.getTransport().state !== "started") return;
           const bufDur = buffer.duration;
           // Map source offset proportionally to original buffer duration (tempo-independent)
@@ -1361,7 +1483,7 @@ class AudioEngine {
         transportEventIds.push(eventId);
       }
 
-      this.scheduledClips.set(clip.id, {
+      return {
         clipId: clip.id,
         signature: sig,
         ownerId: clip.ownerId,
@@ -1370,9 +1492,63 @@ class AudioEngine {
         players,
         muteGain,
         transportEventIds,
+        ...(minStartBeat !== undefined ? { partialMinStartBeat: minStartBeat } : {}),
         clip,
-      });
+      };
     }
+
+    return null;
+  }
+
+  private scheduleClipNow(
+    clip: Clip,
+    options?: { minStartBeat?: number }
+  ): void {
+    const effectiveBars = this.getMaxTimelineBars();
+    const entry = this.buildScheduledClipEntry(clip, effectiveBars, options);
+    if (entry) {
+      this.scheduledClips.set(clip.id, entry);
+    }
+  }
+
+  /**
+   * Queue a one-shot, bar-aligned live audition of a remote peer's newly
+   * arrived FreeJam chunk when its canonical beat window already passed the
+   * local playhead, chaining consecutive chunks per subtrack gap-free.
+   */
+  private scheduleFreeJamLiveAudition(clip: Clip): void {
+    const effectiveBars = this.getMaxTimelineBars();
+    const maxBeats = totalLoopBeats(effectiveBars);
+    const nextBar = this.getNextBarBeat(0.12);
+    const prevCursor = this.freeJamStreamCursorBySubtrack.get(clip.subtrackId) ?? 0;
+    const liveStartBeat = Math.max(nextBar, prevCursor);
+    if (liveStartBeat >= maxBeats - 0.25) return;
+
+    const liveEndBeat = Math.min(maxBeats, liveStartBeat + clip.durationBeats);
+    this.freeJamStreamCursorBySubtrack.set(clip.subtrackId, liveEndBeat);
+
+    const existingLive = this.freeJamLiveEntries.get(clip.id);
+    if (existingLive) {
+      this.freeJamLiveEntries.delete(clip.id);
+      this.disposeClipResources(existingLive);
+    }
+
+    const shiftedClip: Clip = { ...clip, startBeat: liveStartBeat };
+    const entry = this.buildScheduledClipEntry(shiftedClip, effectiveBars, {
+      oneShot: true,
+    });
+    if (!entry) return;
+
+    // Auto-dispose the transient audition shortly after its shifted end beat passes.
+    const cleanupBeat = Math.min(maxBeats, liveEndBeat + 0.5);
+    const cleanupId = Tone.getTransport().scheduleOnce(() => {
+      if (this.freeJamLiveEntries.get(clip.id) === entry) {
+        this.freeJamLiveEntries.delete(clip.id);
+        this.disposeClipResources(entry);
+      }
+    }, beatsToToneTime(cleanupBeat));
+    entry.transportEventIds = [...(entry.transportEventIds ?? []), cleanupId];
+    this.freeJamLiveEntries.set(clip.id, entry);
   }
 
   private disposeClipResources(entry: ScheduledClipEntry): void {
@@ -1505,6 +1681,9 @@ class AudioEngine {
       this.emitDecodeState();
     }
     this.stop();
+    this.restorePartiallyScheduledClips();
+    this.clearFreeJamLiveAuditions();
+    this.seenFreeJamClipIds.clear();
     this.disposeRetiringClipsImmediately();
     for (const clipId of Array.from(this.scheduledClips.keys())) {
       this.disposeScheduledClip(clipId);
