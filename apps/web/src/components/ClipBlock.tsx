@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import {
   clampClipStartBeat,
+  computeClipMidpointSplitBeat,
+  computeClipSplitBeat,
   computeResizedClipBounds,
   expandMidiClipNotes,
   formatBarBeat,
@@ -52,8 +54,15 @@ interface ClipBlockProps {
   isOwner: boolean;
   isSubtrackMuted?: boolean;
   isMutedBySubtrackSolo?: boolean;
+  isSelected?: boolean;
+  mergeNextClip?: Clip | null;
+  mergeAllClipIds?: string[];
+  isMerging?: boolean;
   laneRef: RefObject<HTMLDivElement | null>;
   remoteDrag?: RemoteDragInfo | null;
+  onToggleSelect?: (clipId: string) => void;
+  onSplitClip?: (clipId: string, splitBeat: number) => void;
+  onMergeClips?: (clipIds: string[]) => void;
   onDragPreview?: (
     clipId: string,
     previewStartBeat: number | null,
@@ -260,8 +269,15 @@ export function ClipBlock({
   isOwner,
   isSubtrackMuted = false,
   isMutedBySubtrackSolo = false,
+  isSelected = false,
+  mergeNextClip = null,
+  mergeAllClipIds = [],
+  isMerging = false,
   laneRef,
   remoteDrag = null,
+  onToggleSelect,
+  onSplitClip,
+  onMergeClips,
   onDragPreview,
   onCommitMove,
   onCommitResize,
@@ -674,10 +690,19 @@ export function ClipBlock({
     }
   };
 
-    const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (!isOwner || e.button !== 0 || editingName || resizeOriginRef.current) return;
     // Ignore clicks on action buttons, resize handles, or inline rename inputs
     if ((e.target as HTMLElement).closest("button, input")) return;
+
+    // Shift+Click or Ctrl/Cmd+Click toggles multi-selection for merging clips
+    if ((e.shiftKey || e.ctrlKey || e.metaKey) && !clip.muted && onToggleSelect) {
+      e.preventDefault();
+      e.stopPropagation();
+      sequenceDraggedRef.current = true;
+      onToggleSelect(clip.id);
+      return;
+    }
 
     const laneEl = laneRef.current;
     if (!laneEl) return;
@@ -753,7 +778,7 @@ export function ClipBlock({
   };
 
   const handleDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
-    if (!hasActionsMenu || sequenceDraggedRef.current) return;
+    if (!hasActionsMenu || sequenceDraggedRef.current || e.shiftKey || e.ctrlKey || e.metaKey) return;
     if ((e.target as HTMLElement).closest("button, input")) return;
     e.stopPropagation();
     setMenuOpen(true);
@@ -793,11 +818,12 @@ export function ClipBlock({
         title={
           hasActionsMenu
             ? canQuantizeClip
-              ? "Drag to move · Drag edges to trim or stretch-loop · Double-click for settings & quantize"
-              : "Drag to move · Drag edges to trim or stretch-loop · Double-click for clip settings"
+              ? "Drag to move · Drag edges to trim/loop · Double-click for split, merge & quantize · Shift+Click to multi-select"
+              : "Drag to move · Drag edges to trim/loop · Double-click for split, merge & settings · Shift+Click to multi-select"
             : undefined
         }
         data-clip-id={clip.id}
+        data-selected={isSelected ? "true" : "false"}
         data-start-beat={clip.startBeat}
         data-duration-beats={clip.durationBeats}
         data-source-offset-beats={committedSourceOffsetBeats}
@@ -822,13 +848,15 @@ export function ClipBlock({
         className={`group absolute ${clip.muted ? "" : "top-1 bottom-1"} rounded-md border select-none transition-shadow ${
           isOwner ? "cursor-grab active:cursor-grabbing" : "cursor-default"
         } ${
-          isBeingDragged
-            ? "z-20 shadow-xl ring-2 ring-white/40 opacity-95"
-            : clip.muted
-              ? `z-30 ${isLocallyMuted ? "opacity-45 grayscale-[35%]" : "opacity-60"}`
-              : isLocallyMuted
-                ? "z-10 hover:z-20 focus-within:z-20 opacity-45 grayscale-[35%]"
-                : "z-10 hover:z-20 focus-within:z-20"
+          isSelected
+            ? "z-20 ring-2 ring-emerald-400 shadow-lg shadow-emerald-500/20"
+            : isBeingDragged
+              ? "z-20 shadow-xl ring-2 ring-white/40 opacity-95"
+              : clip.muted
+                ? `z-30 ${isLocallyMuted ? "opacity-45 grayscale-[35%]" : "opacity-60"}`
+                : isLocallyMuted
+                  ? "z-10 hover:z-20 focus-within:z-20 opacity-45 grayscale-[35%]"
+                  : "z-10 hover:z-20 focus-within:z-20"
         } ${
           isPendingNextLoop && !isBeingDragged
             ? "animate-pending-loop border-amber-400"
@@ -1139,30 +1167,73 @@ export function ClipBlock({
         )}
 
         {/* Always-reachable owner clip menu trigger rendered outside the clipped header */}
-        {hasActionsMenu && (
-          <QuantizePopover
-            clipId={clip.id}
-            clipName={clipDisplayName}
-            noteCount={clip.midiNotes?.length ?? 0}
-            canQuantize={canQuantizeClip}
-            activeGrid={clip.quantizeGrid}
-            activeSwing={clip.quantizeSwing ?? 0}
-            muted={Boolean(clip.muted)}
-            compact={Boolean(clip.muted)}
-            anchorLeft={displayLeftPct < 3 && displayWidthPct < 6}
-            open={menuOpen}
-            onOpenChange={setMenuOpen}
-            onQuantize={onQuantize}
-            onRename={onRename ? startRename : undefined}
-            onResetLength={canResetLength ? handleResetLength : undefined}
-            onToggleMute={
-              onToggleMute
-                ? () => onToggleMute(clip.id, !clip.muted)
-                : undefined
-            }
-            onDelete={onDelete ? () => onDelete(clip.id) : undefined}
-          />
-        )}
+        {hasActionsMenu && (() => {
+          const playheadSplitBeat =
+            menuOpen && isOwner && !clip.muted && onSplitClip
+              ? computeClipSplitBeat(clip, audioEngine.getCurrentBeat(), snapBeats)
+              : null;
+          const halfSplitBeat =
+            isOwner && !clip.muted && onSplitClip
+              ? computeClipMidpointSplitBeat(clip, snapBeats)
+              : null;
+          return (
+            <QuantizePopover
+              clipId={clip.id}
+              clipName={clipDisplayName}
+              noteCount={clip.midiNotes?.length ?? 0}
+              canQuantize={canQuantizeClip}
+              activeGrid={clip.quantizeGrid}
+              activeSwing={clip.quantizeSwing ?? 0}
+              muted={Boolean(clip.muted)}
+              compact={Boolean(clip.muted)}
+              anchorLeft={displayLeftPct < 3 && displayWidthPct < 6}
+              open={menuOpen}
+              onOpenChange={setMenuOpen}
+              onQuantize={onQuantize}
+              onRename={onRename ? startRename : undefined}
+              onResetLength={canResetLength ? handleResetLength : undefined}
+              splitPlayheadLabel={
+                playheadSplitBeat !== null
+                  ? formatBarBeat(playheadSplitBeat)
+                  : undefined
+              }
+              onSplitAtPlayhead={
+                playheadSplitBeat !== null && onSplitClip
+                  ? () => onSplitClip(clip.id, playheadSplitBeat)
+                  : undefined
+              }
+              splitHalfLabel={
+                halfSplitBeat !== null ? formatBarBeat(halfSplitBeat) : undefined
+              }
+              onSplitInHalf={
+                halfSplitBeat !== null && onSplitClip
+                  ? () => onSplitClip(clip.id, halfSplitBeat)
+                  : undefined
+              }
+              mergeNextLabel={mergeNextClip ? "Merge + Next" : undefined}
+              onMergeWithNext={
+                isOwner && !clip.muted && mergeNextClip && onMergeClips
+                  ? () => onMergeClips([clip.id, mergeNextClip.id])
+                  : undefined
+              }
+              mergeAllCount={
+                isOwner && !clip.muted ? mergeAllClipIds.length : 0
+              }
+              onMergeAllOnLane={
+                isOwner && !clip.muted && mergeAllClipIds.length >= 2 && onMergeClips
+                  ? () => onMergeClips(mergeAllClipIds)
+                  : undefined
+              }
+              isMerging={isMerging}
+              onToggleMute={
+                onToggleMute
+                  ? () => onToggleMute(clip.id, !clip.muted)
+                  : undefined
+              }
+              onDelete={onDelete ? () => onDelete(clip.id) : undefined}
+            />
+          );
+        })()}
       </div>
     </>
   );

@@ -10,8 +10,13 @@ export type SessionMode = "syncloop" | "freejam";
 export const DEFAULT_SESSION_MODE: SessionMode = "syncloop";
 /** Safety ceiling for linear FreeJam sessions (5 minutes) to keep browser RAM/OPFS bounded. */
 export const MAX_FREEJAM_SECONDS = 300;
-/** Bar length of each gap-free streaming chunk published during FreeJam recording. */
-export const FREEJAM_CHUNK_BARS = 4;
+/** Supported FreeJam recording segment lengths (measures/bars) or unbounded single-take capture. */
+export const FREEJAM_SEGMENT_OPTIONS = [1, 2, 4, 6, 8, "unbounded"] as const;
+export type FreeJamSegmentBars = (typeof FREEJAM_SEGMENT_OPTIONS)[number];
+/** Default bar length of each gap-free streaming segment published during FreeJam recording. */
+export const DEFAULT_FREEJAM_SEGMENT_BARS: FreeJamSegmentBars = 1;
+/** Default numeric bar count for FreeJam streaming segments (1 measure). */
+export const FREEJAM_CHUNK_BARS = 1;
 /** Upper bar ceiling across all supported tempos (180 BPM × 5 min = 225 bars). */
 export const MAX_FREEJAM_BARS_CEILING = 240;
 

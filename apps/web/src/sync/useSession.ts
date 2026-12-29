@@ -647,6 +647,7 @@ export function useSession({
       const existing = client.clipsMap.get(clipId);
       if (!existing || existing.ownerId !== userId) return;
 
+      let stillReferencedUrl = false;
       client.doc.transact(() => {
         client.clipsMap.delete(clipId);
         const sub = client.subtracksMap.get(existing.subtrackId);
@@ -656,10 +657,19 @@ export function useSession({
             clipIds: sub.clipIds.filter((id) => id !== clipId),
           });
         }
+        if (existing.type === "audio" && existing.audioUrl) {
+          client.clipsMap.forEach((other) => {
+            if (other.audioUrl === existing.audioUrl) {
+              stillReferencedUrl = true;
+            }
+          });
+        }
       });
 
-      // Best-effort server blob cleanup for open-room audio clips only
+      // Best-effort server blob cleanup for open-room audio clips only when no
+      // sibling split clip still references the same audio URL.
       if (
+        !stillReferencedUrl &&
         HAS_SERVER &&
         roomKey.length === 0 &&
         existing.type === "audio" &&
@@ -670,6 +680,90 @@ export function useSession({
           () => undefined
         );
       }
+    },
+    [roomKey, userId]
+  );
+
+  /**
+   * Atomically replace one or more owned clips on a subtrack with new clip(s)
+   * (used by Clip Split and Clip Merge so peers never observe partial states).
+   */
+  const replaceClipsOnSubtrack = useCallback(
+    (subtrackId: string, removeClipIds: string[], insertClips: Clip[]): boolean => {
+      const client = clientRef.current;
+      if (!client || removeClipIds.length === 0 || insertClips.length === 0) {
+        return false;
+      }
+      const sub = client.subtracksMap.get(subtrackId);
+      if (!sub || sub.parentId !== userId) return false;
+
+      const removeSet = new Set(removeClipIds);
+      const removedAudioUrls = new Set<string>();
+      for (const id of removeSet) {
+        const existing = client.clipsMap.get(id);
+        if (
+          !existing ||
+          existing.ownerId !== userId ||
+          existing.subtrackId !== subtrackId
+        ) {
+          return false;
+        }
+        if (
+          existing.type === "audio" &&
+          existing.audioUrl &&
+          !existing.audioUrl.startsWith("blob:")
+        ) {
+          removedAudioUrls.add(existing.audioUrl);
+        }
+      }
+
+      const now = Date.now();
+      const stamped = insertClips.map((c) =>
+        c.createdAt === undefined ? { ...c, createdAt: now } : c
+      );
+
+      let committed = false;
+      const stillReferencedUrls = new Set<string>();
+
+      client.doc.transact(() => {
+        const currentSub = client.subtracksMap.get(subtrackId);
+        if (!currentSub || currentSub.parentId !== userId) return;
+
+        for (const id of removeSet) {
+          client.clipsMap.delete(id);
+        }
+        for (const clip of stamped) {
+          client.clipsMap.set(clip.id, clip);
+        }
+        const remainingIds = currentSub.clipIds.filter((id) => !removeSet.has(id));
+        const insertedIds = stamped.map((c) => c.id);
+        const nextIds = Array.from(new Set([...remainingIds, ...insertedIds]));
+        client.subtracksMap.set(subtrackId, {
+          ...currentSub,
+          clipIds: nextIds,
+        });
+
+        if (removedAudioUrls.size > 0) {
+          client.clipsMap.forEach((c) => {
+            if (c.audioUrl && removedAudioUrls.has(c.audioUrl)) {
+              stillReferencedUrls.add(c.audioUrl);
+            }
+          });
+        }
+        committed = true;
+      });
+
+      if (committed && HAS_SERVER && roomKey.length === 0) {
+        for (const url of removedAudioUrls) {
+          if (!stillReferencedUrls.has(url)) {
+            void fetch(resolveAudioUrl(url), { method: "DELETE" }).catch(
+              () => undefined
+            );
+          }
+        }
+      }
+
+      return committed;
     },
     [roomKey, userId]
   );
@@ -876,6 +970,7 @@ export function useSession({
     resizeClip,
     quantizeClip,
     deleteClip,
+    replaceClipsOnSubtrack,
     importProject,
     updateAwareness,
   };

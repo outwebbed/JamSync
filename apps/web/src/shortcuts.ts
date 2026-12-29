@@ -8,6 +8,7 @@ export type ShortcutActionId =
   | "toggle-metronome"
   | "toggle-synth"
   | "toggle-snap"
+  | "split-clip-at-playhead"
   | "cycle-loop-bars"
   | "cycle-partner-mute"
   | "open-project-transfer"
@@ -112,6 +113,7 @@ export function matchCaptureShortcut(e: {
   if (lowerKey === "m") return "toggle-metronome";
   if (lowerKey === "k") return "toggle-synth";
   if (lowerKey === "g") return "toggle-snap";
+  if (lowerKey === "s") return "split-clip-at-playhead";
   if (lowerKey === "l") return "cycle-loop-bars";
   if (lowerKey === "p") return "cycle-partner-mute";
   if (lowerKey === "b") return "open-project-transfer";
@@ -180,6 +182,12 @@ export const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
         description: "Cycle clip drag & resize snap grid (1/4 → 1/8 → 1/16 measure)",
       },
       {
+        id: "split-clip",
+        keys: ["Shift", "S"],
+        label: "Split Clip",
+        description: "Split your clip under the playhead on the armed subtrack",
+      },
+      {
         id: "partner-mute",
         keys: ["Shift", "P"],
         label: "Partner Mute",
@@ -241,7 +249,11 @@ export const QUICK_TIPS: readonly QuickTip[] = [
   },
   {
     title: "SyncLoop vs. FreeJam mode",
-    body: "Use SyncLoop for tight 2–32 bar repeating grooves, or switch to FreeJam to record linearly up to 5 minutes—streaming 4-bar chunks to collaborators so they can jump in live without stopping.",
+    body: "Use SyncLoop for tight 2–32 bar repeating grooves, or switch to FreeJam to record linearly up to 5 minutes—choosing 1b, 2b, 4b, 6b, 8b, or Unbounded segments in the toolbar.",
+  },
+  {
+    title: "Split & merge recording segments",
+    body: "Double-click any of your clips (or click ⋯) to Split at the playhead/midpoint or Merge adjacent segments; Shift+Click multiple clips on a lane to merge any custom selection into one clip.",
   },
   {
     title: "Continuous vs. Count-in takes",
