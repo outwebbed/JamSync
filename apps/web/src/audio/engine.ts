@@ -384,7 +384,9 @@ class AudioEngine {
     if (this.metronomeGain) {
       const target = enabled ? METRONOME_GAIN : 0;
       try {
-        const now = Tone.now();
+        // Use Tone.immediate() (raw currentTime without scheduling lookahead)
+        // so clicks already queued in the lookahead buffer are silenced right away.
+        const now = Tone.immediate();
         this.metronomeGain.gain.cancelScheduledValues(now);
         this.metronomeGain.gain.rampTo(target, 0.01, now);
       } catch {
