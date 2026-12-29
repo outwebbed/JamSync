@@ -11,6 +11,7 @@ import {
 import {
   AudioWaveform,
   GripVertical,
+  Loader2,
   Music,
   Repeat,
   VolumeX,
@@ -31,6 +32,8 @@ import {
   type MidiQuantizeGrid,
 } from "@jamsync/shared";
 import { clipAudio } from "../audio/clipAudio";
+import { resolveClipPlaybackBadge } from "../audio/clipDecodeStatus";
+import { audioEngine } from "../audio/engine";
 import { useLocalStore } from "../store/useLocalStore";
 import { QuantizePopover } from "./QuantizePopover";
 
@@ -298,6 +301,10 @@ export function ClipBlock({
   const audioStatus = useSyncExternalStore(clipAudio.subscribe, () =>
     clipAudio.status(clip)
   );
+  const decodeState = useSyncExternalStore(
+    audioEngine.subscribeDecodeState,
+    () => audioEngine.getClipDecodeState(clip)
+  );
 
   const [localDragStartBeat, setLocalDragStartBeat] = useState<number | null>(
     null
@@ -468,6 +475,15 @@ export function ClipBlock({
     localDragStartBeat !== null ||
     isLocallyResizing ||
     remoteDrag !== null;
+  const audioPlaybackBadge = resolveClipPlaybackBadge({
+    clipType: clip.type,
+    muted: Boolean(clip.muted),
+    isLocallyMuted,
+    isPlaying,
+    clipAudioStatus: audioStatus,
+    decodeState,
+    isPendingNextLoop: isPendingNextLoop && !isBeingDragged,
+  });
 
   const committedLeftPct = (clip.startBeat / totalBeats) * 100;
   const committedWidthPct = Math.min(
@@ -788,6 +804,8 @@ export function ClipBlock({
         data-source-duration-beats={sourceDurationBeats}
         data-self-looped={isSelfLooped ? "true" : "false"}
         data-audio={audioStatus}
+        data-decode-phase={decodeState?.phase ?? "idle"}
+        data-decode-progress={decodeState?.progress ?? 0}
         data-audio-hash={clip.audioHash}
         data-muted={clip.muted ? "true" : "false"}
         data-quantize-grid={clip.quantizeGrid ?? "off"}
@@ -880,6 +898,56 @@ export function ClipBlock({
                   {clipDisplayName}
                 </span>
               )}
+              {!editingName && audioPlaybackBadge && (
+                <span
+                  data-testid="clip-audio-status"
+                  data-status-kind={audioPlaybackBadge.kind}
+                  title={audioPlaybackBadge.title}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[9px] font-semibold leading-[14px] shrink-0 whitespace-nowrap tabular-nums ${
+                    audioPlaybackBadge.kind === "loading" ||
+                    audioPlaybackBadge.kind === "decoding"
+                      ? "bg-sky-500/25 border border-sky-400/50 text-sky-100"
+                      : audioPlaybackBadge.kind === "fetching"
+                        ? "bg-zinc-950/80 border border-zinc-600/60 text-zinc-200 animate-pulse"
+                        : audioPlaybackBadge.kind === "next-loop"
+                          ? "bg-amber-400/90 text-zinc-950 font-bold uppercase tracking-tight"
+                          : audioPlaybackBadge.kind === "live"
+                            ? "bg-emerald-500/25 border border-emerald-400/50 text-emerald-100"
+                            : audioPlaybackBadge.kind === "ready"
+                              ? "bg-emerald-500/15 border border-emerald-400/35 text-emerald-200"
+                              : "bg-rose-500/25 border border-rose-400/50 text-rose-100"
+                  }`}
+                >
+                  {(audioPlaybackBadge.kind === "loading" ||
+                    audioPlaybackBadge.kind === "decoding" ||
+                    audioPlaybackBadge.kind === "fetching") && (
+                    <Loader2
+                      className="h-2.5 w-2.5 animate-spin shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
+                  {audioPlaybackBadge.kind === "live" && (
+                    <span
+                      className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{audioPlaybackBadge.label}</span>
+                  {(audioPlaybackBadge.kind === "loading" ||
+                    audioPlaybackBadge.kind === "decoding") &&
+                    audioPlaybackBadge.progress !== undefined && (
+                      <span
+                        aria-hidden="true"
+                        className="w-7 h-1 rounded-full bg-zinc-950/70 overflow-hidden shrink-0"
+                      >
+                        <span
+                          style={{ width: `${audioPlaybackBadge.progress}%` }}
+                          className="block h-full bg-sky-300 transition-[width] duration-75"
+                        />
+                      </span>
+                    )}
+                </span>
+              )}
             </span>
 
             <div className="flex items-center gap-1 shrink-0">
@@ -915,11 +983,6 @@ export function ClipBlock({
                   <span>{repeatLabel}</span>
                 </span>
               )}
-              {audioStatus === "fetching" && (
-                <span className="px-1 rounded bg-zinc-950/80 text-zinc-300 text-[9px] animate-pulse">
-                  fetching…
-                </span>
-              )}
               {isLocallyMuted && (
                 <span
                   title={localMuteTitle}
@@ -929,7 +992,7 @@ export function ClipBlock({
                   <span>Muted</span>
                 </span>
               )}
-              {isPendingNextLoop && !isBeingDragged && (
+              {clip.type === "midi" && isPendingNextLoop && !isBeingDragged && (
                 <span className="px-1 rounded bg-amber-400/90 text-zinc-950 font-bold text-[9px] uppercase tracking-tight">
                   Next loop
                 </span>

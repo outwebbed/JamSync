@@ -85,7 +85,7 @@ interface LocalState {
 export const useLocalStore = create<LocalState>((set) => ({
   isPlaying: false,
   audioUnlocked: false,
-  metronomeEnabled: true,
+  metronomeEnabled: readPref("jamsync_metronome") !== "off",
   isRecording: false,
   countInBeat: null,
   recordMode: readPref("jamsync_record_mode") === "countin" ? "countin" : "continuous",
@@ -112,7 +112,10 @@ export const useLocalStore = create<LocalState>((set) => ({
 
   setIsPlaying: (isPlaying) => set({ isPlaying }),
   setAudioUnlocked: (audioUnlocked) => set({ audioUnlocked }),
-  setMetronomeEnabled: (metronomeEnabled) => set({ metronomeEnabled }),
+  setMetronomeEnabled: (metronomeEnabled) => {
+    writePref("jamsync_metronome", metronomeEnabled ? "on" : "off");
+    set({ metronomeEnabled });
+  },
   setIsRecording: (isRecording) => set({ isRecording }),
   setCountInBeat: (countInBeat) => set({ countInBeat }),
   setRecordMode: (recordMode) => {

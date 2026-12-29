@@ -5,6 +5,7 @@ import {
   midiNumberToNoteName,
   resolveQwertyKeyToNote,
 } from "./keyboardLayout";
+import { externalBridge } from "./midiBridge";
 import { useLocalStore } from "../store/useLocalStore";
 
 export {
@@ -116,8 +117,17 @@ class SynthManager {
     // mobile tap): play a short finite note instead of leaving a stuck sustain.
     if (this.releasedBeforeStart.delete(token)) {
       if (!this.noteTokens.has(note)) {
-        const synth = this.ensureSynth();
-        synth.triggerAttackRelease(note, QUICK_TAP_PLUCK_SEC, Tone.now(), velocity);
+        if (externalBridge.hasActiveMidiOutput()) {
+          externalBridge.sendTestNote(
+            note,
+            Math.round(QUICK_TAP_PLUCK_SEC * 1000),
+            velocity
+          );
+        }
+        if (!externalBridge.shouldMuteLiveLocalSynth()) {
+          const synth = this.ensureSynth();
+          synth.triggerAttackRelease(note, QUICK_TAP_PLUCK_SEC, Tone.now(), velocity);
+        }
         if (this.capturing && Tone.immediate() >= this.captureStartTime) {
           const startBeat = Math.max(
             0,
@@ -146,8 +156,13 @@ class SynthManager {
     }
 
     this.startedTokens.add(token);
-    const synth = this.ensureSynth();
-    synth.triggerAttack(note, Tone.now(), velocity);
+    if (externalBridge.hasActiveMidiOutput()) {
+      externalBridge.sendLiveNoteOn(note, velocity);
+    }
+    if (!externalBridge.shouldMuteLiveLocalSynth()) {
+      const synth = this.ensureSynth();
+      synth.triggerAttack(note, Tone.now(), velocity);
+    }
 
     if (this.capturing) {
       const currentBeat = audioEngine.getCurrentBeat();
@@ -176,6 +191,7 @@ class SynthManager {
       this.noteTokens.delete(note);
     }
     this.heldNotes.delete(note);
+    externalBridge.sendLiveNoteOff(note);
     if (this.synth) {
       this.synth.triggerRelease(note, Tone.now());
     }
@@ -224,6 +240,7 @@ class SynthManager {
     this.noteTokens.clear();
     this.startedTokens.clear();
     this.releasedBeforeStart.clear();
+    externalBridge.releaseAllLiveNotes();
     this.synth?.releaseAll(Tone.now());
     useLocalStore.getState().clearActiveMidiNotes();
   }
@@ -408,9 +425,17 @@ class SynthManager {
     window.addEventListener("keyup", this.handleKeyUp);
     window.addEventListener("blur", this.handleWindowBlur);
     document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    // Immediately silence any sustaining local PolySynth voices if the user
+    // enables the VST Bridge or turns on PolySynth muting mid-chord.
+    const unsubscribeBridge = externalBridge.subscribe(() => {
+      if (externalBridge.shouldMuteLiveLocalSynth() && this.synth) {
+        this.synth.releaseAll(Tone.immediate());
+      }
+    });
 
     return () => {
       this.keyboardAttached = false;
+      unsubscribeBridge();
       window.removeEventListener("keydown", this.handleKeyDown);
       window.removeEventListener("keyup", this.handleKeyUp);
       window.removeEventListener("blur", this.handleWindowBlur);
@@ -430,10 +455,17 @@ class SynthManager {
     this.midiInitialized = true;
 
     try {
-      const midiAccess = await navigator.requestMIDIAccess();
+      const midiAccess = await externalBridge.ensureMidiAccess();
+      if (!midiAccess) return;
       const bindInputs = () => {
         let firstDeviceName: string | null = null;
         midiAccess.inputs.forEach((input) => {
+          // Skip virtual loopback input matching the active MIDI Output port
+          // (e.g. loopMIDI / IAC Driver) to prevent infinite MIDI echo loops.
+          if (externalBridge.isLoopbackInput(input)) {
+            input.onmidimessage = null;
+            return;
+          }
           if (!firstDeviceName && input.name) {
             firstDeviceName = input.name;
           }
@@ -460,7 +492,7 @@ class SynthManager {
       };
 
       bindInputs();
-      midiAccess.onstatechange = bindInputs;
+      externalBridge.onMidiPortsChanged(bindInputs);
     } catch {
       // Web MIDI permission denied or unavailable; computer keyboard remains active
     }
