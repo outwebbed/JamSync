@@ -1,0 +1,28 @@
+JamSync — Third-Party Software Notices & License Disclosures
+============================================================
+
+1. @breezystack/lamejs (v1.2.7) — LAME MP3 Encoder Port
+-------------------------------------------------------
+License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+Author: Alex Zhukov (lamejs), upstream LAME Project (https://lame.sourceforge.io/)
+Upstream npm package: https://www.npmjs.com/package/@breezystack/lamejs/v/1.2.7
+Upstream source repository: https://github.com/shijinyu/lamejs
+Full LGPL-3.0 license text: https://www.gnu.org/licenses/lgpl-3.0.txt
+Full GPL-3.0 license text (incorporated by reference): https://www.gnu.org/licenses/gpl-3.0.txt
+
+Upstream LAME / lamejs notice:
+  JamSync uses LAME (via @breezystack/lamejs) for client-side MP3 audio export.
+  The LAME Project website is https://lame.sourceforge.net/
+  JamSync does not modify @breezystack/lamejs.
+
+Corresponding Source & Replacing / Rebuilding the Encoder (LGPL-3.0 Section 4):
+  - The full source code of JamSync (including its Vite build configuration and
+    unmodified package.json / pnpm-lock.yaml referencing @breezystack/lamejs) is
+    published at: https://github.com/outwebbed/JamSync
+  - The matching corresponding source for @breezystack/lamejs@1.2.7 is available
+    at https://github.com/shijinyu/lamejs and via npm (`@breezystack/lamejs@1.2.7`).
+  - Recipients can replace or rebuild the MP3 encoder with a modified version of
+    the LGPL-3.0 library by cloning JamSync, pointing `@breezystack/lamejs` in
+    `apps/web/package.json` to their modified library, and running:
+      pnpm install && pnpm --filter @jamsync/web build
+    The encoder interface is isolated to `apps/web/src/audio/mp3Worker.ts`.
