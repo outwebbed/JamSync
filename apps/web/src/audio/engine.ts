@@ -884,7 +884,9 @@ class AudioEngine {
    */
   private stopActivePlayback(): void {
     this.clearFreeJamLiveAuditions();
-    const now = Tone.now();
+    // Use Tone.immediate() (without scheduling lookahead) so Stop/Pause/Seek
+    // silences active players and synth voices immediately with zero tail lag.
+    const now = Tone.immediate();
     for (const entry of this.scheduledClips.values()) {
       if (entry.players) {
         for (const player of entry.players) {
@@ -1812,6 +1814,12 @@ class AudioEngine {
 }
 
 export const audioEngine = new AudioEngine();
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    audioEngine.disposeAll();
+  });
+}
 
 if (typeof window !== "undefined" && /[?&]debug\b/.test(window.location.search)) {
   (window as unknown as { __jamsyncEngine?: AudioEngine }).__jamsyncEngine = audioEngine;
