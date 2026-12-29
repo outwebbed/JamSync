@@ -831,8 +831,12 @@ export default function App() {
             startBar,
             Math.ceil((take.startBeat + take.durationBeats) / BEATS_PER_BAR)
           );
+          const barRangeLabel =
+            startBar === endBar
+              ? `Bar ${startBar}`
+              : `Bars ${startBar}–${endBar}`;
           const labelBase = take.isFreeJamChunk
-            ? `${subName} · Bars ${startBar}–${endBar}`
+            ? `${subName} · ${barRangeLabel}`
             : `${subName} · Take ${n}`;
           let clip: Clip;
           let upload: Blob | null = null;
