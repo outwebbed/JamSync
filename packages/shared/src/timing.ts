@@ -516,6 +516,52 @@ export function expandAudioClipSegments(
   return segments;
 }
 
+export interface SpanningAudioSegment {
+  segment: ExpandedAudioSegment;
+  segmentIndex: number;
+  beatsIntoSegment: number;
+  sourceBeatAtTarget: number;
+  remainingBeats: number;
+}
+
+/**
+ * Locate the expanded audio clip segment that spans `targetBeat` (including
+ * an exact segment start boundary) so seeking or resuming mid-clip can start
+ * playback immediately at the exact sample offset.
+ */
+export function findSpanningAudioSegment(
+  clip: Pick<
+    Clip,
+    "startBeat" | "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats"
+  >,
+  targetBeat: number,
+  loopBars: number
+): SpanningAudioSegment | null {
+  if (!Number.isFinite(targetBeat) || targetBeat < 0) return null;
+  const segments = expandAudioClipSegments(clip, loopBars);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const segEnd = seg.timelineStartBeat + seg.durationBeats;
+    if (
+      targetBeat >= seg.timelineStartBeat - 1e-3 &&
+      targetBeat < segEnd - 0.005
+    ) {
+      const beatsIntoSegment = Math.max(0, targetBeat - seg.timelineStartBeat);
+      const remainingBeats = Math.max(0.01, segEnd - targetBeat);
+      return {
+        segment: seg,
+        segmentIndex: i,
+        beatsIntoSegment: Number(beatsIntoSegment.toFixed(4)),
+        sourceBeatAtTarget: Number(
+          (seg.sourceStartBeat + beatsIntoSegment).toFixed(4)
+        ),
+        remainingBeats: Number(remainingBeats.toFixed(4)),
+      };
+    }
+  }
+  return null;
+}
+
 export interface ExpandedMidiEvent {
   /** Absolute beat on the session timeline (`clip.startBeat + clipRelativeBeat`). */
   timelineBeat: number;
