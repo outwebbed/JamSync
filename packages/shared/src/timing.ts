@@ -1,6 +1,9 @@
 import {
   BEATS_PER_BAR,
+  DEFAULT_SESSION_MODE,
   MAX_BPM,
+  MAX_FREEJAM_BARS_CEILING,
+  MAX_FREEJAM_SECONDS,
   MAX_QUANTIZE_SWING,
   MIDI_QUANTIZE_BEATS,
   MIN_BPM,
@@ -9,6 +12,7 @@ import {
   type ClipResizePatch,
   type MidiNote,
   type MidiQuantizeGrid,
+  type SessionMode,
   type TimelineSnapBeats,
   type TimelineSnapGrid,
 } from "./types.js";
@@ -49,6 +53,80 @@ export function totalLoopBeats(loopBars: number): number {
  */
 export function loopDurationSeconds(loopBars: number, bpm: number): number {
   return beatsToSeconds(totalLoopBeats(loopBars), bpm);
+}
+
+/**
+ * Coerce unknown persisted/synced session mode value to "syncloop" | "freejam".
+ */
+export function parseSessionMode(raw: unknown): SessionMode {
+  return raw === "freejam" ? "freejam" : DEFAULT_SESSION_MODE;
+}
+
+/**
+ * Maximum whole 4/4 bars permitted in a 5-minute linear FreeJam session at `bpm`.
+ */
+export function maxFreeJamBars(bpm: number): number {
+  const safeBpm = clampBpm(bpm);
+  const bars = Math.floor(
+    (MAX_FREEJAM_SECONDS * safeBpm) / (60 * BEATS_PER_BAR)
+  );
+  return Math.min(MAX_FREEJAM_BARS_CEILING, Math.max(32, bars));
+}
+
+/**
+ * Compute visible timeline bars in FreeJam mode: starts at 16 bars and expands
+ * in clean 4-bar increments ahead of the furthest active clip or live playhead,
+ * capped at the 5-minute FreeJam ceiling.
+ */
+export function computeFreeJamTimelineBars(
+  bpm: number,
+  clips: ReadonlyArray<Pick<Clip, "startBeat" | "durationBeats" | "muted">>,
+  playheadBeat = 0
+): number {
+  const cap = maxFreeJamBars(bpm);
+  let furthestBeat = Number.isFinite(playheadBeat) ? Math.max(0, playheadBeat) : 0;
+  for (const clip of clips) {
+    // Include muted clips in visible geometry so muting a late clip never
+    // shrinks the timeline and hides its individual unmute/delete controls.
+    const endBeat = clip.startBeat + clip.durationBeats;
+    if (Number.isFinite(endBeat) && endBeat > furthestBeat) {
+      furthestBeat = endBeat;
+    }
+  }
+  const runwayBeats = furthestBeat + BEATS_PER_BAR * 4;
+  const bars = Math.ceil(runwayBeats / (BEATS_PER_BAR * 4)) * 4;
+  return Math.min(cap, Math.max(16, bars));
+}
+
+/**
+ * Compute exact bar span to render when exporting a linear FreeJam session so
+ * exports end cleanly after the last audible clip instead of trailing silence.
+ */
+export function computeFreeJamExportBars(
+  bpm: number,
+  clips: ReadonlyArray<Pick<Clip, "startBeat" | "durationBeats" | "muted">>
+): number {
+  const cap = maxFreeJamBars(bpm);
+  let furthestBeat = 0;
+  for (const clip of clips) {
+    if (clip.muted) continue;
+    const endBeat = clip.startBeat + clip.durationBeats;
+    if (Number.isFinite(endBeat) && endBeat > furthestBeat) {
+      furthestBeat = endBeat;
+    }
+  }
+  const bars = Math.ceil(furthestBeat / BEATS_PER_BAR);
+  return Math.min(cap, Math.max(4, bars));
+}
+
+/**
+ * Format elapsed seconds as `M:SS` (e.g., 0:00 .. 5:00) for FreeJam transport UI.
+ */
+export function formatElapsedClock(seconds: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
 }
 
 /**
@@ -399,7 +477,7 @@ export function expandAudioClipSegments(
   const segments: ExpandedAudioSegment[] = [];
   let pos = 0;
   let iteration = 0;
-  const maxIterations = 256;
+  const maxIterations = Math.ceil(totalPlayable / cycleBeats) + 1;
 
   while (pos < totalPlayable - 1e-4 && iteration < maxIterations) {
     const segDur = Math.min(cycleBeats, totalPlayable - pos);
@@ -415,6 +493,52 @@ export function expandAudioClipSegments(
   }
 
   return segments;
+}
+
+export interface SpanningAudioSegment {
+  segment: ExpandedAudioSegment;
+  segmentIndex: number;
+  beatsIntoSegment: number;
+  sourceBeatAtTarget: number;
+  remainingBeats: number;
+}
+
+/**
+ * Locate the expanded audio clip segment that spans `targetBeat` (including
+ * an exact segment start boundary) so seeking or resuming mid-clip can start
+ * playback immediately at the exact sample offset.
+ */
+export function findSpanningAudioSegment(
+  clip: Pick<
+    Clip,
+    "startBeat" | "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats"
+  >,
+  targetBeat: number,
+  loopBars: number
+): SpanningAudioSegment | null {
+  if (!Number.isFinite(targetBeat) || targetBeat < 0) return null;
+  const segments = expandAudioClipSegments(clip, loopBars);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const segEnd = seg.timelineStartBeat + seg.durationBeats;
+    if (
+      targetBeat >= seg.timelineStartBeat - 1e-3 &&
+      targetBeat < segEnd - 0.005
+    ) {
+      const beatsIntoSegment = Math.max(0, targetBeat - seg.timelineStartBeat);
+      const remainingBeats = Math.max(0.01, segEnd - targetBeat);
+      return {
+        segment: seg,
+        segmentIndex: i,
+        beatsIntoSegment: Number(beatsIntoSegment.toFixed(4)),
+        sourceBeatAtTarget: Number(
+          (seg.sourceStartBeat + beatsIntoSegment).toFixed(4)
+        ),
+        remainingBeats: Number(remainingBeats.toFixed(4)),
+      };
+    }
+  }
+  return null;
 }
 
 export interface ExpandedMidiEvent {
@@ -456,7 +580,7 @@ export function expandMidiClipNotes(
   const cycle = getClipLoopCycleBeats(clip);
   const sourceWindowEnd = offset + cycle;
   const events: ExpandedMidiEvent[] = [];
-  const maxIterations = 256;
+  const maxIterations = Math.ceil(totalPlayable / cycle) + 1;
 
   for (
     let iteration = 0, cycleStart = 0;

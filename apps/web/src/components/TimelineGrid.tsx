@@ -1,25 +1,36 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { BEATS_PER_BAR, totalLoopBeats } from "@jamsync/shared";
+import {
+  BEATS_PER_BAR,
+  totalLoopBeats,
+  type SessionMode,
+} from "@jamsync/shared";
 import { audioEngine } from "../audio/engine";
 import { useLocalStore } from "../store/useLocalStore";
 
 export const TRACK_HEADER_WIDTH_PX = 264;
+const EXPANDED_BAR_WIDTH_PX = 72;
 
 interface TimelineGridProps {
   loopBars: number;
+  sessionMode?: SessionMode;
   children?: ReactNode;
   onSeekBeat?: (beat: number) => void;
 }
 
 export function TimelineGrid({
   loopBars,
+  sessionMode = "syncloop",
   children,
   onSeekBeat,
 }: TimelineGridProps) {
   const totalBeats = totalLoopBeats(loopBars);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const playheadRef = useRef<HTMLDivElement | null>(null);
   const rulerRef = useRef<HTMLDivElement | null>(null);
   const armedStartBeat = useLocalStore((s) => s.armedStartBeat);
+  const showMinorBeatLabels = loopBars <= 8;
+  const minTimelineWidth =
+    loopBars <= 8 ? 820 : TRACK_HEADER_WIDTH_PX + loopBars * EXPANDED_BAR_WIDTH_PX;
   // Seeking mid-recording would misplace the take being captured.
   const seekLocked = useLocalStore(
     (s) =>
@@ -30,20 +41,40 @@ export function TimelineGrid({
   );
 
   // Smooth 60fps requestAnimationFrame playhead sweep (zero React re-renders!)
+  // Also gently follows the playhead when scrolling across 16b, 32b, or FreeJam timelines.
   useEffect(() => {
     let frameId = 0;
     const updatePlayhead = () => {
       const el = playheadRef.current;
       if (el) {
         const beat = audioEngine.getCurrentBeat();
-        const pct = totalBeats > 0 ? (beat / totalBeats) * 100 : 0;
-        el.style.left = `${pct}%`;
+        const ratio = totalBeats > 0 ? Math.min(1, Math.max(0, beat / totalBeats)) : 0;
+        el.style.left = `${ratio * 100}%`;
+
+        if (loopBars > 8 && audioEngine.isPlaying()) {
+          const scroller = scrollContainerRef.current;
+          const ruler = rulerRef.current;
+          if (scroller && ruler && scroller.scrollWidth > scroller.clientWidth + 4) {
+            const laneViewport = Math.max(
+              1,
+              scroller.clientWidth - TRACK_HEADER_WIDTH_PX
+            );
+            const playheadX = ratio * ruler.clientWidth;
+            const visibleStart = scroller.scrollLeft;
+            const visibleEnd = visibleStart + laneViewport;
+            if (playheadX > visibleEnd - laneViewport * 0.15) {
+              scroller.scrollLeft = Math.max(0, playheadX - laneViewport * 0.25);
+            } else if (playheadX < visibleStart) {
+              scroller.scrollLeft = Math.max(0, playheadX - laneViewport * 0.1);
+            }
+          }
+        }
       }
       frameId = requestAnimationFrame(updatePlayhead);
     };
     frameId = requestAnimationFrame(updatePlayhead);
     return () => cancelAnimationFrame(frameId);
-  }, [totalBeats]);
+  }, [loopBars, totalBeats]);
 
   const handleRulerClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (seekLocked || !rulerRef.current) return;
@@ -60,16 +91,28 @@ export function TimelineGrid({
   const bars = Array.from({ length: loopBars }, (_, i) => i);
 
   return (
-    <div className="w-full max-w-full flex-1 flex flex-col overflow-auto bg-zinc-950">
-      <div className="min-w-[820px] flex-1 flex flex-col">
+    <div
+      ref={scrollContainerRef}
+      className="w-full max-w-full flex-1 flex flex-col overflow-auto bg-zinc-950"
+    >
+      <div
+        style={{ minWidth: minTimelineWidth }}
+        className="flex-1 flex flex-col"
+      >
         {/* Sticky Ruler Row */}
-        <div className="sticky top-0 z-20 flex border-b border-zinc-800 bg-zinc-900/95 backdrop-blur">
+        <div className="sticky top-0 z-30 flex border-b border-zinc-800 bg-zinc-900/95 backdrop-blur">
           <div
             style={{ width: TRACK_HEADER_WIDTH_PX }}
-            className="shrink-0 border-r border-zinc-800 px-3 py-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-zinc-400"
+            className="sticky left-0 z-40 shrink-0 border-r border-zinc-800 bg-zinc-900/95 px-3 py-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-zinc-400"
           >
             <span>Contributors & Lanes</span>
-            <span className="font-mono text-zinc-500">4/4</span>
+            <span
+              className={`font-mono ${
+                sessionMode === "freejam" ? "text-emerald-400" : "text-zinc-500"
+              }`}
+            >
+              {sessionMode === "freejam" ? `Free · ${loopBars}b` : "4/4"}
+            </span>
           </div>
 
           <div
@@ -101,7 +144,7 @@ export function TimelineGrid({
                       beatIdx > 0 ? "border-l border-zinc-800/70" : ""
                     }`}
                   >
-                    {beatIdx > 0 && (
+                    {beatIdx > 0 && showMinorBeatLabels && (
                       <span className="text-[9px] font-mono text-zinc-600 pointer-events-none">
                         {barIdx + 1}.{beatIdx + 1}
                       </span>

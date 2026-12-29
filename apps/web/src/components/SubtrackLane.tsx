@@ -200,7 +200,7 @@ export function SubtrackLane({
       {/* Subtrack Left Header */}
       <div
         style={{ width: TRACK_HEADER_WIDTH_PX }}
-        className="group/lane shrink-0 border-r border-zinc-800 pl-4 pr-2.5 py-1.5 flex items-center justify-between gap-1.5 bg-zinc-900/35"
+        className="group/lane sticky left-0 z-[25] shrink-0 border-r border-zinc-800 pl-4 pr-2.5 py-1.5 flex items-center justify-between gap-1.5 bg-zinc-900"
       >
         <div
           className={`flex items-center gap-2 min-w-0 flex-1 transition-opacity ${

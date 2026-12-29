@@ -1,10 +1,19 @@
 export const DEFAULT_BPM = 110;
 export const MIN_BPM = 60;
 export const MAX_BPM = 180;
-export const ALLOWED_LOOP_BARS = [2, 4, 8] as const;
+export const ALLOWED_LOOP_BARS = [2, 4, 8, 16, 32] as const;
 export type LoopBars = (typeof ALLOWED_LOOP_BARS)[number];
 export const DEFAULT_LOOP_BARS: LoopBars = 4;
 export const BEATS_PER_BAR = 4;
+
+export type SessionMode = "syncloop" | "freejam";
+export const DEFAULT_SESSION_MODE: SessionMode = "syncloop";
+/** Safety ceiling for linear FreeJam sessions (5 minutes) to keep browser RAM/OPFS bounded. */
+export const MAX_FREEJAM_SECONDS = 300;
+/** Bar length of each gap-free streaming chunk published during FreeJam recording. */
+export const FREEJAM_CHUNK_BARS = 4;
+/** Upper bar ceiling across all supported tempos (180 BPM × 5 min = 225 bars). */
+export const MAX_FREEJAM_BARS_CEILING = 240;
 
 export const CONTRIBUTOR_COLORS = [
   "#38bdf8", // sky
@@ -20,7 +29,8 @@ export const CONTRIBUTOR_COLORS = [
 export interface SessionMeta {
   id: string;
   bpm: number;          // 60 - 180, default 110
-  loopBars: number;     // 2, 4, or 8, default 4 (4/4 time)
+  loopBars: number;     // 2, 4, 8, 16, or 32, default 4 (4/4 time)
+  mode?: SessionMode;   // "syncloop" (default) or "freejam" (linear up to 5 min)
 }
 
 export interface ContributorTrack {

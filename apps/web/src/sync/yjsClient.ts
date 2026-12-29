@@ -18,6 +18,7 @@ import {
 import {
   DEFAULT_BPM,
   DEFAULT_LOOP_BARS,
+  parseSessionMode,
   type Clip,
   type ContributorTrack,
   type SessionMeta,
@@ -178,11 +179,13 @@ export class JamSyncYjsClient {
   getMeta(): SessionMeta {
     const bpmVal = this.metaMap.get("bpm");
     const loopBarsVal = this.metaMap.get("loopBars");
+    const modeVal = this.metaMap.get("mode");
     return {
       id: this.roomId,
       bpm: typeof bpmVal === "number" ? bpmVal : DEFAULT_BPM,
       loopBars:
         typeof loopBarsVal === "number" ? loopBarsVal : DEFAULT_LOOP_BARS,
+      mode: parseSessionMode(modeVal),
     };
   }
 

@@ -2,11 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BEATS_PER_BAR,
   CONTRIBUTOR_COLORS,
+  MAX_FREEJAM_SECONDS,
   beatsToSeconds,
+  computeFreeJamTimelineBars,
+  formatElapsedClock,
   loopDurationSeconds,
+  parseSessionMode,
   secondsToBeats,
   totalLoopBeats,
   type Clip,
+  type SessionMode,
   type UserAwareness,
 } from "@jamsync/shared";
 import { AlertCircle, X } from "lucide-react";
@@ -82,6 +87,7 @@ export default function App() {
     awarenessUsers,
     setBpm,
     setLoopBars,
+    setSessionMode,
     toggleTrackExpanded,
     addSubtrack,
     renameSubtrack,
@@ -137,6 +143,7 @@ export default function App() {
   const statusMessage = useLocalStore((s) => s.statusMessage);
   const setStatusMessage = useLocalStore((s) => s.setStatusMessage);
 
+  const [freeJamPlayheadBar, setFreeJamPlayheadBar] = useState(0);
   const recordTimerRef = useRef<number | null>(null);
   const recordingSessionSeqRef = useRef(0);
   const activeRecordingSessionRef = useRef<number | null>(null);
@@ -214,6 +221,9 @@ export default function App() {
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [joined]);
 
+  const sessionMode = parseSessionMode(meta.mode);
+  const isFreeJam = sessionMode === "freejam";
+
   // Wire pendingNextLoop notifications from AudioEngine -> Zustand
   useEffect(() => {
     audioEngine.setPendingChangeListener((clipId, pending) => {
@@ -221,6 +231,68 @@ export default function App() {
     });
     return () => audioEngine.setPendingChangeListener(null);
   }, [setPendingNextLoop]);
+
+  // Wire FreeJam 5-minute ceiling auto-pause notification (finalize active
+  // continuous recording too so BPM-induced cap reductions never leave mic capture open).
+  useEffect(() => {
+    audioEngine.setOnMaxDurationReached(() => {
+      if (continuousRecorder.phase !== "idle") {
+        void continuousRecorder.stop();
+      }
+      setIsPlaying(false);
+      setStatusMessage(
+        `FreeJam reached the ${formatElapsedClock(MAX_FREEJAM_SECONDS)} limit — press Stop to rewind or Export Audio to save your session.`
+      );
+    });
+    return () => audioEngine.setOnMaxDurationReached(null);
+  }, [setIsPlaying, setStatusMessage]);
+
+  // If a remote peer switches session mode while a Count-in recording is in
+  // progress, cancel/finalize it cleanly so timers and mic leases never strand.
+  const prevSessionModeRef = useRef<SessionMode>(sessionMode);
+  useEffect(() => {
+    const prev = prevSessionModeRef.current;
+    prevSessionModeRef.current = sessionMode;
+    if (prev === sessionMode) return;
+    if (
+      activeRecordingSessionRef.current !== null ||
+      activeRecordingTypeRef.current !== null
+    ) {
+      activeRecordingSessionRef.current = null;
+      if (recordTimerRef.current !== null) {
+        window.clearTimeout(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      if (activeRecordingTypeRef.current === "midi") {
+        synthManager.stopCapture(meta.loopBars);
+      } else {
+        audioRecorder.cancel();
+      }
+      activeRecordingTypeRef.current = null;
+      setCountInBeat(null);
+      setIsRecording(false);
+      setStatusMessage(
+        `Room switched to ${sessionMode === "freejam" ? "FreeJam" : "SyncLoop"} mode — stopped count-in recording.`
+      );
+    } else if (continuousRecorder.phase !== "idle") {
+      setStatusMessage(
+        `Room switched to ${sessionMode === "freejam" ? "FreeJam" : "SyncLoop"} mode — finalized your current take.`
+      );
+    }
+  }, [meta.loopBars, sessionMode, setCountInBeat, setIsRecording, setStatusMessage]);
+
+  // Expand FreeJam timeline cleanly ahead of the live playhead (updates only on bar crossings).
+  useEffect(() => {
+    if (!isFreeJam) {
+      setFreeJamPlayheadBar(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const bar = Math.floor(audioEngine.getCurrentBeat() / BEATS_PER_BAR);
+      setFreeJamPlayheadBar((prev) => (prev === bar ? prev : bar));
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isFreeJam]);
 
   // Auto-arm user's first subtrack once synced into the room
   useEffect(() => {
@@ -368,6 +440,24 @@ export default function App() {
       setJoined(true);
     },
     [setShowSynthKeyboard]
+  );
+
+  const handleChangeSessionMode = useCallback(
+    (nextMode: SessionMode) => {
+      const s = useLocalStore.getState();
+      const busy =
+        s.recordStarting ||
+        s.isRecording ||
+        s.armedStartBeat !== null ||
+        s.countInBeat !== null;
+      if (busy) {
+        setStatusMessage("Stop recording before switching JamSync mode.");
+        return;
+      }
+      setStatusMessage(null);
+      setSessionMode(nextMode);
+    },
+    [setSessionMode, setStatusMessage]
   );
 
   const handleTogglePlay = useCallback(async () => {
@@ -736,6 +826,18 @@ export default function App() {
             subtrackId,
             take.kind === "midi" ? "Synth" : "Audio"
           );
+          const startBar = Math.floor(take.startBeat / BEATS_PER_BAR) + 1;
+          const endBar = Math.max(
+            startBar,
+            Math.ceil((take.startBeat + take.durationBeats) / BEATS_PER_BAR)
+          );
+          const barRangeLabel =
+            startBar === endBar
+              ? `Bar ${startBar}`
+              : `Bars ${startBar}–${endBar}`;
+          const labelBase = take.isFreeJamChunk
+            ? `${subName} · ${barRangeLabel}`
+            : `${subName} · Take ${n}`;
           let clip: Clip;
           let upload: Blob | null = null;
           let takeClipped = false;
@@ -744,7 +846,7 @@ export default function App() {
               id: clipId,
               subtrackId,
               ownerId: userId,
-              name: `${subName} · Take ${n} (${take.midiNotes.length} notes)`,
+              name: `${labelBase} (${take.midiNotes.length} notes)`,
               startBeat: take.startBeat,
               durationBeats: take.durationBeats,
               type: "midi",
@@ -770,7 +872,7 @@ export default function App() {
               id: clipId,
               subtrackId,
               ownerId: userId,
-              name: `${subName} · Take ${n}`,
+              name: labelBase,
               startBeat: take.startBeat,
               durationBeats: take.durationBeats,
               type: "audio",
@@ -779,9 +881,13 @@ export default function App() {
             };
           }
           if (signal.aborted) return; // unmounted / room changed meanwhile
-          // Newest pass is active; earlier passes of this recording are muted.
-          if (addClip(clip, takeIds)) {
-            takeIds.push(clipId);
+          // In FreeJam mode, each sequential chunk stays unmuted so collaborators
+          // hear the continuous jam; in SyncLoop mode, earlier loop passes mute.
+          const mutePrevIds = take.isFreeJamChunk ? [] : takeIds;
+          if (addClip(clip, mutePrevIds)) {
+            if (!take.isFreeJamChunk) {
+              takeIds.push(clipId);
+            }
             if (upload) shareViaServer(clipId, upload);
             if (takeClipped) {
               setStatusMessage(
@@ -819,6 +925,12 @@ export default function App() {
           setRecordStarting(false);
           setArmedStartBeat(null);
           setIsRecording(false);
+        },
+        onMaxDurationReached: () => {
+          setIsPlaying(false);
+          setStatusMessage(
+            `FreeJam recording reached the ${formatElapsedClock(MAX_FREEJAM_SECONDS)} cap and finalized cleanly.`
+          );
         },
         onError: setStatusMessage,
       });
@@ -861,7 +973,7 @@ export default function App() {
 
     setStatusMessage(null);
 
-    if (recordMode === "continuous") {
+    if (isFreeJam || recordMode === "continuous") {
       await handleContinuousRecord(armedSub.id, armedSub.type);
       return;
     }
@@ -989,6 +1101,7 @@ export default function App() {
     finishAudioRecording,
     finishMidiRecording,
     handleContinuousRecord,
+    isFreeJam,
     isRecording,
     meta.bpm,
     meta.loopBars,
@@ -1038,6 +1151,15 @@ export default function App() {
     return { remoteAwarenessByUserId: byUser, remoteDragsByClipId: byClip };
   }, [awarenessUsers, userId]);
 
+  const displayedBars = useMemo(() => {
+    if (!isFreeJam) return meta.loopBars;
+    return computeFreeJamTimelineBars(
+      meta.bpm,
+      clips,
+      freeJamPlayheadBar * BEATS_PER_BAR
+    );
+  }, [clips, freeJamPlayheadBar, isFreeJam, meta.bpm, meta.loopBars]);
+
   const armedSubtrack = subtracks.find(
     (s) => s.id === armedSubtrackId && s.parentId === userId
   );
@@ -1059,11 +1181,13 @@ export default function App() {
         roomKey={activeRoomKey}
         bpm={meta.bpm}
         loopBars={meta.loopBars}
+        sessionMode={sessionMode}
         syncStatus={syncStatus}
         shortcutsEnabled={joined}
         partnerClipIds={partnerClipIds}
         onChangeBpm={setBpm}
         onChangeLoopBars={setLoopBars}
+        onChangeSessionMode={handleChangeSessionMode}
         onTogglePlay={handleTogglePlay}
         onStop={handleStop}
         onToggleRecord={handleToggleRecord}
@@ -1118,7 +1242,7 @@ export default function App() {
         </div>
       )}
 
-      <TimelineGrid loopBars={meta.loopBars}>
+      <TimelineGrid loopBars={displayedBars} sessionMode={sessionMode}>
         {tracks.map((track) => {
           const remoteState = remoteAwarenessByUserId[track.id];
           return (
@@ -1127,7 +1251,7 @@ export default function App() {
               track={track}
               subtracks={subtracks.filter((s) => s.parentId === track.id)}
               clipsBySubtrack={clipsBySubtrack}
-              loopBars={meta.loopBars}
+              loopBars={displayedBars}
               isOwner={track.id === userId}
               isRecordingRemote={Boolean(remoteState?.isRecording)}
               remoteArmedSubtrackId={remoteState?.armedSubtrackId ?? null}
