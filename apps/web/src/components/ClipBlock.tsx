@@ -23,7 +23,9 @@ import {
   computeResizedClipBounds,
   expandMidiClipNotes,
   formatBarBeat,
+  getClipFirstCycleBeats,
   getClipLoopCycleBeats,
+  getClipLoopStartBeats,
   getClipSourceDurationBeats,
   getClipSourceOffsetBeats,
   isClipMutedByPartnerMode,
@@ -150,12 +152,14 @@ function WaveformCanvas({
   peaks,
   color,
   sourceOffsetBeats,
+  sourceLoopStartBeats,
   sourceDurationBeats,
   displayDurationBeats,
 }: {
   peaks: number[];
   color: string;
   sourceOffsetBeats: number;
+  sourceLoopStartBeats: number;
   sourceDurationBeats: number;
   displayDurationBeats: number;
 }) {
@@ -204,7 +208,9 @@ function WaveformCanvas({
 
       const safeSourceDur = Math.max(0.25, sourceDurationBeats);
       const safeOffset = Math.max(0, Math.min(safeSourceDur - 0.25, sourceOffsetBeats));
-      const cycleBeats = Math.max(0.25, safeSourceDur - safeOffset);
+      const safeLoopStart = Math.max(0, Math.min(safeSourceDur - 0.25, sourceLoopStartBeats));
+      const firstCycleBeats = Math.max(0.25, safeSourceDur - safeOffset);
+      const repeatCycleBeats = Math.max(0.25, safeSourceDur - safeLoopStart);
       const safeDisplayDur = Math.max(0.25, displayDurationBeats);
 
       // Scale bar resolution proportionally with rendered width so trimmed & looped waveforms stay crisp.
@@ -217,8 +223,10 @@ function WaveformCanvas({
 
       for (let i = 0; i < barCount; i++) {
         const beatInClip = ((i + 0.5) / barCount) * safeDisplayDur;
-        const beatInCycle = beatInClip % cycleBeats;
-        const sourceBeat = safeOffset + beatInCycle;
+        const sourceBeat =
+          beatInClip < firstCycleBeats
+            ? safeOffset + beatInClip
+            : safeLoopStart + ((beatInClip - firstCycleBeats) % repeatCycleBeats);
         const peakIdx = Math.min(
           peaks.length - 1,
           Math.max(0, Math.floor((sourceBeat / safeSourceDur) * peaks.length))
@@ -229,17 +237,17 @@ function WaveformCanvas({
         ctx.fillRect(x, midY - barHalfHeight, barWidth, barHalfHeight * 2);
       }
 
-      // Draw subtle dashed loop-seam dividers when stretched beyond one source cycle.
-      if (safeDisplayDur > cycleBeats + 1e-3) {
+      // Draw subtle dashed loop-seam dividers when stretched beyond the first pass.
+      if (safeDisplayDur > firstCycleBeats + 1e-3) {
         ctx.globalAlpha = 0.7;
         ctx.strokeStyle = "#f4f4f5";
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 3]);
         let seamCount = 0;
         for (
-          let seamBeat = cycleBeats;
+          let seamBeat = firstCycleBeats;
           seamBeat < safeDisplayDur - 1e-3 && seamCount < 256;
-          seamBeat += cycleBeats, seamCount += 1
+          seamBeat += repeatCycleBeats, seamCount += 1
         ) {
           const seamX = Math.round((seamBeat / safeDisplayDur) * width) + 0.5;
           ctx.beginPath();
@@ -257,7 +265,14 @@ function WaveformCanvas({
     const observer = new ResizeObserver(draw);
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [peaks, color, sourceOffsetBeats, sourceDurationBeats, displayDurationBeats]);
+  }, [
+    peaks,
+    color,
+    sourceOffsetBeats,
+    sourceLoopStartBeats,
+    sourceDurationBeats,
+    displayDurationBeats,
+  ]);
 
   return <canvas ref={canvasRef} className="w-full h-full block" />;
 }
@@ -512,15 +527,48 @@ export function ClipBlock({
     Math.max(1.5, (displayDurationBeats / totalBeats) * 100)
   );
 
-  const cycleBeats = getClipLoopCycleBeats({
+  const displaySourceLoopStartBeats =
+    Math.abs(displaySourceOffsetBeats - committedSourceOffsetBeats) > 1e-4
+      ? displaySourceOffsetBeats
+      : getClipLoopStartBeats(clip);
+
+  const firstCycleBeats = getClipFirstCycleBeats({
     durationBeats: displayDurationBeats,
     sourceOffsetBeats: displaySourceOffsetBeats,
     sourceDurationBeats,
   });
-  const isSelfLooped = displayDurationBeats > cycleBeats + 1e-3;
+  const cycleBeats = getClipLoopCycleBeats({
+    durationBeats: displayDurationBeats,
+    sourceOffsetBeats: displaySourceOffsetBeats,
+    sourceLoopStartBeats: displaySourceLoopStartBeats,
+    sourceDurationBeats,
+  });
+  const isSelfLooped = displayDurationBeats > firstCycleBeats + 1e-3;
   const repeatLabel = isSelfLooped
     ? formatRepeatFactor(displayDurationBeats, cycleBeats)
     : null;
+
+  const [livePlayheadSplitBeat, setLivePlayheadSplitBeat] = useState<
+    number | null
+  >(null);
+
+  useEffect(() => {
+    if (!menuOpen || !isOwner || clip.muted || !onSplitClip) {
+      setLivePlayheadSplitBeat(null);
+      return;
+    }
+    const refresh = () => {
+      const next = computeClipSplitBeat(
+        clip,
+        audioEngine.getCurrentBeat(),
+        snapBeats
+      );
+      setLivePlayheadSplitBeat((prev) => (prev === next ? prev : next));
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 100);
+    return () => window.clearInterval(timer);
+  }, [clip, isOwner, menuOpen, onSplitClip, snapBeats]);
 
   const handleResetLength = () => {
     if (!onCommitResize) return;
@@ -1045,6 +1093,7 @@ export function ClipBlock({
                 peaks={clip.peaks ?? []}
                 color={color}
                 sourceOffsetBeats={displaySourceOffsetBeats}
+                sourceLoopStartBeats={displaySourceLoopStartBeats}
                 sourceDurationBeats={sourceDurationBeats}
                 displayDurationBeats={displayDurationBeats}
               />
@@ -1059,15 +1108,16 @@ export function ClipBlock({
                     startBeat: displayStartBeat,
                     durationBeats: displayDurationBeats,
                     sourceOffsetBeats: displaySourceOffsetBeats,
+                    sourceLoopStartBeats: displaySourceLoopStartBeats,
                     sourceDurationBeats,
                     midiNotes: clip.midiNotes,
                   },
                   loopBars
                 );
                 const seamPcts: number[] = [];
-                if (displayDurationBeats > cycleBeats + 1e-3) {
+                if (displayDurationBeats > firstCycleBeats + 1e-3) {
                   for (
-                    let seam = cycleBeats;
+                    let seam = firstCycleBeats;
                     seam < displayDurationBeats - 1e-3 && seamPcts.length < 256;
                     seam += cycleBeats
                   ) {
@@ -1170,7 +1220,7 @@ export function ClipBlock({
         {hasActionsMenu && (() => {
           const playheadSplitBeat =
             menuOpen && isOwner && !clip.muted && onSplitClip
-              ? computeClipSplitBeat(clip, audioEngine.getCurrentBeat(), snapBeats)
+              ? livePlayheadSplitBeat
               : null;
           const halfSplitBeat =
             isOwner && !clip.muted && onSplitClip
@@ -1199,7 +1249,22 @@ export function ClipBlock({
               }
               onSplitAtPlayhead={
                 playheadSplitBeat !== null && onSplitClip
-                  ? () => onSplitClip(clip.id, playheadSplitBeat)
+                  ? () => {
+                      const currentSplitBeat = computeClipSplitBeat(
+                        clip,
+                        audioEngine.getCurrentBeat(),
+                        snapBeats
+                      );
+                      if (currentSplitBeat === null) {
+                        useLocalStore
+                          .getState()
+                          .setStatusMessage(
+                            "Playhead is no longer inside this clip to split."
+                          );
+                        return;
+                      }
+                      onSplitClip(clip.id, currentSplitBeat);
+                    }
                   : undefined
               }
               splitHalfLabel={

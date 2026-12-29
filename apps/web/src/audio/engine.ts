@@ -17,6 +17,7 @@ import {
   expandAudioClipSegments,
   expandMidiClipNotes,
   findSpanningAudioSegment,
+  getClipLoopStartBeats,
   getClipSourceDurationBeats,
   getClipSourceOffsetBeats,
   isClipMutedByPartnerMode,
@@ -101,6 +102,7 @@ function clipSignature(
   // between it and a local blob: URL, is not a change to the clip.
   const audioKey = clip.audioHash ?? clip.audioUrl ?? "";
   const sourceOffset = getClipSourceOffsetBeats(clip).toFixed(4);
+  const sourceLoopStart = getClipLoopStartBeats(clip).toFixed(4);
   const sourceDuration = getClipSourceDurationBeats(clip).toFixed(4);
   // Key by the clip's clamped playable end rather than raw effectiveBars so
   // BPM changes in FreeJam never invalidate or cut off unaffected clips.
@@ -108,7 +110,7 @@ function clipSignature(
     clip.startBeat + clip.durationBeats,
     totalLoopBeats(effectiveBars)
   ).toFixed(4);
-  return `${sessionMode}|${clampedEnd}|${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${sourceOffset}|${sourceDuration}|${audioKey}|${midiKey}`;
+  return `${sessionMode}|${clampedEnd}|${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${sourceOffset}|${sourceLoopStart}|${sourceDuration}|${audioKey}|${midiKey}`;
 }
 
 const METRONOME_GAIN = 0.45;
@@ -1057,15 +1059,31 @@ class AudioEngine {
       if (incomingMap.has(clipId)) this.cancelDeferredMute(clipId);
     }
 
+    const playing = this.isPlaying();
+    const currentBeat = this.getCurrentBeat();
+    const effectiveBars = this.getMaxTimelineBars();
+    const isFreeJam = this.sessionMode === "freejam";
+    const clipsOverlap = (a: Clip, b: Clip) =>
+      a.ownerId === b.ownerId &&
+      a.subtrackId === b.subtrackId &&
+      a.startBeat < b.startBeat + b.durationBeats - 1e-4 &&
+      b.startBeat < a.startBeat + a.durationBeats - 1e-4;
+
     // 1. Dispose removed clips (and cancel any pending swaps for them).
-    // Clips that were only muted are disposed after step 2 so the mute and
-    // the replacement take take effect at the same playback boundary.
-    const newlyMuted: string[] = [];
+    // Clips that were muted OR replaced by overlapping split/merge clips on the
+    // same lane during playback are coordinated with step 2 so outgoing playback
+    // is never cut off mid-pass or doubled.
+    const outgoingCoordinated: string[] = [];
     for (const clipId of Array.from(this.scheduledClips.keys())) {
       if (!incomingMap.has(clipId)) {
         this.cancelPendingSwap(clipId);
-        if (mutedIds.has(clipId)) {
-          newlyMuted.push(clipId);
+        const old = this.scheduledClips.get(clipId)?.clip;
+        const hasOverlappingReplacement =
+          playing &&
+          Boolean(old) &&
+          clips.some((c) => clipsOverlap(old!, c));
+        if (mutedIds.has(clipId) || hasOverlappingReplacement) {
+          outgoingCoordinated.push(clipId);
         } else {
           this.cancelDeferredMute(clipId);
           this.disposeScheduledClip(clipId);
@@ -1089,10 +1107,147 @@ class AudioEngine {
       }
     }
 
-    const playing = this.isPlaying();
-    const currentBeat = this.getCurrentBeat();
-    const effectiveBars = this.getMaxTimelineBars();
-    const isFreeJam = this.sessionMode === "freejam";
+    // Pre-compute coordinated boundary-safe replacement groups when playing.
+    // In SyncLoop, any split/merge replacement touching an actively playing or
+    // deferred outgoing clip defers ALL incoming replacements in that group to
+    // the exact same loopStart boundary (preventing both mid-pass cutoffs on
+    // merge and double-playback after a split cut).
+    const syncLoopDeferredClipIds = new Set<string>();
+    const syncLoopDeferredOutgoingIds = new Set<string>();
+    const syncLoopWaitingOutgoingIds = new Set<string>();
+
+    if (playing && !isFreeJam) {
+      const deferredRanges: Clip[] = [];
+      for (const clip of clips) {
+        const sig = clipSignature(clip, effectiveBars, this.sessionMode);
+        const existing = this.scheduledClips.get(clip.id);
+        const pending = this.pendingSwaps.get(clip.id);
+        const unchanged =
+          (existing && existing.signature === sig && !pending) ||
+          (pending &&
+            clipSignature(pending.clip, effectiveBars, this.sessionMode) === sig);
+        if (unchanged) {
+          if (pending && existing) {
+            deferredRanges.push(existing.clip);
+          }
+          continue;
+        }
+        const aheadOfPlayhead = clip.startBeat > currentBeat + 0.08;
+        const existingActivelyPlaying =
+          Boolean(existing) &&
+          existing!.startBeat <= currentBeat + 0.02 &&
+          currentBeat < existing!.startBeat + existing!.clip.durationBeats;
+        if (!(aheadOfPlayhead && !existingActivelyPlaying)) {
+          syncLoopDeferredClipIds.add(clip.id);
+          if (existing) {
+            deferredRanges.push(existing.clip);
+          }
+        }
+      }
+
+      // Fixed-point expansion across overlapping outgoing <-> incoming clips so
+      // splits and merges act as a single coordinated loop-boundary swap.
+      let changed = true;
+      for (let pass = 0; changed && pass < 4; pass++) {
+        changed = false;
+        for (const outId of outgoingCoordinated) {
+          const old = this.scheduledClips.get(outId)?.clip;
+          if (!old) continue;
+          const replacements = clips.filter((c) => clipsOverlap(old, c));
+          if (replacements.some((c) => !this.ensureLoaded(c))) {
+            if (!syncLoopWaitingOutgoingIds.has(outId)) {
+              syncLoopWaitingOutgoingIds.add(outId);
+              deferredRanges.push(old);
+              changed = true;
+            }
+            continue;
+          }
+          const oldActivelyPlaying =
+            old.startBeat <= currentBeat + 0.02 &&
+            currentBeat < old.startBeat + old.durationBeats;
+          const shouldDeferOutgoing =
+            oldActivelyPlaying ||
+            this.deferredMutes.has(outId) ||
+            replacements.some(
+              (c) =>
+                syncLoopDeferredClipIds.has(c.id) ||
+                this.pendingSwaps.has(c.id) ||
+                deferredRanges.some((r) => clipsOverlap(r, c))
+            );
+          if (shouldDeferOutgoing && !syncLoopDeferredOutgoingIds.has(outId)) {
+            syncLoopDeferredOutgoingIds.add(outId);
+            deferredRanges.push(old);
+            changed = true;
+          }
+        }
+        for (const clip of clips) {
+          if (syncLoopDeferredClipIds.has(clip.id)) continue;
+          const sig = clipSignature(clip, effectiveBars, this.sessionMode);
+          const existing = this.scheduledClips.get(clip.id);
+          if (existing && existing.signature === sig && !this.pendingSwaps.has(clip.id)) {
+            continue;
+          }
+          if (deferredRanges.some((r) => clipsOverlap(r, clip))) {
+            syncLoopDeferredClipIds.add(clip.id);
+            if (existing) deferredRanges.push(existing.clip);
+            changed = true;
+          }
+        }
+      }
+    }
+
+    // In FreeJam while playing, retire any sounding outgoing/replaced clip at its
+    // natural end and record the covered beat per lane so newly inserted split
+    // halves or merged clips never double-play over the still-sounding audio.
+    const freeJamCoveredEndByLane = new Map<string, number>();
+    const laneKeyOf = (c: Pick<Clip, "ownerId" | "subtrackId">) =>
+      `${c.ownerId}:${c.subtrackId}`;
+
+    if (playing && isFreeJam) {
+      for (const outId of outgoingCoordinated) {
+        const entry = this.scheduledClips.get(outId);
+        if (!entry) continue;
+        const old = entry.clip;
+        const replacements = clips.filter((c) => clipsOverlap(old, c));
+        if (replacements.some((c) => !this.ensureLoaded(c))) {
+          // Wait for replacement audio to finish decoding before retiring outgoing.
+          continue;
+        }
+        const oldEnd = old.startBeat + old.durationBeats;
+        const oldActivelyPlaying =
+          old.startBeat <= currentBeat + 0.02 && currentBeat < oldEnd;
+        if (oldActivelyPlaying) {
+          const remainSec = Math.max(0, beatsToSeconds(oldEnd - currentBeat, this.bpm));
+          this.retireScheduledClipAt(outId, Tone.now() + remainSec);
+          const lk = laneKeyOf(old);
+          freeJamCoveredEndByLane.set(
+            lk,
+            Math.max(freeJamCoveredEndByLane.get(lk) ?? 0, oldEnd)
+          );
+        } else {
+          this.cancelDeferredMute(outId);
+          this.disposeScheduledClip(outId);
+        }
+      }
+      // First pass over modified-in-place sounding clips (e.g. left half of split)
+      // so newly added right halves in step 2 see the lane's coveredEnd immediately.
+      for (const clip of clips) {
+        const sig = clipSignature(clip, effectiveBars, this.sessionMode);
+        const existing = this.scheduledClips.get(clip.id);
+        if (!existing || existing.signature === sig) continue;
+        if (!this.ensureLoaded(clip)) continue;
+        const existingEndBeat = existing.startBeat + existing.clip.durationBeats;
+        const existingActivelyPlaying =
+          existing.startBeat <= currentBeat + 0.02 && currentBeat < existingEndBeat;
+        if (existingActivelyPlaying) {
+          const lk = laneKeyOf(existing.clip);
+          freeJamCoveredEndByLane.set(
+            lk,
+            Math.max(freeJamCoveredEndByLane.get(lk) ?? 0, existingEndBeat)
+          );
+        }
+      }
+    }
 
     // 2. Schedule new or changed clips with boundary safety
     for (const clip of clips) {
@@ -1139,63 +1294,79 @@ class AudioEngine {
 
       if (isFreeJam) {
         this.cancelPendingSwap(clip.id);
+        const laneCoveredEnd = playing
+          ? freeJamCoveredEndByLane.get(laneKeyOf(clip))
+          : undefined;
         if (playing && existing && existingActivelyPlaying) {
           // Preserve active audio/MIDI until its natural end while replacing future
           // triggers cleanly so edits never cut off sounding notes or double-trigger.
           const existingEndBeat = existing.startBeat + existing.clip.durationBeats;
+          const minBeat = Math.max(existingEndBeat, laneCoveredEnd ?? 0);
           const remainSec = Math.max(
             0,
             beatsToSeconds(existingEndBeat - currentBeat, this.bpm)
           );
           this.retireScheduledClipAt(clip.id, Tone.now() + remainSec);
-          this.scheduleClipNow(clip, { minStartBeat: existingEndBeat });
+          this.scheduleClipNow(clip, { minStartBeat: minBeat });
+        } else if (
+          playing &&
+          laneCoveredEnd !== undefined &&
+          clip.startBeat < laneCoveredEnd - 1e-4
+        ) {
+          // Outgoing sounding clip on this lane is finishing until `laneCoveredEnd`;
+          // defer this replacement/split-right clip's triggers until `laneCoveredEnd`.
+          this.disposeScheduledClip(clip.id);
+          this.scheduleClipNow(clip, { minStartBeat: laneCoveredEnd });
         } else {
           this.disposeScheduledClip(clip.id);
           this.scheduleClipNow(clip);
         }
 
-        if (isFreshRemoteLiveFreeJamChunk) {
+        if (isFreshRemoteLiveFreeJamChunk && laneCoveredEnd === undefined) {
           // A remote peer's FreeJam chunk arrived after its recorded beat window
           // already passed our live playhead: audition it bar-aligned without
           // altering its canonical timeline position.
           this.scheduleFreeJamLiveAudition(clip);
         }
-      } else if (!playing || (aheadOfPlayhead && !existingActivelyPlaying)) {
+      } else if (
+        !playing ||
+        (aheadOfPlayhead &&
+          !existingActivelyPlaying &&
+          !syncLoopDeferredClipIds.has(clip.id))
+      ) {
         // Safe to apply immediately on the current pass
         this.cancelPendingSwap(clip.id);
         this.disposeScheduledClip(clip.id);
         this.scheduleClipNow(clip);
       } else {
-        // Invariant 3: newStartBeat <= currentPlayheadBeat, or the clip's
-        // current schedule is actively playing under the playhead. Do NOT
-        // cut it off mid-clip or double-trigger; swap cleanly at loop wrap.
+        // Invariant 3: newStartBeat <= currentPlayheadBeat, the clip's current
+        // schedule is actively playing, or it belongs to a coordinated split/merge
+        // replacement group. Swap cleanly together at loop wrap.
         this.queueClipForNextLoop(clip);
       }
     }
 
-    for (const clipId of newlyMuted) {
-      const old = this.scheduledClips.get(clipId)?.clip;
-      if (!old) continue;
-      // The takes replacing this one: audible, same lane, overlapping it.
-      const next = clips.filter(
-        (c) =>
-          c.ownerId === old.ownerId &&
-          c.subtrackId === old.subtrackId &&
-          c.startBeat < old.startBeat + old.durationBeats &&
-          old.startBeat < c.startBeat + c.durationBeats
-      );
-      // Keep playing the outgoing take until its replacement can be heard.
-      if (next.some((c) => !this.ensureLoaded(c))) continue;
-      if (
-        !isFreeJam &&
-        playing &&
-        (this.deferredMutes.has(clipId) ||
-          next.some((c) => this.pendingSwaps.has(c.id)))
-      ) {
-        this.deferMute(clipId);
-      } else {
-        this.cancelDeferredMute(clipId);
-        this.disposeScheduledClip(clipId);
+    if (!isFreeJam) {
+      for (const clipId of outgoingCoordinated) {
+        if (syncLoopWaitingOutgoingIds.has(clipId)) {
+          // Keep playing the outgoing take until all replacements finish decoding.
+          continue;
+        }
+        const old = this.scheduledClips.get(clipId)?.clip;
+        if (!old) continue;
+        const next = clips.filter((c) => clipsOverlap(old, c));
+        if (next.some((c) => !this.ensureLoaded(c))) continue;
+        if (
+          playing &&
+          (syncLoopDeferredOutgoingIds.has(clipId) ||
+            this.deferredMutes.has(clipId) ||
+            next.some((c) => this.pendingSwaps.has(c.id)))
+        ) {
+          this.deferMute(clipId);
+        } else {
+          this.cancelDeferredMute(clipId);
+          this.disposeScheduledClip(clipId);
+        }
       }
     }
   }
@@ -1510,10 +1681,26 @@ class AudioEngine {
     const key = audioBufferKey(clip);
     const buffer = key ? this.buffers.get(key) : null;
     if (clip.type === "audio" && buffer) {
-      const segments = expandAudioClipSegments(clip, effectiveBars).filter(
-        (seg) =>
-          minStartBeat === undefined || seg.timelineStartBeat >= minStartBeat - 1e-4
-      );
+      const rawSegments = expandAudioClipSegments(clip, effectiveBars);
+      const segments =
+        minStartBeat === undefined
+          ? rawSegments
+          : rawSegments.flatMap((seg) => {
+              const segEnd = seg.timelineStartBeat + seg.durationBeats;
+              if (segEnd <= minStartBeat + 0.01) return [];
+              if (seg.timelineStartBeat >= minStartBeat - 1e-4) return [seg];
+              // Slice a segment spanning minStartBeat so FreeJam merges take over
+              // seamlessly right where the retired outgoing clip finishes.
+              const skipBeats = minStartBeat - seg.timelineStartBeat;
+              return [
+                {
+                  ...seg,
+                  timelineStartBeat: Number(minStartBeat.toFixed(4)),
+                  sourceStartBeat: Number((seg.sourceStartBeat + skipBeats).toFixed(4)),
+                  durationBeats: Number(Math.max(0.01, segEnd - minStartBeat).toFixed(4)),
+                },
+              ];
+            });
       if (segments.length === 0) {
         if (minStartBeat !== undefined) {
           // Keep entry registered with its new signature so syncClips does not

@@ -128,9 +128,17 @@ export interface Clip {
   durationBeats: number;
   /**
    * Non-destructive beat offset into the original recording/MIDI data where
-   * playback begins (non-zero when trimmed from the left edge). Defaults to 0.
+   * playback begins (non-zero when trimmed from the left edge or split mid-take).
+   * Defaults to 0.
    */
   sourceOffsetBeats?: number;
+  /**
+   * Optional beat origin within the original source where subsequent
+   * stretch-loop cycles wrap back to. Defaults to `sourceOffsetBeats` when
+   * omitted; preserved separately when a stretched clip is split mid-cycle so
+   * the right half finishes the current pass then repeats from the original origin.
+   */
+  sourceLoopStartBeats?: number;
   /**
    * Original recorded length in beats before user trimming or stretch-looping.
    * Restoring a trimmed clip reveals the full original take up to this length;

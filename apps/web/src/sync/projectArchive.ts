@@ -850,6 +850,17 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
             ).toFixed(4)
           )
         : undefined;
+    const rawSourceLoopStart =
+      typeof c.sourceLoopStartBeats === "number" &&
+      Number.isFinite(c.sourceLoopStartBeats) &&
+      c.sourceLoopStartBeats >= 0
+        ? Number(
+            Math.min(
+              Math.max(0, effectiveSourceDuration - 0.25),
+              c.sourceLoopStartBeats
+            ).toFixed(4)
+          )
+        : undefined;
 
     const clip: Clip = {
       id,
@@ -863,6 +874,10 @@ function parseAndSanitizeManifest(rawJson: string): ProjectManifest {
       durationBeats: Number(durationBeats.toFixed(4)),
       ...(rawSourceOffset !== undefined
         ? { sourceOffsetBeats: rawSourceOffset }
+        : {}),
+      ...(rawSourceLoopStart !== undefined &&
+      Math.abs(rawSourceLoopStart - (rawSourceOffset ?? 0)) > 1e-4
+        ? { sourceLoopStartBeats: rawSourceLoopStart }
         : {}),
       ...(rawSourceDuration !== undefined
         ? { sourceDurationBeats: rawSourceDuration }

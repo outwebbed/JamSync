@@ -647,11 +647,11 @@ export default function App() {
    * committed by hash, so a slow or failed upload never holds anything up.
    */
   const shareViaServer = useCallback(
-    (clipId: string, blob: Blob) => {
+    (clipId: string, blob: Blob, audioHash?: string) => {
       // Private `#key=` rooms stay strictly E2E P2P — never upload plaintext audio to an unauthenticated server.
       if (!HAS_SERVER || activeRoomKey.length > 0) return;
       uploadAudioBlob(clipId, blob).then(
-        (res) => setClipAudioUrl(clipId, res.url),
+        (res) => setClipAudioUrl(clipId, res.url, audioHash),
         () =>
           setStatusMessage(
             "Server upload failed — take is shared peer-to-peer only."
@@ -781,7 +781,7 @@ export default function App() {
           peaks,
         };
         if (addClip(newClip)) {
-          shareViaServer(clipId, take.blob);
+          shareViaServer(clipId, take.blob, audioHash);
           if (take.clipped) {
             setStatusMessage(
               "Input clipped during take — consider lowering mic or interface gain."
@@ -895,7 +895,7 @@ export default function App() {
             if (!take.isFreeJamChunk) {
               takeIds.push(clipId);
             }
-            if (upload) shareViaServer(clipId, upload);
+            if (upload) shareViaServer(clipId, upload, clip.audioHash);
             if (takeClipped) {
               setStatusMessage(
                 "Input clipped during take — consider lowering mic or interface gain."
@@ -1147,36 +1147,38 @@ export default function App() {
   );
 
   const handleSplitAtPlayhead = useCallback(() => {
-    const playheadBeat = audioEngine.getCurrentBeat();
-    const snap = useLocalStore.getState().snapBeats;
-    const ownedActive = clipsRef.current.filter(
-      (c) => c.ownerId === userId && !c.muted
+    const armedSub = subtracks.find(
+      (s) => s.id === armedSubtrackId && s.parentId === userId
     );
-    const preferred =
-      ownedActive.find(
-        (c) =>
-          c.subtrackId === armedSubtrackId &&
-          playheadBeat > c.startBeat + 0.125 &&
-          playheadBeat < c.startBeat + c.durationBeats - 0.125
-      ) ??
-      ownedActive.find(
-        (c) =>
-          playheadBeat > c.startBeat + 0.125 &&
-          playheadBeat < c.startBeat + c.durationBeats - 0.125
-      );
-    if (!preferred) {
+    if (!armedSub) {
       setStatusMessage(
-        "Move the playhead inside one of your clips to split with Shift+S."
+        "Arm one of your subtracks and move the playhead inside a clip to split with Shift+S."
       );
       return;
     }
-    const splitBeat = computeClipSplitBeat(preferred, playheadBeat, snap);
+    const playheadBeat = audioEngine.getCurrentBeat();
+    const snap = useLocalStore.getState().snapBeats;
+    const target = clipsRef.current.find(
+      (c) =>
+        c.ownerId === userId &&
+        !c.muted &&
+        c.subtrackId === armedSub.id &&
+        playheadBeat > c.startBeat + 0.125 &&
+        playheadBeat < c.startBeat + c.durationBeats - 0.125
+    );
+    if (!target) {
+      setStatusMessage(
+        `No clip on armed subtrack "${armedSub.name}" under the playhead to split with Shift+S.`
+      );
+      return;
+    }
+    const splitBeat = computeClipSplitBeat(target, playheadBeat, snap);
     if (splitBeat === null) {
       setStatusMessage("Clip is too short to split at the playhead.");
       return;
     }
-    handleSplitClip(preferred.id, splitBeat);
-  }, [armedSubtrackId, handleSplitClip, setStatusMessage, userId]);
+    handleSplitClip(target.id, splitBeat);
+  }, [armedSubtrackId, handleSplitClip, setStatusMessage, subtracks, userId]);
 
   const handleMergeClips = useCallback(
     async (clipIds: string[]) => {
@@ -1246,13 +1248,15 @@ export default function App() {
       }
 
       // Audio merge: sample-accurate stitch into a single WAV clip in OPFS
+      const renderBpm = meta.bpm;
+      const expectedClips = sorted.map((c) => ({ ...c }));
       setIsMergingClips(true);
       beginPendingSave(subtrackId);
       let releasePin: (() => void) | null = null;
       try {
         const stitched = await stitchAudioClipsToWav(
-          sorted,
-          meta.bpm,
+          expectedClips,
+          renderBpm,
           activeRoomKey.length > 0
         );
         const saved = await clipAudio.addLocalPinned(stitched.blob);
@@ -1274,12 +1278,17 @@ export default function App() {
         if (
           replaceClipsOnSubtrack(
             subtrackId,
-            sorted.map((c) => c.id),
-            [mergedClip]
+            expectedClips.map((c) => c.id),
+            [mergedClip],
+            { expectedClips, expectedBpm: renderBpm }
           )
         ) {
-          shareViaServer(mergedClipId, stitched.blob);
+          shareViaServer(mergedClipId, stitched.blob, saved.hash);
           setStatusMessage(null);
+        } else {
+          setStatusMessage(
+            "Merge cancelled because one of the selected clips or the session tempo changed while rendering."
+          );
         }
       } catch (err) {
         setStatusMessage(

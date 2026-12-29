@@ -331,10 +331,34 @@ export function getClipSourceOffsetBeats(
 }
 
 /**
- * Length in beats of one full cycle of the clip's source segment before it
- * begins self-looping when stretched beyond its original length.
+ * Beat origin within the clip's source where subsequent stretch-loop cycles
+ * wrap back to. Defaults to `sourceOffsetBeats` unless preserved separately
+ * (e.g. when splitting a stretched clip mid-cycle).
  */
-export function getClipLoopCycleBeats(
+export function getClipLoopStartBeats(
+  clip: Pick<
+    Clip,
+    | "durationBeats"
+    | "sourceOffsetBeats"
+    | "sourceLoopStartBeats"
+    | "sourceDurationBeats"
+  >
+): number {
+  const sourceDur = getClipSourceDurationBeats(clip);
+  if (
+    typeof clip.sourceLoopStartBeats === "number" &&
+    Number.isFinite(clip.sourceLoopStartBeats)
+  ) {
+    return Math.max(0, Math.min(Math.max(0, sourceDur - 0.25), clip.sourceLoopStartBeats));
+  }
+  return getClipSourceOffsetBeats(clip);
+}
+
+/**
+ * Length in beats of the initial pass from `sourceOffsetBeats` to the end of
+ * the source recording before the first stretch-loop wrap.
+ */
+export function getClipFirstCycleBeats(
   clip: Pick<Clip, "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats">
 ): number {
   const sourceDur = getClipSourceDurationBeats(clip);
@@ -342,21 +366,56 @@ export function getClipLoopCycleBeats(
   return Math.max(0.25, Number((sourceDur - offset).toFixed(4)));
 }
 
-/** True when a clip has been stretched past its source segment length and self-loops. */
+/**
+ * Length in beats of each repeat cycle of the clip's source segment when
+ * stretched beyond its first pass.
+ */
+export function getClipLoopCycleBeats(
+  clip: Pick<
+    Clip,
+    | "durationBeats"
+    | "sourceOffsetBeats"
+    | "sourceLoopStartBeats"
+    | "sourceDurationBeats"
+  >
+): number {
+  const sourceDur = getClipSourceDurationBeats(clip);
+  const loopStart = getClipLoopStartBeats(clip);
+  return Math.max(0.25, Number((sourceDur - loopStart).toFixed(4)));
+}
+
+/** True when a clip has been stretched past its initial pass and self-loops. */
 export function isClipSelfLooped(
-  clip: Pick<Clip, "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats">
+  clip: Pick<
+    Clip,
+    | "durationBeats"
+    | "sourceOffsetBeats"
+    | "sourceLoopStartBeats"
+    | "sourceDurationBeats"
+  >
 ): boolean {
-  const cycle = getClipLoopCycleBeats(clip);
-  return clip.durationBeats > cycle + 1e-3;
+  const firstCycle = getClipFirstCycleBeats(clip);
+  return clip.durationBeats > firstCycle + 1e-3;
 }
 
 /** True when a clip has been trimmed or stretched away from its original recording bounds. */
 export function isClipResized(
-  clip: Pick<Clip, "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats">
+  clip: Pick<
+    Clip,
+    | "durationBeats"
+    | "sourceOffsetBeats"
+    | "sourceLoopStartBeats"
+    | "sourceDurationBeats"
+  >
 ): boolean {
   const sourceDur = getClipSourceDurationBeats(clip);
   const offset = getClipSourceOffsetBeats(clip);
-  return offset > 1e-3 || Math.abs(clip.durationBeats - sourceDur) > 1e-3;
+  const loopStart = getClipLoopStartBeats(clip);
+  return (
+    offset > 1e-3 ||
+    loopStart > 1e-3 ||
+    Math.abs(clip.durationBeats - sourceDur) > 1e-3
+  );
 }
 
 export interface ComputeResizeInput {
@@ -476,14 +535,18 @@ export interface ExpandedAudioSegment {
 
 /**
  * Expand an audio clip into one or more playable timeline segments inside
- * `[0, loopLen)`. Trimmed clips start at `sourceOffsetBeats`; clips stretched
- * beyond `sourceDurationBeats - sourceOffsetBeats` automatically repeat from
- * `sourceOffsetBeats` on every cycle until the clip (or session loop) ends.
+ * `[0, loopLen)`. The first pass starts at `sourceOffsetBeats`; clips stretched
+ * beyond `sourceDurationBeats - sourceOffsetBeats` repeat from
+ * `sourceLoopStartBeats` (defaulting to `sourceOffsetBeats`) on subsequent cycles.
  */
 export function expandAudioClipSegments(
   clip: Pick<
     Clip,
-    "startBeat" | "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats"
+    | "startBeat"
+    | "durationBeats"
+    | "sourceOffsetBeats"
+    | "sourceLoopStartBeats"
+    | "sourceDurationBeats"
   >,
   loopBars: number
 ): ExpandedAudioSegment[] {
@@ -493,19 +556,23 @@ export function expandAudioClipSegments(
   const totalPlayable = playableEnd - clip.startBeat;
   if (totalPlayable <= 1e-4) return [];
 
-  const sourceStartBeat = getClipSourceOffsetBeats(clip);
-  const cycleBeats = getClipLoopCycleBeats(clip);
+  const initialSourceStart = getClipSourceOffsetBeats(clip);
+  const loopSourceStart = getClipLoopStartBeats(clip);
+  const firstCycleBeats = getClipFirstCycleBeats(clip);
+  const repeatCycleBeats = getClipLoopCycleBeats(clip);
   const segments: ExpandedAudioSegment[] = [];
   let pos = 0;
   let iteration = 0;
-  const maxIterations = Math.ceil(totalPlayable / cycleBeats) + 1;
+  const maxIterations = Math.ceil(totalPlayable / repeatCycleBeats) + 2;
 
   while (pos < totalPlayable - 1e-4 && iteration < maxIterations) {
-    const segDur = Math.min(cycleBeats, totalPlayable - pos);
+    const segSourceStart = iteration === 0 ? initialSourceStart : loopSourceStart;
+    const segCapacity = iteration === 0 ? firstCycleBeats : repeatCycleBeats;
+    const segDur = Math.min(segCapacity, totalPlayable - pos);
     if (segDur <= 1e-4) break;
     segments.push({
       timelineStartBeat: Number((clip.startBeat + pos).toFixed(4)),
-      sourceStartBeat: Number(sourceStartBeat.toFixed(4)),
+      sourceStartBeat: Number(segSourceStart.toFixed(4)),
       durationBeats: Number(segDur.toFixed(4)),
       iteration,
     });
@@ -532,7 +599,11 @@ export interface SpanningAudioSegment {
 export function findSpanningAudioSegment(
   clip: Pick<
     Clip,
-    "startBeat" | "durationBeats" | "sourceOffsetBeats" | "sourceDurationBeats"
+    | "startBeat"
+    | "durationBeats"
+    | "sourceOffsetBeats"
+    | "sourceLoopStartBeats"
+    | "sourceDurationBeats"
   >,
   targetBeat: number,
   loopBars: number
@@ -583,6 +654,7 @@ export function expandMidiClipNotes(
     | "startBeat"
     | "durationBeats"
     | "sourceOffsetBeats"
+    | "sourceLoopStartBeats"
     | "sourceDurationBeats"
     | "midiNotes"
   >,
@@ -597,28 +669,32 @@ export function expandMidiClipNotes(
   const totalPlayable = playableEnd - clip.startBeat;
   if (totalPlayable <= 1e-4) return [];
 
-  const offset = getClipSourceOffsetBeats(clip);
-  const cycle = getClipLoopCycleBeats(clip);
-  const sourceWindowEnd = offset + cycle;
+  const initialOffset = getClipSourceOffsetBeats(clip);
+  const loopStart = getClipLoopStartBeats(clip);
+  const firstCycle = getClipFirstCycleBeats(clip);
+  const repeatCycle = getClipLoopCycleBeats(clip);
   const events: ExpandedMidiEvent[] = [];
-  const maxIterations = Math.ceil(totalPlayable / cycle) + 1;
+  const maxIterations = Math.ceil(totalPlayable / repeatCycle) + 2;
 
   for (
     let iteration = 0, cycleStart = 0;
     cycleStart < totalPlayable - 1e-4 && iteration < maxIterations;
-    iteration += 1, cycleStart += cycle
+    iteration += 1
   ) {
-    const cyclePlayable = Math.min(cycle, totalPlayable - cycleStart);
+    const segOffset = iteration === 0 ? initialOffset : loopStart;
+    const segCapacity = iteration === 0 ? firstCycle : repeatCycle;
+    const sourceWindowEnd = segOffset + segCapacity;
+    const cyclePlayable = Math.min(segCapacity, totalPlayable - cycleStart);
     for (const n of notes) {
       const noteStart = n.timeBeat;
       const noteEnd = n.timeBeat + Math.max(0.01, n.durationBeats);
-      if (noteEnd <= offset + 1e-4 || noteStart >= sourceWindowEnd - 1e-4) {
+      if (noteEnd <= segOffset + 1e-4 || noteStart >= sourceWindowEnd - 1e-4) {
         continue;
       }
-      const clippedStart = Math.max(offset, noteStart);
+      const clippedStart = Math.max(segOffset, noteStart);
       const clippedEnd = Math.min(sourceWindowEnd, noteEnd);
       const clippedDur = Math.max(0.01, clippedEnd - clippedStart);
-      const inCycleBeat = Math.max(0, clippedStart - offset);
+      const inCycleBeat = Math.max(0, clippedStart - segOffset);
       if (inCycleBeat >= cyclePlayable - 1e-4) continue;
       const clipRelativeBeat = cycleStart + inCycleBeat;
       const timelineBeat = clip.startBeat + clipRelativeBeat;
@@ -643,6 +719,7 @@ export function expandMidiClipNotes(
         iteration,
       });
     }
+    cycleStart += segCapacity;
   }
 
   return events;
@@ -740,15 +817,24 @@ export function splitClipAtBeat(
 
   if (clip.type === "audio") {
     const sourceOffset = getClipSourceOffsetBeats(clip);
+    const loopStart = getClipLoopStartBeats(clip);
     const sourceDuration = getClipSourceDurationBeats(clip);
-    const cycle = getClipLoopCycleBeats(clip);
-    const posInCycle = leftDuration % cycle;
-    let rightSourceOffset = Number((sourceOffset + posInCycle).toFixed(4));
+    const firstCycle = getClipFirstCycleBeats(clip);
+    const repeatCycle = getClipLoopCycleBeats(clip);
+
+    let rightSourceOffset: number;
+    if (leftDuration < firstCycle - 1e-4) {
+      rightSourceOffset = Number((sourceOffset + leftDuration).toFixed(4));
+    } else {
+      const remAfterFirst = leftDuration - firstCycle;
+      const posInRepeat = remAfterFirst % repeatCycle;
+      rightSourceOffset = Number((loopStart + posInRepeat).toFixed(4));
+    }
     if (
       rightSourceOffset >= sourceDuration - MIN_SPLIT_PIECE_BEATS + 1e-4 ||
-      rightSourceOffset < sourceOffset - 1e-4
+      rightSourceOffset < loopStart - 1e-4
     ) {
-      rightSourceOffset = sourceOffset;
+      rightSourceOffset = loopStart;
     }
 
     const left: Clip = {
@@ -757,9 +843,15 @@ export function splitClipAtBeat(
       durationBeats: leftDuration,
       sourceDurationBeats: sourceDuration,
       ...(sourceOffset > 1e-4 ? { sourceOffsetBeats: sourceOffset } : {}),
+      ...(Math.abs(loopStart - sourceOffset) > 1e-4
+        ? { sourceLoopStartBeats: loopStart }
+        : {}),
     };
     if (sourceOffset <= 1e-4) {
       delete left.sourceOffsetBeats;
+    }
+    if (Math.abs(loopStart - sourceOffset) <= 1e-4) {
+      delete left.sourceLoopStartBeats;
     }
 
     const right: Clip = {
@@ -772,9 +864,15 @@ export function splitClipAtBeat(
       ...(rightSourceOffset > 1e-4
         ? { sourceOffsetBeats: rightSourceOffset }
         : {}),
+      ...(Math.abs(loopStart - rightSourceOffset) > 1e-4
+        ? { sourceLoopStartBeats: loopStart }
+        : {}),
     };
     if (rightSourceOffset <= 1e-4) {
       delete right.sourceOffsetBeats;
+    }
+    if (Math.abs(loopStart - rightSourceOffset) <= 1e-4) {
+      delete right.sourceLoopStartBeats;
     }
 
     return { left, right };
@@ -817,6 +915,7 @@ export function splitClipAtBeat(
 
   const {
     sourceOffsetBeats: _so,
+    sourceLoopStartBeats: _sls,
     sourceDurationBeats: _sd,
     originalMidiNotes: _orig,
     quantizeGrid: _qg,

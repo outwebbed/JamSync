@@ -105,44 +105,60 @@ export async function stitchAudioClipsToWav(
   const totalDurationBeats = Number(Math.max(0.25, maxEnd - minStart).toFixed(4));
   const totalDurationSec = beatsToSeconds(totalDurationBeats, safeBpm);
 
-  // Decode unique source buffers once
-  const decoderCtx = new OfflineAudioContext(1, 1, DEFAULT_STITCH_SAMPLE_RATE);
-  const decodedByKey = new Map<string, AudioBuffer>();
+  // Validate clips and reject impossible mono spans BEFORE allocating any decoded PCM.
   for (const clip of sorted) {
     if (clip.type !== "audio") {
       throw new Error("Cannot merge audio clips with MIDI clips.");
     }
-    const key = clipAudioKey(clip);
-    if (!key) {
+    if (!clipAudioKey(clip)) {
       throw new Error(`Audio clip "${clip.name ?? clip.id}" has no audio data.`);
     }
+  }
+
+  const minMonoFrames = Math.max(
+    1,
+    Math.round(totalDurationSec * DEFAULT_STITCH_SAMPLE_RATE)
+  );
+  const minMonoWavBytes = minMonoFrames * 2 + 44;
+  if (minMonoWavBytes > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES) {
+    const estMb = (minMonoWavBytes / (1024 * 1024)).toFixed(1);
+    throw new Error(
+      `Merged audio (at least ${estMb} MB in mono) exceeds JamSync's 25 MB peer-sharing limit. Try merging fewer segments.`
+    );
+  }
+
+  // Decode unique source buffers once, enforcing the channel-dependent cap incrementally.
+  const decoderCtx = new OfflineAudioContext(1, 1, DEFAULT_STITCH_SAMPLE_RATE);
+  const decodedByKey = new Map<string, AudioBuffer>();
+  let sampleRate = DEFAULT_STITCH_SAMPLE_RATE;
+  let numChannels = 1;
+  let firstRateAssigned = false;
+
+  for (const clip of sorted) {
+    const key = clipAudioKey(clip)!;
     if (!decodedByKey.has(key)) {
       const buf = await decodeBufferForClip(clip, decoderCtx, isPrivateRoom);
+      if (!firstRateAssigned) {
+        sampleRate = buf.sampleRate;
+        firstRateAssigned = true;
+      }
+      if (buf.numberOfChannels > numChannels) {
+        numChannels = Math.min(2, buf.numberOfChannels);
+      }
+      const runningFrames = Math.max(1, Math.round(totalDurationSec * sampleRate));
+      const runningWavBytes = runningFrames * numChannels * 2 + 44;
+      if (runningWavBytes > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES) {
+        decodedByKey.clear();
+        const estMb = (runningWavBytes / (1024 * 1024)).toFixed(1);
+        throw new Error(
+          `Merged audio (${estMb} MB) exceeds JamSync's 25 MB peer-sharing limit. Try merging fewer segments.`
+        );
+      }
       decodedByKey.set(key, buf);
     }
   }
 
-  let sampleRate = DEFAULT_STITCH_SAMPLE_RATE;
-  let numChannels = 1;
-  let firstRateAssigned = false;
-  for (const buf of decodedByKey.values()) {
-    if (!firstRateAssigned) {
-      sampleRate = buf.sampleRate;
-      firstRateAssigned = true;
-    }
-    if (buf.numberOfChannels > numChannels) {
-      numChannels = Math.min(2, buf.numberOfChannels);
-    }
-  }
-
   const totalFrames = Math.max(1, Math.round(totalDurationSec * sampleRate));
-  const estimatedWavBytes = totalFrames * numChannels * 2 + 44;
-  if (estimatedWavBytes > P2P_LIMITS.MAX_AUDIO_BLOB_BYTES) {
-    const estMb = (estimatedWavBytes / (1024 * 1024)).toFixed(1);
-    throw new Error(
-      `Merged audio (${estMb} MB) exceeds JamSync's 25 MB peer-sharing limit. Try merging fewer segments.`
-    );
-  }
 
   // Resample any mismatched source buffers so pitch/timing stay sample-exact.
   for (const [key, buf] of Array.from(decodedByKey.entries())) {
