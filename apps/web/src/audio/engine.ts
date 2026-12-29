@@ -16,6 +16,7 @@ import {
   clampBpm,
   expandAudioClipSegments,
   expandMidiClipNotes,
+  findSpanningAudioSegment,
   getClipSourceDurationBeats,
   getClipSourceOffsetBeats,
   isClipMutedByPartnerMode,
@@ -53,6 +54,9 @@ interface ScheduledClipEntry {
   transportEventIds?: number[];
   /** Non-null when only triggers >= this beat were scheduled to protect a still-sounding edit. */
   partialMinStartBeat?: number;
+  /** Suppresses a duplicate Transport callback when seek/resume already started this boundary segment. */
+  skipScheduledBeat?: number;
+  skipScheduledUntilMs?: number;
   clip: Clip;
 }
 
@@ -685,7 +689,12 @@ class AudioEngine {
       this.maxDurationTriggered = false;
     }
     if (transport.state !== "started") {
-      transport.start();
+      const resumeBeat = this.getBeatAtTransportTime();
+      const startWhen = Tone.now() + 0.005;
+      transport.start(startWhen);
+      if (resumeBeat > 0.005) {
+        this.startSpanningAudioClipsAtBeat(resumeBeat, startWhen);
+      }
     }
     return true;
   }
@@ -769,18 +778,95 @@ class AudioEngine {
   }
 
   private applySeekBeat(beat: number): void {
+    const transport = Tone.getTransport();
+    const wasPlaying = transport.state === "started";
     this.stopActivePlayback();
     this.restorePartiallyScheduledClips();
     this.maxDurationTriggered = false;
+
+    let targetBeat: number;
     if (this.sessionMode === "freejam") {
       const maxBeats = totalLoopBeats(maxFreeJamBars(this.bpm));
-      const clamped = Math.max(0, Math.min(Math.max(0, maxBeats - 0.25), beat));
-      Tone.getTransport().seconds = beatsToSeconds(clamped, this.bpm);
-      return;
+      targetBeat = Math.max(0, Math.min(Math.max(0, maxBeats - 0.25), beat));
+    } else {
+      const loopLen = totalLoopBeats(this.loopBars);
+      targetBeat = ((beat % loopLen) + loopLen) % loopLen;
     }
-    const loopLen = totalLoopBeats(this.loopBars);
-    const wrapped = ((beat % loopLen) + loopLen) % loopLen;
-    Tone.getTransport().seconds = beatsToSeconds(wrapped, this.bpm);
+
+    transport.seconds = beatsToSeconds(targetBeat, this.bpm);
+    if (wasPlaying) {
+      // Immediately start any audio clip spanning targetBeat at its exact sample
+      // offset so seeking mid-clip (or dead-on a clip boundary) plays without silence.
+      this.startSpanningAudioClipsAtBeat(targetBeat, Tone.now() + 0.005);
+    }
+  }
+
+  /**
+   * Start any scheduled audio clip whose segment spans `targetBeat` at the
+   * exact mid-clip sample offset (fixes silence after seeking or resuming
+   * playback anywhere after beat 1 of an audio/VST recording).
+   */
+  private startSpanningAudioClipsAtBeat(
+    targetBeat: number,
+    startTime?: number
+  ): void {
+    const effectiveBars = this.getMaxTimelineBars();
+    const when = startTime ?? Tone.now() + 0.005;
+    const nowMs = performance.now();
+
+    for (const entry of this.scheduledClips.values()) {
+      if (
+        entry.type !== "audio" ||
+        !entry.players ||
+        entry.players.length === 0
+      ) {
+        continue;
+      }
+      const key = audioBufferKey(entry.clip);
+      const buffer = key ? this.buffers.get(key) : null;
+      if (!buffer) continue;
+
+      const spanning = findSpanningAudioSegment(
+        entry.clip,
+        targetBeat,
+        effectiveBars
+      );
+      if (!spanning) continue;
+      if (
+        entry.partialMinStartBeat !== undefined &&
+        spanning.segment.timelineStartBeat < entry.partialMinStartBeat - 1e-4
+      ) {
+        continue;
+      }
+
+      const player =
+        entry.players[spanning.segmentIndex % entry.players.length]!;
+      if (!player.loaded) continue;
+
+      const sourceDurationBeats = getClipSourceDurationBeats(entry.clip);
+      const bufDur = buffer.duration;
+      const offsetSec = mapClipSourceOffsetToSeconds(
+        spanning.sourceBeatAtTarget,
+        sourceDurationBeats,
+        bufDur
+      );
+      if (offsetSec >= bufDur - 0.005) continue;
+
+      const remainSec = beatsToSeconds(spanning.remainingBeats, this.bpm);
+      const safeDur = Math.max(0.01, Math.min(remainSec, bufDur - offsetSec));
+
+      // Guard against Tone.Transport also firing the exact boundary callback a few ms later.
+      if (Math.abs(targetBeat - spanning.segment.timelineStartBeat) < 0.05) {
+        entry.skipScheduledBeat = spanning.segment.timelineStartBeat;
+        entry.skipScheduledUntilMs = nowMs + 250;
+      }
+
+      try {
+        player.start(when, offsetSec, safeDur);
+      } catch {
+        // Guard against rapid seek edge cases
+      }
+    }
   }
 
   seekToBeat(beat: number): void {
@@ -1454,6 +1540,7 @@ class AudioEngine {
 
       const sourceDurationBeats = getClipSourceDurationBeats(clip);
       const transportEventIds: number[] = [];
+      const entryRef: { current: ScheduledClipEntry | null } = { current: null };
       for (let i = 0; i < segments.length; i++) {
         const seg = segments[i]!;
         const player = players[i % players.length]!;
@@ -1463,6 +1550,18 @@ class AudioEngine {
           : Tone.getTransport().schedule.bind(Tone.getTransport());
         const eventId = scheduleFn((time) => {
           if (!player.loaded || Tone.getTransport().state !== "started") return;
+          const activeEntry = entryRef.current;
+          if (
+            activeEntry &&
+            activeEntry.skipScheduledBeat !== undefined &&
+            activeEntry.skipScheduledUntilMs !== undefined &&
+            Math.abs(activeEntry.skipScheduledBeat - seg.timelineStartBeat) < 1e-3 &&
+            performance.now() <= activeEntry.skipScheduledUntilMs
+          ) {
+            activeEntry.skipScheduledBeat = undefined;
+            activeEntry.skipScheduledUntilMs = undefined;
+            return;
+          }
           const bufDur = buffer.duration;
           // Map source offset proportionally to original buffer duration (tempo-independent)
           // and compute segment duration live from current BPM so tempo changes never overlap.
@@ -1483,7 +1582,7 @@ class AudioEngine {
         transportEventIds.push(eventId);
       }
 
-      return {
+      const entry: ScheduledClipEntry = {
         clipId: clip.id,
         signature: sig,
         ownerId: clip.ownerId,
@@ -1495,6 +1594,8 @@ class AudioEngine {
         ...(minStartBeat !== undefined ? { partialMinStartBeat: minStartBeat } : {}),
         clip,
       };
+      entryRef.current = entry;
+      return entry;
     }
 
     return null;
