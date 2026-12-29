@@ -297,8 +297,23 @@ class ExternalBridgeManager {
     return this.getActiveMidiOutput() !== null;
   }
 
+  /** Whether recorded MIDI clips routed to MIDI Out should mute Tone's built-in PolySynth. */
   shouldMuteLocalSynth(): boolean {
     return this.hasActiveMidiOutput() && this.muteLocalSynth;
+  }
+
+  /**
+   * Whether live keyboard / physical MIDI controller input should mute Tone's
+   * built-in PolySynth. Applies whenever either MIDI Out OR an external Audio
+   * Loopback input is configured so multi-client controllers (e.g. Arturia
+   * MiniLab feeding standalone Keyscape/REAPER -> VB-Cable) do not double-trigger
+   * JamSync's triangle synth over the external VST.
+   */
+  shouldMuteLiveLocalSynth(): boolean {
+    return (
+      this.muteLocalSynth &&
+      (this.hasActiveMidiOutput() || Boolean(this.audioInputDeviceId))
+    );
   }
 
   shouldRouteClipToMidiOut(

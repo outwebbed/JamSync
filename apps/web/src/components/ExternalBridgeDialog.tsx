@@ -515,10 +515,10 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <div className="min-w-0">
                     <div className="text-xs font-medium text-zinc-100">
-                      Mute built-in PolySynth while MIDI Out is active
+                      Mute built-in PolySynth while bridge is active
                     </div>
                     <p className="text-[11px] text-zinc-400">
-                      Prevents Tone.js triangle synth from double-triggering over Keyscape.
+                      Prevents JamSync&apos;s triangle synth from double-triggering over Keyscape when MIDI Out or an Audio Loopback input is selected (collaborators&apos; MIDI clips stay audible).
                     </p>
                   </div>
                   <button

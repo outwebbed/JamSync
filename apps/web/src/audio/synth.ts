@@ -124,7 +124,7 @@ class SynthManager {
             velocity
           );
         }
-        if (!externalBridge.shouldMuteLocalSynth()) {
+        if (!externalBridge.shouldMuteLiveLocalSynth()) {
           const synth = this.ensureSynth();
           synth.triggerAttackRelease(note, QUICK_TAP_PLUCK_SEC, Tone.now(), velocity);
         }
@@ -159,7 +159,7 @@ class SynthManager {
     if (externalBridge.hasActiveMidiOutput()) {
       externalBridge.sendLiveNoteOn(note, velocity);
     }
-    if (!externalBridge.shouldMuteLocalSynth()) {
+    if (!externalBridge.shouldMuteLiveLocalSynth()) {
       const synth = this.ensureSynth();
       synth.triggerAttack(note, Tone.now(), velocity);
     }
