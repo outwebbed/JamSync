@@ -425,9 +425,17 @@ class SynthManager {
     window.addEventListener("keyup", this.handleKeyUp);
     window.addEventListener("blur", this.handleWindowBlur);
     document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    // Immediately silence any sustaining local PolySynth voices if the user
+    // enables the VST Bridge or turns on PolySynth muting mid-chord.
+    const unsubscribeBridge = externalBridge.subscribe(() => {
+      if (externalBridge.shouldMuteLiveLocalSynth() && this.synth) {
+        this.synth.releaseAll(Tone.immediate());
+      }
+    });
 
     return () => {
       this.keyboardAttached = false;
+      unsubscribeBridge();
       window.removeEventListener("keydown", this.handleKeyDown);
       window.removeEventListener("keyup", this.handleKeyUp);
       window.removeEventListener("blur", this.handleWindowBlur);

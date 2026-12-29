@@ -271,6 +271,13 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
     }
   }, [dialogRef, stopTestMeter]);
 
+  const handleBridgeEnabledToggle = async () => {
+    externalBridge.setBridgeEnabled(!bridge.bridgeActive);
+    if (testingInput) {
+      await startTestMeter();
+    }
+  };
+
   const handleAudioInputChange = async (deviceId: string) => {
     externalBridge.setAudioInputDeviceId(deviceId);
     if (testingInput) {
@@ -306,10 +313,7 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
     audioDevices.every((d) => /^Audio Input \d+$/.test(d.label));
 
   const totalCompMs =
-    baseCompMs +
-    (bridge.midiOutputId || bridge.audioInputDeviceId
-      ? bridge.extraLatencyOffsetMs
-      : 0);
+    baseCompMs + (bridge.bridgeActive ? bridge.extraLatencyOffsetMs : 0);
 
   return (
     <dialog
@@ -357,6 +361,73 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
           aria-label="External VST bridge configuration"
           className="flex-1 overflow-y-auto px-5 py-4 space-y-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-400"
         >
+          {/* Master VST Bridge & Live PolySynth Mute Controls (always visible, even in audio-loopback-only setups) */}
+          <section className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-zinc-100">
+                  External VST Bridge
+                </div>
+                <p className="text-[11px] text-zinc-400">
+                  Auto-enables when selecting a MIDI Out or Audio Loopback input—or turn on directly if your VST audio uses System Default input with OS &ldquo;Listen&rdquo; monitoring.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={bridge.bridgeActive}
+                disabled={recordingBusy}
+                data-testid="bridge-enabled-switch"
+                onClick={() => void handleBridgeEnabledToggle()}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 ${
+                  bridge.bridgeActive
+                    ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-2 w-2 rounded-full ${
+                    bridge.bridgeActive ? "bg-emerald-400" : "bg-zinc-500"
+                  }`}
+                />
+                <span>{bridge.bridgeActive ? "Active" : "Off"}</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2.5">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-zinc-100">
+                  Mute built-in PolySynth while VST Bridge is active
+                </div>
+                <p className="text-[11px] text-zinc-400">
+                  On by default: silences JamSync&apos;s built-in PolySynth tones during live playing (MIDI controller, Virtual Keyboard, QWERTY) and routed MIDI clip playback so they never stack underneath Keyscape or other VST audio monitored via &ldquo;Listen&rdquo; / loopback. Collaborators&apos; MIDI clips stay audible.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={bridge.muteLocalSynth}
+                data-testid="bridge-mute-local-synth-switch"
+                onClick={() =>
+                  externalBridge.setMuteLocalSynth(!bridge.muteLocalSynth)
+                }
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 ${
+                  bridge.muteLocalSynth
+                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                {bridge.muteLocalSynth ? (
+                  <VolumeX className="h-3 w-3" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>{bridge.muteLocalSynth ? "Muted" : "Audible"}</span>
+              </button>
+            </div>
+          </section>
+
           {/* Round-Trip Signal Path Summary */}
           <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2.5 text-[11px] flex flex-wrap items-center gap-1.5 text-zinc-300">
             <span className="rounded bg-violet-500/20 border border-violet-500/35 px-1.5 py-0.5 font-medium text-violet-200">
@@ -381,7 +452,7 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
             <ArrowRight className="h-3 w-3 text-zinc-400 shrink-0" aria-hidden="true" />
             <span
               className={`rounded border px-1.5 py-0.5 font-mono truncate max-w-[12rem] ${
-                bridge.audioInputDeviceId
+                bridge.bridgeActive
                   ? "bg-sky-500/15 border-sky-500/40 text-sky-200"
                   : "bg-zinc-900 border-zinc-700 text-zinc-400"
               }`}
@@ -511,39 +582,6 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
                   </div>
                 </div>
 
-                {/* Mute Built-in PolySynth toggle */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-zinc-100">
-                      Mute built-in PolySynth while bridge is active
-                    </div>
-                    <p className="text-[11px] text-zinc-400">
-                      Prevents JamSync&apos;s triangle synth from double-triggering over Keyscape when MIDI Out or an Audio Loopback input is selected (collaborators&apos; MIDI clips stay audible).
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={bridge.muteLocalSynth}
-                    data-testid="bridge-mute-local-synth-switch"
-                    onClick={() =>
-                      externalBridge.setMuteLocalSynth(!bridge.muteLocalSynth)
-                    }
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer shrink-0 ${
-                      bridge.muteLocalSynth
-                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
-                        : "border-zinc-700 bg-zinc-900 text-zinc-300"
-                    }`}
-                  >
-                    {bridge.muteLocalSynth ? (
-                      <VolumeX className="h-3 w-3" aria-hidden="true" />
-                    ) : (
-                      <Volume2 className="h-3 w-3" aria-hidden="true" />
-                    )}
-                    <span>{bridge.muteLocalSynth ? "Muted" : "Audible"}</span>
-                  </button>
-                </div>
-
                 {/* Loopback Feedback Guard control & notice */}
                 <div className="space-y-1.5 pt-1">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -598,7 +636,7 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
                   <button
                     type="button"
                     data-testid="bridge-test-note-btn"
-                    disabled={!bridge.midiOutputId}
+                    disabled={!bridge.bridgeActive || !bridge.midiOutputId}
                     onClick={handleSendTestNote}
                     className="rounded-lg border border-violet-500/50 bg-violet-500/15 hover:bg-violet-500/25 disabled:opacity-40 disabled:cursor-not-allowed px-3 py-1.5 text-xs font-medium text-violet-200 transition cursor-pointer"
                   >
@@ -607,7 +645,7 @@ export function ExternalBridgeDialog({ dialogRef }: ExternalBridgeDialogProps) {
                   <button
                     type="button"
                     data-testid="bridge-midi-panic-btn"
-                    disabled={!bridge.midiOutputId}
+                    disabled={!bridge.bridgeActive || !bridge.midiOutputId}
                     onClick={() => externalBridge.allNotesOff()}
                     className="rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed px-3 py-1.5 text-xs font-medium text-zinc-300 transition cursor-pointer"
                   >

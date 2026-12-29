@@ -6,7 +6,15 @@ import {
   useSyncExternalStore,
   type PointerEvent,
 } from "react";
-import { Cable, ChevronLeft, ChevronRight, Keyboard, Piano, X } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Keyboard,
+  Piano,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
 import {
   KEYBOARD_LAYOUTS,
   KEYBOARD_VIEW_SIZES,
@@ -287,18 +295,44 @@ export function VirtualKeyboard() {
                 MIDI In: {midiDeviceName}
               </span>
             )}
-            {bridge.midiOutputName && (
-              <span
-                data-testid="keyboard-midi-out-badge"
-                title={`Routing notes to ${bridge.midiOutputName} (Channel ${bridge.midiChannel})${bridge.muteLocalSynth ? " · Built-in synth muted" : ""}`}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-200 text-[11px]"
+            {bridge.bridgeActive && (
+              <button
+                type="button"
+                data-testid="keyboard-polysynth-mute-toggle"
+                aria-pressed={bridge.muteLocalSynth}
+                onClick={() =>
+                  externalBridge.setMuteLocalSynth(!bridge.muteLocalSynth)
+                }
+                onKeyDown={stopSpace}
+                title={
+                  bridge.muteLocalSynth
+                    ? "Built-in PolySynth tones are muted while VST Bridge is active so they don't stack over your VST — click to unmute"
+                    : "Built-in PolySynth tones are audible alongside VST Bridge — click to mute"
+                }
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-400 ${
+                  bridge.muteLocalSynth
+                    ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/25"
+                    : "bg-sky-500/15 border-sky-500/35 text-sky-200 hover:bg-sky-500/25"
+                }`}
               >
-                <Cable className="h-3 w-3 shrink-0" aria-hidden="true" />
+                {bridge.muteLocalSynth ? (
+                  <VolumeX className="h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                )}
                 <span>
-                  MIDI Out: {bridge.midiOutputName}
-                  {bridge.muteLocalSynth ? " (VST)" : ""}
+                  {bridge.midiOutputName
+                    ? `${bridge.midiOutputName} · `
+                    : "VST Bridge · "}
+                  Mute PolySynth
                 </span>
-              </span>
+                <span
+                  aria-hidden="true"
+                  className="rounded px-1 text-[10px] font-mono uppercase bg-black/25"
+                >
+                  {bridge.muteLocalSynth ? "On" : "Off"}
+                </span>
+              </button>
             )}
           </div>
 

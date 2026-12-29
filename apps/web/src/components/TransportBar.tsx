@@ -124,7 +124,7 @@ export function TransportBar({
     externalBridge.subscribe,
     externalBridge.getSnapshot
   );
-  const bridgeActive = Boolean(bridge.midiOutputId || bridge.audioInputDeviceId);
+  const bridgeActive = bridge.bridgeActive;
   const recordBusy =
     recordStarting || isRecording || countInBeat !== null || armedStartBeat !== null;
 
@@ -656,8 +656,10 @@ export function TransportBar({
             if (e.code === "Space") e.stopPropagation();
           }}
           title={
-            bridge.midiOutputName
-              ? `External VST Bridge active · MIDI Out: ${bridge.midiOutputName} (Shift+I)`
+            bridgeActive
+              ? bridge.midiOutputName
+                ? `External VST Bridge active · MIDI Out: ${bridge.midiOutputName}${bridge.localLiveSynthMuted ? " · Live PolySynth muted" : ""} (Shift+I)`
+                : `External VST Bridge active (Audio Loopback)${bridge.localLiveSynthMuted ? " · Live PolySynth muted" : ""} (Shift+I)`
               : "External VST / MIDI Output & Audio Loopback Bridge (Shift+I)"
           }
           className={`h-9 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
@@ -667,7 +669,7 @@ export function TransportBar({
           }`}
         >
           <Cable className="h-3.5 w-3.5" />
-          <span>{bridge.midiOutputName ? "VST Live" : "Bridge"}</span>
+          <span>{bridgeActive ? "VST Live" : "Bridge"}</span>
         </button>
 
         {onOpenProjectTransfer && (

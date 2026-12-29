@@ -13,6 +13,8 @@ export interface MidiOutputPortInfo {
 }
 
 export interface ExternalBridgeSnapshot {
+  bridgeActive: boolean;
+  localLiveSynthMuted: boolean;
   midiSupported: boolean;
   midiAccessGranted: boolean;
   midiError: string | null;
@@ -29,6 +31,7 @@ export interface ExternalBridgeSnapshot {
   extraLatencyOffsetMs: number; // 0..200
 }
 
+const PREF_BRIDGE_ENABLED = "jamsync_bridge_enabled";
 const PREF_MIDI_OUTPUT_ID = "jamsync_bridge_midi_output_id";
 const PREF_MIDI_OUTPUT_NAME = "jamsync_bridge_midi_output_name";
 const PREF_MIDI_CHANNEL = "jamsync_bridge_midi_channel";
@@ -105,6 +108,7 @@ class ExternalBridgeManager {
   private excludedLoopbackInputNames: string[] = [];
 
   // Persisted machine-local preferences
+  private bridgeEnabled: boolean;
   private midiOutputId: string;
   private preferredMidiOutputName: string;
   private midiChannel: number;
@@ -135,6 +139,13 @@ class ExternalBridgeManager {
     this.muteLocalSynth = readPref(PREF_MUTE_LOCAL_SYNTH) !== "false";
     this.loopbackGuardMode = parseLoopbackGuardMode(readPref(PREF_LOOPBACK_GUARD));
     this.audioInputDeviceId = readPref(PREF_AUDIO_INPUT_ID) ?? "";
+    const savedEnabled = readPref(PREF_BRIDGE_ENABLED);
+    this.bridgeEnabled =
+      savedEnabled === "true"
+        ? true
+        : savedEnabled === "false"
+          ? false
+          : Boolean(this.midiOutputId || this.audioInputDeviceId);
     this.stereoCapture = readPref(PREF_STEREO_CAPTURE) !== "false";
     this.extraLatencyOffsetMs = clampBridgeExtraLatencyMs(
       Number(readPref(PREF_EXTRA_LATENCY_MS) ?? 0)
@@ -287,7 +298,7 @@ class ExternalBridgeManager {
   }
 
   getActiveMidiOutput(): MIDIOutput | null {
-    if (!this.midiOutputId) return null;
+    if (!this.bridgeEnabled || !this.midiOutputId) return null;
     const output = this.outputs.get(this.midiOutputId);
     if (!output || output.state !== "connected") return null;
     return output;
@@ -297,6 +308,15 @@ class ExternalBridgeManager {
     return this.getActiveMidiOutput() !== null;
   }
 
+  /**
+   * Whether the local External VST Bridge mode is currently enabled (auto-enabled
+   * when selecting any MIDI Output or Audio Loopback device, or toggled on manually
+   * for System Default loopback setups such as Windows "Listen to this device").
+   */
+  isBridgeActive(): boolean {
+    return this.bridgeEnabled;
+  }
+
   /** Whether recorded MIDI clips routed to MIDI Out should mute Tone's built-in PolySynth. */
   shouldMuteLocalSynth(): boolean {
     return this.hasActiveMidiOutput() && this.muteLocalSynth;
@@ -304,16 +324,13 @@ class ExternalBridgeManager {
 
   /**
    * Whether live keyboard / physical MIDI controller input should mute Tone's
-   * built-in PolySynth. Applies whenever either MIDI Out OR an external Audio
-   * Loopback input is configured so multi-client controllers (e.g. Arturia
-   * MiniLab feeding standalone Keyscape/REAPER -> VB-Cable) do not double-trigger
-   * JamSync's triangle synth over the external VST.
+   * built-in PolySynth. Enabled by default whenever the External VST Bridge is
+   * active (MIDI Out, selected Audio Loopback device, or System Default loopback
+   * with OS "Listen to this device") so Tone's triangle synth never stacks
+   * underneath the live VST instrument.
    */
   shouldMuteLiveLocalSynth(): boolean {
-    return (
-      this.muteLocalSynth &&
-      (this.hasActiveMidiOutput() || Boolean(this.audioInputDeviceId))
-    );
+    return this.bridgeEnabled && this.muteLocalSynth;
   }
 
   shouldRouteClipToMidiOut(
@@ -327,7 +344,7 @@ class ExternalBridgeManager {
   }
 
   getAudioInputDeviceId(): string {
-    return this.audioInputDeviceId;
+    return this.bridgeEnabled ? this.audioInputDeviceId : "";
   }
 
   shouldCaptureStereo(): boolean {
@@ -336,12 +353,24 @@ class ExternalBridgeManager {
 
   /** Extra latency offset (seconds) applied to audio capture when External Bridge is active. */
   getExtraLatencySec(): number {
-    if (!this.isBridgeConfigured()) return 0;
+    if (!this.isBridgeActive()) return 0;
     return this.extraLatencyOffsetMs / 1000;
   }
 
   isBridgeConfigured(): boolean {
-    return Boolean(this.midiOutputId || this.audioInputDeviceId);
+    return this.bridgeEnabled;
+  }
+
+  setBridgeEnabled(enabled: boolean): void {
+    if (this.bridgeEnabled === enabled) return;
+    if (!enabled) {
+      this.allNotesOff();
+    }
+    this.bridgeEnabled = enabled;
+    writePref(PREF_BRIDGE_ENABLED, enabled ? "true" : "false");
+    this.recomputeExcludedLoopbackInputs();
+    this.emit();
+    this.emitMidiPortsChanged();
   }
 
   setMidiOutputId(id: string): void {
@@ -353,6 +382,10 @@ class ExternalBridgeManager {
     const matched = id ? this.outputs.get(id) : undefined;
     this.preferredMidiOutputName = matched?.name ?? "";
     writePref(PREF_MIDI_OUTPUT_NAME, this.preferredMidiOutputName);
+    if (id && !this.bridgeEnabled) {
+      this.bridgeEnabled = true;
+      writePref(PREF_BRIDGE_ENABLED, "true");
+    }
     this.recomputeExcludedLoopbackInputs();
     this.emit();
     this.emitMidiPortsChanged();
@@ -395,6 +428,10 @@ class ExternalBridgeManager {
     if (this.audioInputDeviceId === deviceId) return;
     this.audioInputDeviceId = deviceId;
     writePref(PREF_AUDIO_INPUT_ID, deviceId);
+    if (deviceId && !this.bridgeEnabled) {
+      this.bridgeEnabled = true;
+      writePref(PREF_BRIDGE_ENABLED, "true");
+    }
     this.emit();
   }
 
@@ -680,12 +717,18 @@ class ExternalBridgeManager {
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
     const active = this.getActiveMidiOutput();
+    const selectedOut = this.midiOutputId
+      ? this.outputs.get(this.midiOutputId)
+      : undefined;
     this.cachedSnapshot = {
+      bridgeActive: this.bridgeEnabled,
+      localLiveSynthMuted: this.shouldMuteLiveLocalSynth(),
       midiSupported: this.isMidiSupported(),
       midiAccessGranted: this.midiAccess !== null,
       midiError: this.midiError,
       midiOutputs,
-      midiOutputId: active ? active.id : "",
+      midiOutputId:
+        selectedOut && selectedOut.state === "connected" ? selectedOut.id : "",
       midiOutputName: active?.name ?? null,
       midiChannel: this.midiChannel,
       clipRouteScope: this.clipRouteScope,
