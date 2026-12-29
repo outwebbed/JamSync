@@ -4,11 +4,15 @@ import {
   CONTRIBUTOR_COLORS,
   MAX_FREEJAM_SECONDS,
   beatsToSeconds,
+  computeClipSplitBeat,
   computeFreeJamTimelineBars,
+  formatBarBeat,
   formatElapsedClock,
   loopDurationSeconds,
+  mergeMidiClips,
   parseSessionMode,
   secondsToBeats,
+  splitClipAtBeat,
   totalLoopBeats,
   type Clip,
   type SessionMode,
@@ -21,6 +25,7 @@ import {
 } from "./audio/blobStore";
 import { audioEngine } from "./audio/engine";
 import { clipAudio } from "./audio/clipAudio";
+import { stitchAudioClipsToWav } from "./audio/clipStitch";
 import { continuousRecorder, type ContinuousTake } from "./audio/continuousRecord";
 import { getRoomKey, HAS_SERVER } from "./config";
 import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
@@ -102,6 +107,7 @@ export default function App() {
     resizeClip,
     quantizeClip,
     deleteClip,
+    replaceClipsOnSubtrack,
     importProject,
     updateAwareness,
   } = useSession({
@@ -144,6 +150,7 @@ export default function App() {
   const setStatusMessage = useLocalStore((s) => s.setStatusMessage);
 
   const [freeJamPlayheadBar, setFreeJamPlayheadBar] = useState(0);
+  const [isMergingClips, setIsMergingClips] = useState(false);
   const recordTimerRef = useRef<number | null>(null);
   const recordingSessionSeqRef = useRef(0);
   const activeRecordingSessionRef = useRef<number | null>(null);
@@ -640,11 +647,11 @@ export default function App() {
    * committed by hash, so a slow or failed upload never holds anything up.
    */
   const shareViaServer = useCallback(
-    (clipId: string, blob: Blob) => {
+    (clipId: string, blob: Blob, audioHash?: string) => {
       // Private `#key=` rooms stay strictly E2E P2P — never upload plaintext audio to an unauthenticated server.
       if (!HAS_SERVER || activeRoomKey.length > 0) return;
       uploadAudioBlob(clipId, blob).then(
-        (res) => setClipAudioUrl(clipId, res.url),
+        (res) => setClipAudioUrl(clipId, res.url, audioHash),
         () =>
           setStatusMessage(
             "Server upload failed — take is shared peer-to-peer only."
@@ -774,7 +781,7 @@ export default function App() {
           peaks,
         };
         if (addClip(newClip)) {
-          shareViaServer(clipId, take.blob);
+          shareViaServer(clipId, take.blob, audioHash);
           if (take.clipped) {
             setStatusMessage(
               "Input clipped during take — consider lowering mic or interface gain."
@@ -888,7 +895,7 @@ export default function App() {
             if (!take.isFreeJamChunk) {
               takeIds.push(clipId);
             }
-            if (upload) shareViaServer(clipId, upload);
+            if (upload) shareViaServer(clipId, upload, clip.audioHash);
             if (takeClipped) {
               setStatusMessage(
                 "Input clipped during take — consider lowering mic or interface gain."
@@ -1116,6 +1123,199 @@ export default function App() {
     userId,
   ]);
 
+  const handleSplitClip = useCallback(
+    (clipId: string, splitBeat: number) => {
+      const clip = clipsRef.current.find(
+        (c) => c.id === clipId && c.ownerId === userId && !c.muted
+      );
+      if (!clip) return;
+      const result = splitClipAtBeat(clip, splitBeat, createId("clip"));
+      if (!result) {
+        setStatusMessage("Clip is too short to split at that position.");
+        return;
+      }
+      if (
+        replaceClipsOnSubtrack(clip.subtrackId, [clip.id], [
+          result.left,
+          result.right,
+        ])
+      ) {
+        setStatusMessage(null);
+      }
+    },
+    [replaceClipsOnSubtrack, setStatusMessage, userId]
+  );
+
+  const handleSplitAtPlayhead = useCallback(() => {
+    const armedSub = subtracks.find(
+      (s) => s.id === armedSubtrackId && s.parentId === userId
+    );
+    if (!armedSub) {
+      setStatusMessage(
+        "Arm one of your subtracks and move the playhead inside a clip to split with Shift+S."
+      );
+      return;
+    }
+    const playheadBeat = audioEngine.getCurrentBeat();
+    const snap = useLocalStore.getState().snapBeats;
+    const target = clipsRef.current.find(
+      (c) =>
+        c.ownerId === userId &&
+        !c.muted &&
+        c.subtrackId === armedSub.id &&
+        playheadBeat > c.startBeat + 0.125 &&
+        playheadBeat < c.startBeat + c.durationBeats - 0.125
+    );
+    if (!target) {
+      setStatusMessage(
+        `No clip on armed subtrack "${armedSub.name}" under the playhead to split with Shift+S.`
+      );
+      return;
+    }
+    const splitBeat = computeClipSplitBeat(target, playheadBeat, snap);
+    if (splitBeat === null) {
+      setStatusMessage("Clip is too short to split at the playhead.");
+      return;
+    }
+    handleSplitClip(target.id, splitBeat);
+  }, [armedSubtrackId, handleSplitClip, setStatusMessage, subtracks, userId]);
+
+  const handleMergeClips = useCallback(
+    async (clipIds: string[]) => {
+      if (isMergingClips) return;
+      const uniqueIds = Array.from(new Set(clipIds));
+      if (uniqueIds.length < 2) return;
+
+      const selected = uniqueIds
+        .map((id) => clipsRef.current.find((c) => c.id === id))
+        .filter(
+          (c): c is Clip => Boolean(c && c.ownerId === userId && !c.muted)
+        );
+      if (selected.length < 2) return;
+
+      const first = selected[0]!;
+      const sameLane = selected.every(
+        (c) => c.subtrackId === first.subtrackId && c.type === first.type
+      );
+      if (!sameLane) {
+        setStatusMessage(
+          "Only clips on the same subtrack can be merged together."
+        );
+        return;
+      }
+
+      const subtrackId = first.subtrackId;
+      const subName = getSubtrackName(
+        subtrackId,
+        first.type === "midi" ? "Synth" : "Audio"
+      );
+      const sorted = [...selected].sort((a, b) => a.startBeat - b.startBeat);
+      const minStart = sorted[0]!.startBeat;
+      const maxEnd = sorted.reduce(
+        (acc, c) => Math.max(acc, c.startBeat + c.durationBeats),
+        minStart
+      );
+      const startBar = Math.floor(minStart / BEATS_PER_BAR) + 1;
+      const endBar = Math.max(startBar, Math.ceil(maxEnd / BEATS_PER_BAR));
+      const barLabel =
+        startBar === endBar ? `Bar ${startBar}` : `Bars ${startBar}–${endBar}`;
+
+      if (first.type === "midi") {
+        const mergedId = createId("clip");
+        const merged = mergeMidiClips(
+          sorted,
+          mergedId,
+          `${subName} · ${barLabel}`
+        );
+        if (!merged) return;
+        const withCount: Clip = {
+          ...merged,
+          name: `${subName} · ${barLabel} (${merged.midiNotes?.length ?? 0} notes)`.slice(
+            0,
+            48
+          ),
+        };
+        if (
+          replaceClipsOnSubtrack(
+            subtrackId,
+            sorted.map((c) => c.id),
+            [withCount]
+          )
+        ) {
+          setStatusMessage(null);
+        }
+        return;
+      }
+
+      // Audio merge: sample-accurate stitch into a single WAV clip in OPFS
+      const renderBpm = meta.bpm;
+      const expectedClips = sorted.map((c) => ({ ...c }));
+      setIsMergingClips(true);
+      beginPendingSave(subtrackId);
+      let releasePin: (() => void) | null = null;
+      try {
+        const stitched = await stitchAudioClipsToWav(
+          expectedClips,
+          renderBpm,
+          activeRoomKey.length > 0
+        );
+        const saved = await clipAudio.addLocalPinned(stitched.blob);
+        releasePin = saved.release;
+
+        const mergedClipId = createId("clip");
+        const mergedClip: Clip = {
+          id: mergedClipId,
+          subtrackId,
+          ownerId: userId,
+          name: `${subName} · ${barLabel}`.slice(0, 48),
+          startBeat: stitched.startBeat,
+          durationBeats: stitched.durationBeats,
+          sourceDurationBeats: stitched.durationBeats,
+          type: "audio",
+          audioHash: saved.hash,
+          peaks: stitched.peaks,
+        };
+        if (
+          replaceClipsOnSubtrack(
+            subtrackId,
+            expectedClips.map((c) => c.id),
+            [mergedClip],
+            { expectedClips, expectedBpm: renderBpm }
+          )
+        ) {
+          shareViaServer(mergedClipId, stitched.blob, saved.hash);
+          setStatusMessage(null);
+        } else {
+          setStatusMessage(
+            "Merge cancelled because one of the selected clips or the session tempo changed while rendering."
+          );
+        }
+      } catch (err) {
+        setStatusMessage(
+          err instanceof Error
+            ? err.message
+            : `Failed to merge audio clips at ${formatBarBeat(minStart)}.`
+        );
+      } finally {
+        releasePin?.();
+        endPendingSave(subtrackId);
+        setIsMergingClips(false);
+      }
+    },
+    [
+      activeRoomKey.length,
+      beginPendingSave,
+      endPendingSave,
+      getSubtrackName,
+      isMergingClips,
+      meta.bpm,
+      replaceClipsOnSubtrack,
+      setStatusMessage,
+      shareViaServer,
+      userId,
+    ]
+  );
+
   const clipsBySubtrack = useMemo(() => {
     const map: Record<string, Clip[]> = {};
     for (const c of clips) {
@@ -1191,6 +1391,7 @@ export default function App() {
         onTogglePlay={handleTogglePlay}
         onStop={handleStop}
         onToggleRecord={handleToggleRecord}
+        onSplitAtPlayhead={handleSplitAtPlayhead}
         canRecord={Boolean(armedSubtrack)}
         onOpenProjectTransfer={() => projectDialogRef.current?.showModal()}
         onOpenAudioExport={() => audioExportDialogRef.current?.showModal()}
@@ -1223,6 +1424,7 @@ export default function App() {
           users={awarenessUsers}
           currentUserId={userId}
           partnerClipIds={partnerClipIds}
+          sessionMode={sessionMode}
         />
       )}
 
@@ -1270,6 +1472,9 @@ export default function App() {
               onToggleMuteClip={setClipMuted}
               onSetClipsMuted={setClipsMuted}
               onAddSampleMidiClip={handleAddSampleMidiClip}
+              isMerging={isMergingClips}
+              onSplitClip={handleSplitClip}
+              onMergeClips={handleMergeClips}
             />
           );
         })}

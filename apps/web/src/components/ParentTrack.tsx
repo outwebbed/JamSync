@@ -52,6 +52,9 @@ interface ParentTrackProps {
   onToggleMuteClip?: (clipId: string, muted: boolean) => void;
   onSetClipsMuted?: (changes: Record<string, boolean>) => void;
   onAddSampleMidiClip?: (subtrackId: string) => void;
+  isMerging?: boolean;
+  onSplitClip?: (clipId: string, splitBeat: number) => void;
+  onMergeClips?: (clipIds: string[]) => void;
 }
 
 export function ParentTrack({
@@ -77,6 +80,9 @@ export function ParentTrack({
   onToggleMuteClip,
   onSetClipsMuted,
   onAddSampleMidiClip,
+  isMerging = false,
+  onSplitClip,
+  onMergeClips,
 }: ParentTrackProps) {
   const localMixer = useLocalStore((s) => s.localMixerOverrides[track.id]);
   const setLocalMixerOverride = useLocalStore((s) => s.setLocalMixerOverride);
@@ -346,6 +352,9 @@ export function ParentTrack({
               onToggleMuteClip={onToggleMuteClip}
               onSetClipsMuted={onSetClipsMuted}
               onAddSampleMidiClip={onAddSampleMidiClip}
+              isMerging={isMerging}
+              onSplitClip={onSplitClip}
+              onMergeClips={onMergeClips}
             />
           ))}
         </div>

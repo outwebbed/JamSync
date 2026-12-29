@@ -8,9 +8,12 @@ import {
 import { createPortal } from "react-dom";
 import {
   Grid3X3,
+  Loader2,
+  Merge,
   MoreHorizontal,
   Pencil,
   RotateCcw,
+  Scissors,
   Trash2,
   Volume2,
   VolumeX,
@@ -42,6 +45,15 @@ interface QuantizePopoverProps {
   ) => void;
   onRename?: () => void;
   onResetLength?: () => void;
+  splitPlayheadLabel?: string;
+  onSplitAtPlayhead?: () => void;
+  splitHalfLabel?: string;
+  onSplitInHalf?: () => void;
+  mergeNextLabel?: string;
+  onMergeWithNext?: () => void;
+  mergeAllCount?: number;
+  onMergeAllOnLane?: () => void;
+  isMerging?: boolean;
   onToggleMute?: () => void;
   onDelete?: () => void;
 }
@@ -82,6 +94,15 @@ export function QuantizePopover({
   onQuantize,
   onRename,
   onResetLength,
+  splitPlayheadLabel,
+  onSplitAtPlayhead,
+  splitHalfLabel,
+  onSplitInHalf,
+  mergeNextLabel,
+  onMergeWithNext,
+  mergeAllCount = 0,
+  onMergeAllOnLane,
+  isMerging = false,
   onToggleMute,
   onDelete,
 }: QuantizePopoverProps) {
@@ -237,6 +258,11 @@ export function QuantizePopover({
   }, [open, coords, updateCoords, closePopover, setOpen]);
 
   const isQuantized = showQuantize && Boolean(activeGrid);
+  const hasSplitActions = Boolean(onSplitAtPlayhead || onSplitInHalf);
+  const hasMergeActions = Boolean(
+    onMergeWithNext || (onMergeAllOnLane && mergeAllCount >= 2)
+  );
+  const hasSegmentTools = hasSplitActions || hasMergeActions;
   const hasActions = Boolean(onRename || onToggleMute || onDelete);
 
   const ariaLabel = showQuantize
@@ -486,11 +512,147 @@ export function QuantizePopover({
               </>
             )}
 
+            {/* Split & Merge Segment Tools */}
+            {hasSegmentTools && (
+              <div
+                className={`space-y-1.5 ${
+                  showQuantize ? "border-t border-zinc-800 pt-2.5" : ""
+                }`}
+              >
+                <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-400 font-semibold">
+                  <span>Split &amp; Merge</span>
+                  <span className="font-mono normal-case text-zinc-500">
+                    Shift+Click multi-select
+                  </span>
+                </div>
+
+                {hasSplitActions && (
+                  <div
+                    className={`grid gap-1.5 ${
+                      onSplitAtPlayhead && onSplitInHalf
+                        ? "grid-cols-2"
+                        : "grid-cols-1"
+                    }`}
+                  >
+                    {onSplitAtPlayhead && (
+                      <button
+                        type="button"
+                        data-testid="clip-split-playhead-btn"
+                        disabled={isMerging}
+                        onClick={() => {
+                          onSplitAtPlayhead();
+                          closePopover(true);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.code === "Space") e.stopPropagation();
+                        }}
+                        title="Split clip at current playhead position (Shift+S)"
+                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2 py-1.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        <Scissors className="h-3 w-3 shrink-0" />
+                        <span className="truncate">
+                          {splitPlayheadLabel
+                            ? `Split @ ${splitPlayheadLabel}`
+                            : "Split @ Playhead"}
+                        </span>
+                      </button>
+                    )}
+                    {onSplitInHalf && (
+                      <button
+                        type="button"
+                        data-testid="clip-split-half-btn"
+                        disabled={isMerging}
+                        onClick={() => {
+                          onSplitInHalf();
+                          closePopover(true);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.code === "Space") e.stopPropagation();
+                        }}
+                        title="Split clip evenly in half on the active snap grid"
+                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950/70 px-2 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-sky-500/50 hover:bg-zinc-800 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        <Scissors className="h-3 w-3 shrink-0" />
+                        <span className="truncate">
+                          {splitHalfLabel
+                            ? `Split Half (${splitHalfLabel})`
+                            : "Split Half"}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {hasMergeActions && (
+                  <div
+                    className={`grid gap-1.5 ${
+                      onMergeWithNext && onMergeAllOnLane && mergeAllCount >= 2
+                        ? "grid-cols-2"
+                        : "grid-cols-1"
+                    }`}
+                  >
+                    {onMergeWithNext && (
+                      <button
+                        type="button"
+                        data-testid="clip-merge-next-btn"
+                        disabled={isMerging}
+                        onClick={() => {
+                          onMergeWithNext();
+                          closePopover(true);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.code === "Space") e.stopPropagation();
+                        }}
+                        title="Combine this segment with the immediately following segment on this lane"
+                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {isMerging ? (
+                          <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                        ) : (
+                          <Merge className="h-3 w-3 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {mergeNextLabel ?? "Merge + Next"}
+                        </span>
+                      </button>
+                    )}
+                    {onMergeAllOnLane && mergeAllCount >= 2 && (
+                      <button
+                        type="button"
+                        data-testid="clip-merge-all-btn"
+                        disabled={isMerging}
+                        onClick={() => {
+                          onMergeAllOnLane();
+                          closePopover(true);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.code === "Space") e.stopPropagation();
+                        }}
+                        title={`Combine all ${mergeAllCount} active segments on this subtrack into one clip`}
+                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950/70 px-2 py-1.5 text-[11px] font-medium text-emerald-300 hover:border-emerald-500/50 hover:bg-zinc-800 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {isMerging ? (
+                          <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                        ) : (
+                          <Merge className="h-3 w-3 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          Merge All ({mergeAllCount})
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Optional Restore Full Length action when clip is trimmed or stretch-looped */}
             {onResetLength && (
               <div
                 className={
-                  showQuantize ? "border-t border-zinc-800 pt-2.5" : ""
+                  showQuantize || hasSegmentTools
+                    ? "border-t border-zinc-800 pt-2.5"
+                    : ""
                 }
               >
                 <button
@@ -516,7 +678,7 @@ export function QuantizePopover({
             {hasActions && (
               <div
                 className={`grid grid-cols-3 gap-1.5 ${
-                  showQuantize || onResetLength
+                  showQuantize || hasSegmentTools || onResetLength
                     ? "border-t border-zinc-800 pt-2.5"
                     : ""
                 }`}

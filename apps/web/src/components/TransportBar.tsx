@@ -2,13 +2,13 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   ALLOWED_LOOP_BARS,
   BEATS_PER_BAR,
-  FREEJAM_CHUNK_BARS,
   MAX_BPM,
   MAX_FREEJAM_SECONDS,
   MIN_BPM,
   beatsToSeconds,
   formatBarBeat,
   formatElapsedClock,
+  formatFreeJamSegmentLabel,
   nextTimelineSnapBeats,
   snapBeatsToGridLabel,
   totalLoopBeats,
@@ -63,6 +63,7 @@ interface TransportBarProps {
   onTogglePlay: () => void;
   onStop: () => void;
   onToggleRecord?: () => void;
+  onSplitAtPlayhead?: () => void;
   canRecord?: boolean;
   onOpenProjectTransfer?: () => void;
   onOpenAudioExport?: () => void;
@@ -103,6 +104,7 @@ export function TransportBar({
   onTogglePlay,
   onStop,
   onToggleRecord,
+  onSplitAtPlayhead,
   canRecord = false,
   onOpenProjectTransfer,
   onOpenAudioExport,
@@ -120,6 +122,7 @@ export function TransportBar({
   const setMetronomeEnabled = useLocalStore((s) => s.setMetronomeEnabled);
   const snapBeats = useLocalStore((s) => s.snapBeats);
   const setSnapBeats = useLocalStore((s) => s.setSnapBeats);
+  const freeJamSegmentBars = useLocalStore((s) => s.freeJamSegmentBars);
   const showSynthKeyboard = useLocalStore((s) => s.showSynthKeyboard);
   const setShowSynthKeyboard = useLocalStore((s) => s.setShowSynthKeyboard);
   const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
@@ -284,6 +287,12 @@ export function TransportBar({
           e.stopPropagation();
           if (!e.repeat) setSnapBeats(nextTimelineSnapBeats(snapBeats));
           break;
+        case "split-clip-at-playhead":
+          if (!onSplitAtPlayhead || recordBusy) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) onSplitAtPlayhead();
+          break;
         case "cycle-loop-bars": {
           if (recordBusy || isFreeJam) return;
           e.preventDefault();
@@ -360,6 +369,7 @@ export function TransportBar({
     onChangeLoopBars,
     onOpenAudioExport,
     onOpenProjectTransfer,
+    onSplitAtPlayhead,
     onStop,
     onTogglePlay,
     onToggleRecord,
@@ -534,7 +544,9 @@ export function TransportBar({
               !canRecord
                 ? "Arm one of your subtracks to record (R)"
                 : isFreeJam
-                  ? `FreeJam linear record: streams ${FREEJAM_CHUNK_BARS}-bar chunks continuously up to 5:00 so collaborators can join in live (R)`
+                  ? freeJamSegmentBars === "unbounded"
+                    ? "FreeJam unbounded linear record: captures one continuous clip until Stop (up to 5:00 max) (R)"
+                    : `FreeJam linear record: streams ${freeJamSegmentBars}-measure segments continuously up to 5:00 so collaborators can join in live (R)`
                   : recordMode === "continuous"
                     ? "Record into armed subtrack: starts on the next bar, one take per loop pass (R)"
                     : "Record into armed subtrack with 1-bar count-in (R)"
@@ -562,15 +574,23 @@ export function TransportBar({
           </button>
         )}
 
-        {/* Record mode: SyncLoop (Continuous vs Count-in) or FreeJam 4-bar streaming */}
+        {/* Record mode: SyncLoop (Continuous vs Count-in) or FreeJam segment streaming */}
         {isFreeJam ? (
           <div
             data-testid="freejam-stream-badge"
-            title={`FreeJam streams gap-free ${FREEJAM_CHUNK_BARS}-bar chunks to peers while you keep playing (up to 5:00 max)`}
+            title={
+              freeJamSegmentBars === "unbounded"
+                ? "FreeJam records one continuous clip until Stop (auto-splits only before the 25 MB P2P audio ceiling). Change segment length in the bar below."
+                : `FreeJam streams gap-free ${freeJamSegmentBars}-measure segments to peers while you keep playing (up to 5:00 max). Change segment length in the bar below.`
+            }
             className="flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 h-9 text-[11px] font-medium text-emerald-300 whitespace-nowrap"
           >
             <Radio className="h-3.5 w-3.5 shrink-0" />
-            <span>{FREEJAM_CHUNK_BARS}b Stream</span>
+            <span>
+              {freeJamSegmentBars === "unbounded"
+                ? "Unbounded"
+                : `${formatFreeJamSegmentLabel(freeJamSegmentBars)} Stream`}
+            </span>
           </div>
         ) : (
           <div

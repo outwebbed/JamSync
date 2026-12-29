@@ -1,12 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import {
   BEATS_PER_BAR,
+  findMergeNextClip,
   type Clip,
   type ClipResizePatch,
   type MidiQuantizeGrid,
   type Subtrack,
 } from "@jamsync/shared";
-import { CircleDot, Mic, Pencil, Piano, Sparkles, Trash2 } from "lucide-react";
+import {
+  CircleDot,
+  Loader2,
+  Merge,
+  Mic,
+  Pencil,
+  Piano,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 import { ClipBlock, type RemoteDragInfo } from "./ClipBlock";
 import { TakeSelector } from "./TakeSelector";
@@ -41,6 +52,9 @@ interface SubtrackLaneProps {
   onToggleMuteClip?: (clipId: string, muted: boolean) => void;
   onSetClipsMuted?: (changes: Record<string, boolean>) => void;
   onAddSampleMidiClip?: (subtrackId: string) => void;
+  isMerging?: boolean;
+  onSplitClip?: (clipId: string, splitBeat: number) => void;
+  onMergeClips?: (clipIds: string[]) => void;
 }
 
 export function SubtrackLane({
@@ -63,6 +77,9 @@ export function SubtrackLane({
   onToggleMuteClip,
   onSetClipsMuted,
   onAddSampleMidiClip,
+  isMerging = false,
+  onSplitClip,
+  onMergeClips,
 }: SubtrackLaneProps) {
   const laneRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
@@ -70,6 +87,7 @@ export function SubtrackLane({
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(subtrack.name);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
   const armedSubtrackId = useLocalStore((s) => s.armedSubtrackId);
   const setArmedSubtrackId = useLocalStore((s) => s.setArmedSubtrackId);
   const isRecording = useLocalStore((s) => s.isRecording);
@@ -114,6 +132,27 @@ export function SubtrackLane({
     const timer = window.setTimeout(() => setConfirmingDelete(false), 3500);
     return () => window.clearTimeout(timer);
   }, [confirmingDelete]);
+
+  // Prune any selected clip IDs that were deleted, muted, or merged away.
+  useEffect(() => {
+    setSelectedClipIds((prev) => {
+      if (prev.length === 0) return prev;
+      const activeIds = new Set(clips.filter((c) => !c.muted).map((c) => c.id));
+      const next = prev.filter((id) => activeIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [clips]);
+
+  const handleToggleSelectClip = (clipId: string) => {
+    setSelectedClipIds((prev) =>
+      prev.includes(clipId)
+        ? prev.filter((id) => id !== clipId)
+        : [...prev, clipId]
+    );
+  };
+
+  const activeLaneClips = clips.filter((c) => !c.muted);
+  const mergeAllClipIds = activeLaneClips.map((c) => c.id);
 
   const startRename = () => {
     if (!isOwner || !onRenameSubtrack) return;
@@ -190,12 +229,65 @@ export function SubtrackLane({
   };
 
   return (
+    <div className="border-t border-zinc-800/60">
+      {isOwner && selectedClipIds.length > 0 && onMergeClips && (
+        <div
+          data-testid="subtrack-selection-bar"
+          className="flex items-center border-b border-emerald-500/25 bg-emerald-950/35 px-3 py-1 text-[11px]"
+        >
+          <div className="sticky left-3 inline-flex items-center gap-2">
+            <span className="font-medium text-emerald-200">
+              {selectedClipIds.length} segment
+              {selectedClipIds.length === 1 ? "" : "s"} selected on{" "}
+              <span className="text-zinc-100">{subtrack.name}</span>
+            </span>
+            {selectedClipIds.length >= 2 ? (
+              <button
+                type="button"
+                data-testid="merge-selected-clips-btn"
+                disabled={isMerging}
+                onClick={() => {
+                  const ids = [...selectedClipIds];
+                  setSelectedClipIds([]);
+                  onMergeClips(ids);
+                }}
+                onKeyDown={(e) => {
+                  if (e.code === "Space") e.stopPropagation();
+                }}
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-950 transition cursor-pointer"
+              >
+                {isMerging ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Merge className="h-3 w-3" />
+                )}
+                <span>Merge {selectedClipIds.length} Segments</span>
+              </button>
+            ) : (
+              <span className="text-zinc-400">
+                Shift+Click another segment on this lane to merge
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setSelectedClipIds([])}
+              onKeyDown={(e) => {
+                if (e.code === "Space") e.stopPropagation();
+              }}
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70 transition cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+              <span>Clear</span>
+            </button>
+          </div>
+        </div>
+      )}
     <div
       data-testid="subtrack-lane"
       data-subtrack-muted={isSubtrackMuted ? "true" : "false"}
       data-subtrack-soloed={isSubtrackSoloed ? "true" : "false"}
       style={{ minHeight: laneMinHeight }}
-      className="flex border-t border-zinc-800/60 bg-zinc-950/60 hover:bg-zinc-900/30 transition-colors"
+      className="flex bg-zinc-950/60 hover:bg-zinc-900/30 transition-colors"
     >
       {/* Subtrack Left Header */}
       <div
@@ -494,8 +586,17 @@ export function SubtrackLane({
             isOwner={isOwner}
             isSubtrackMuted={isSubtrackMuted}
             isMutedBySubtrackSolo={isMutedByOtherSolo}
+            isSelected={selectedClipIds.includes(clip.id)}
+            mergeNextClip={
+              isOwner ? findMergeNextClip(clip, activeLaneClips) : null
+            }
+            mergeAllClipIds={isOwner ? mergeAllClipIds : []}
+            isMerging={isMerging}
             laneRef={laneRef}
             remoteDrag={remoteDragsByClipId[clip.id] ?? null}
+            onToggleSelect={isOwner ? handleToggleSelectClip : undefined}
+            onSplitClip={isOwner ? onSplitClip : undefined}
+            onMergeClips={isOwner ? onMergeClips : undefined}
             onDragPreview={onDragPreview}
             onCommitMove={onCommitMoveClip}
             onCommitResize={onCommitResizeClip}
@@ -506,6 +607,7 @@ export function SubtrackLane({
           />
         ))}
       </div>
+    </div>
     </div>
   );
 }

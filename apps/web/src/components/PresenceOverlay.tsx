@@ -1,13 +1,18 @@
 import {
+  FREEJAM_SEGMENT_OPTIONS,
   TIMELINE_SNAP_BEATS_BY_GRID,
   TIMELINE_SNAP_GRIDS,
   formatBarBeat,
+  formatFreeJamSegmentLabel,
+  type FreeJamSegmentBars,
   type PartnerMuteMode,
+  type SessionMode,
   type TimelineSnapGrid,
   type UserAwareness,
 } from "@jamsync/shared";
 import {
   Grid3X3,
+  Layers,
   MoveHorizontal,
   Radio,
   Users,
@@ -20,6 +25,7 @@ interface PresenceOverlayProps {
   users: UserAwareness[];
   currentUserId: string;
   partnerClipIds: string[];
+  sessionMode?: SessionMode;
 }
 
 const PARTNER_MUTE_OPTIONS: {
@@ -70,6 +76,7 @@ export function PresenceOverlay({
   users,
   currentUserId,
   partnerClipIds,
+  sessionMode = "syncloop",
 }: PresenceOverlayProps) {
   const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
   const partnerMuteCutoffAt = useLocalStore((s) => s.partnerMuteCutoffAt);
@@ -79,6 +86,15 @@ export function PresenceOverlay({
   const setPartnerMuteMode = useLocalStore((s) => s.setPartnerMuteMode);
   const snapBeats = useLocalStore((s) => s.snapBeats);
   const setSnapBeats = useLocalStore((s) => s.setSnapBeats);
+  const freeJamSegmentBars = useLocalStore((s) => s.freeJamSegmentBars);
+  const setFreeJamSegmentBars = useLocalStore((s) => s.setFreeJamSegmentBars);
+  const recordBusy = useLocalStore(
+    (s) =>
+      s.recordStarting ||
+      s.isRecording ||
+      s.countInBeat !== null ||
+      s.armedStartBeat !== null
+  );
 
   // Deduplicate by userId (in case of rapid reconnect)
   const uniqueUsers = Array.from(
@@ -139,8 +155,56 @@ export function PresenceOverlay({
         })}
       </div>
 
-      {/* Right: Local Snap Grid selector (1/4, 1/8, 1/16) + 3-tiered Partner Mute toggle */}
+      {/* Right: FreeJam Segment Length (FreeJam only) + Local Snap Grid + Partner Mute */}
       <div className="flex items-center gap-2 flex-wrap max-w-full">
+        {sessionMode === "freejam" && (
+          <div
+            data-testid="freejam-segment-group"
+            className="inline-flex flex-wrap items-center gap-1 max-w-full rounded-md border border-emerald-500/35 bg-zinc-950/80 p-0.5"
+            role="group"
+            aria-label="FreeJam recording segment length"
+            title={
+              recordBusy
+                ? "Stop recording to change FreeJam segment length"
+                : "Length of each recorded segment streamed while jamming in FreeJam mode (1b default, or Unbounded single clip)"
+            }
+          >
+            <span className="inline-flex items-center gap-1 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+              <Layers className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+              <span>Segment</span>
+            </span>
+            {FREEJAM_SEGMENT_OPTIONS.map((seg: FreeJamSegmentBars) => {
+              const active = freeJamSegmentBars === seg;
+              const label = formatFreeJamSegmentLabel(seg);
+              return (
+                <button
+                  key={String(seg)}
+                  type="button"
+                  data-testid={`freejam-segment-${seg}`}
+                  aria-pressed={active}
+                  disabled={recordBusy}
+                  title={
+                    seg === "unbounded"
+                      ? "Record continuously as one single clip until Stop (auto-splits only before the 25 MB P2P audio ceiling)"
+                      : `Stream a new FreeJam clip every ${seg} measure${seg === 1 ? "" : "s"} while you keep playing`
+                  }
+                  onClick={() => setFreeJamSegmentBars(seg)}
+                  onKeyDown={(e) => {
+                    if (e.code === "Space") e.stopPropagation();
+                  }}
+                  className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    active
+                      ? "bg-emerald-500 text-zinc-950 font-semibold"
+                      : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/70"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div
           data-testid="grid-snap-group"
           className="inline-flex flex-wrap items-center gap-1 max-w-full rounded-md border border-zinc-800 bg-zinc-950/80 p-0.5"
