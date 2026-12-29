@@ -18,10 +18,14 @@ import {
 } from "lucide-react";
 import {
   clampClipStartBeat,
+  computeClipMidpointSplitBeat,
+  computeClipSplitBeat,
   computeResizedClipBounds,
   expandMidiClipNotes,
   formatBarBeat,
+  getClipFirstCycleBeats,
   getClipLoopCycleBeats,
+  getClipLoopStartBeats,
   getClipSourceDurationBeats,
   getClipSourceOffsetBeats,
   isClipMutedByPartnerMode,
@@ -52,8 +56,15 @@ interface ClipBlockProps {
   isOwner: boolean;
   isSubtrackMuted?: boolean;
   isMutedBySubtrackSolo?: boolean;
+  isSelected?: boolean;
+  mergeNextClip?: Clip | null;
+  mergeAllClipIds?: string[];
+  isMerging?: boolean;
   laneRef: RefObject<HTMLDivElement | null>;
   remoteDrag?: RemoteDragInfo | null;
+  onToggleSelect?: (clipId: string) => void;
+  onSplitClip?: (clipId: string, splitBeat: number) => void;
+  onMergeClips?: (clipIds: string[]) => void;
   onDragPreview?: (
     clipId: string,
     previewStartBeat: number | null,
@@ -141,12 +152,14 @@ function WaveformCanvas({
   peaks,
   color,
   sourceOffsetBeats,
+  sourceLoopStartBeats,
   sourceDurationBeats,
   displayDurationBeats,
 }: {
   peaks: number[];
   color: string;
   sourceOffsetBeats: number;
+  sourceLoopStartBeats: number;
   sourceDurationBeats: number;
   displayDurationBeats: number;
 }) {
@@ -195,7 +208,9 @@ function WaveformCanvas({
 
       const safeSourceDur = Math.max(0.25, sourceDurationBeats);
       const safeOffset = Math.max(0, Math.min(safeSourceDur - 0.25, sourceOffsetBeats));
-      const cycleBeats = Math.max(0.25, safeSourceDur - safeOffset);
+      const safeLoopStart = Math.max(0, Math.min(safeSourceDur - 0.25, sourceLoopStartBeats));
+      const firstCycleBeats = Math.max(0.25, safeSourceDur - safeOffset);
+      const repeatCycleBeats = Math.max(0.25, safeSourceDur - safeLoopStart);
       const safeDisplayDur = Math.max(0.25, displayDurationBeats);
 
       // Scale bar resolution proportionally with rendered width so trimmed & looped waveforms stay crisp.
@@ -208,8 +223,10 @@ function WaveformCanvas({
 
       for (let i = 0; i < barCount; i++) {
         const beatInClip = ((i + 0.5) / barCount) * safeDisplayDur;
-        const beatInCycle = beatInClip % cycleBeats;
-        const sourceBeat = safeOffset + beatInCycle;
+        const sourceBeat =
+          beatInClip < firstCycleBeats
+            ? safeOffset + beatInClip
+            : safeLoopStart + ((beatInClip - firstCycleBeats) % repeatCycleBeats);
         const peakIdx = Math.min(
           peaks.length - 1,
           Math.max(0, Math.floor((sourceBeat / safeSourceDur) * peaks.length))
@@ -220,17 +237,17 @@ function WaveformCanvas({
         ctx.fillRect(x, midY - barHalfHeight, barWidth, barHalfHeight * 2);
       }
 
-      // Draw subtle dashed loop-seam dividers when stretched beyond one source cycle.
-      if (safeDisplayDur > cycleBeats + 1e-3) {
+      // Draw subtle dashed loop-seam dividers when stretched beyond the first pass.
+      if (safeDisplayDur > firstCycleBeats + 1e-3) {
         ctx.globalAlpha = 0.7;
         ctx.strokeStyle = "#f4f4f5";
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 3]);
         let seamCount = 0;
         for (
-          let seamBeat = cycleBeats;
+          let seamBeat = firstCycleBeats;
           seamBeat < safeDisplayDur - 1e-3 && seamCount < 256;
-          seamBeat += cycleBeats, seamCount += 1
+          seamBeat += repeatCycleBeats, seamCount += 1
         ) {
           const seamX = Math.round((seamBeat / safeDisplayDur) * width) + 0.5;
           ctx.beginPath();
@@ -248,7 +265,14 @@ function WaveformCanvas({
     const observer = new ResizeObserver(draw);
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [peaks, color, sourceOffsetBeats, sourceDurationBeats, displayDurationBeats]);
+  }, [
+    peaks,
+    color,
+    sourceOffsetBeats,
+    sourceLoopStartBeats,
+    sourceDurationBeats,
+    displayDurationBeats,
+  ]);
 
   return <canvas ref={canvasRef} className="w-full h-full block" />;
 }
@@ -260,8 +284,15 @@ export function ClipBlock({
   isOwner,
   isSubtrackMuted = false,
   isMutedBySubtrackSolo = false,
+  isSelected = false,
+  mergeNextClip = null,
+  mergeAllClipIds = [],
+  isMerging = false,
   laneRef,
   remoteDrag = null,
+  onToggleSelect,
+  onSplitClip,
+  onMergeClips,
   onDragPreview,
   onCommitMove,
   onCommitResize,
@@ -496,15 +527,48 @@ export function ClipBlock({
     Math.max(1.5, (displayDurationBeats / totalBeats) * 100)
   );
 
-  const cycleBeats = getClipLoopCycleBeats({
+  const displaySourceLoopStartBeats =
+    Math.abs(displaySourceOffsetBeats - committedSourceOffsetBeats) > 1e-4
+      ? displaySourceOffsetBeats
+      : getClipLoopStartBeats(clip);
+
+  const firstCycleBeats = getClipFirstCycleBeats({
     durationBeats: displayDurationBeats,
     sourceOffsetBeats: displaySourceOffsetBeats,
     sourceDurationBeats,
   });
-  const isSelfLooped = displayDurationBeats > cycleBeats + 1e-3;
+  const cycleBeats = getClipLoopCycleBeats({
+    durationBeats: displayDurationBeats,
+    sourceOffsetBeats: displaySourceOffsetBeats,
+    sourceLoopStartBeats: displaySourceLoopStartBeats,
+    sourceDurationBeats,
+  });
+  const isSelfLooped = displayDurationBeats > firstCycleBeats + 1e-3;
   const repeatLabel = isSelfLooped
     ? formatRepeatFactor(displayDurationBeats, cycleBeats)
     : null;
+
+  const [livePlayheadSplitBeat, setLivePlayheadSplitBeat] = useState<
+    number | null
+  >(null);
+
+  useEffect(() => {
+    if (!menuOpen || !isOwner || clip.muted || !onSplitClip) {
+      setLivePlayheadSplitBeat(null);
+      return;
+    }
+    const refresh = () => {
+      const next = computeClipSplitBeat(
+        clip,
+        audioEngine.getCurrentBeat(),
+        snapBeats
+      );
+      setLivePlayheadSplitBeat((prev) => (prev === next ? prev : next));
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 100);
+    return () => window.clearInterval(timer);
+  }, [clip, isOwner, menuOpen, onSplitClip, snapBeats]);
 
   const handleResetLength = () => {
     if (!onCommitResize) return;
@@ -674,10 +738,19 @@ export function ClipBlock({
     }
   };
 
-    const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (!isOwner || e.button !== 0 || editingName || resizeOriginRef.current) return;
     // Ignore clicks on action buttons, resize handles, or inline rename inputs
     if ((e.target as HTMLElement).closest("button, input")) return;
+
+    // Shift+Click or Ctrl/Cmd+Click toggles multi-selection for merging clips
+    if ((e.shiftKey || e.ctrlKey || e.metaKey) && !clip.muted && onToggleSelect) {
+      e.preventDefault();
+      e.stopPropagation();
+      sequenceDraggedRef.current = true;
+      onToggleSelect(clip.id);
+      return;
+    }
 
     const laneEl = laneRef.current;
     if (!laneEl) return;
@@ -753,7 +826,7 @@ export function ClipBlock({
   };
 
   const handleDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
-    if (!hasActionsMenu || sequenceDraggedRef.current) return;
+    if (!hasActionsMenu || sequenceDraggedRef.current || e.shiftKey || e.ctrlKey || e.metaKey) return;
     if ((e.target as HTMLElement).closest("button, input")) return;
     e.stopPropagation();
     setMenuOpen(true);
@@ -793,11 +866,12 @@ export function ClipBlock({
         title={
           hasActionsMenu
             ? canQuantizeClip
-              ? "Drag to move · Drag edges to trim or stretch-loop · Double-click for settings & quantize"
-              : "Drag to move · Drag edges to trim or stretch-loop · Double-click for clip settings"
+              ? "Drag to move · Drag edges to trim/loop · Double-click for split, merge & quantize · Shift+Click to multi-select"
+              : "Drag to move · Drag edges to trim/loop · Double-click for split, merge & settings · Shift+Click to multi-select"
             : undefined
         }
         data-clip-id={clip.id}
+        data-selected={isSelected ? "true" : "false"}
         data-start-beat={clip.startBeat}
         data-duration-beats={clip.durationBeats}
         data-source-offset-beats={committedSourceOffsetBeats}
@@ -822,13 +896,15 @@ export function ClipBlock({
         className={`group absolute ${clip.muted ? "" : "top-1 bottom-1"} rounded-md border select-none transition-shadow ${
           isOwner ? "cursor-grab active:cursor-grabbing" : "cursor-default"
         } ${
-          isBeingDragged
-            ? "z-20 shadow-xl ring-2 ring-white/40 opacity-95"
-            : clip.muted
-              ? `z-30 ${isLocallyMuted ? "opacity-45 grayscale-[35%]" : "opacity-60"}`
-              : isLocallyMuted
-                ? "z-10 hover:z-20 focus-within:z-20 opacity-45 grayscale-[35%]"
-                : "z-10 hover:z-20 focus-within:z-20"
+          isSelected
+            ? "z-20 ring-2 ring-emerald-400 shadow-lg shadow-emerald-500/20"
+            : isBeingDragged
+              ? "z-20 shadow-xl ring-2 ring-white/40 opacity-95"
+              : clip.muted
+                ? `z-30 ${isLocallyMuted ? "opacity-45 grayscale-[35%]" : "opacity-60"}`
+                : isLocallyMuted
+                  ? "z-10 hover:z-20 focus-within:z-20 opacity-45 grayscale-[35%]"
+                  : "z-10 hover:z-20 focus-within:z-20"
         } ${
           isPendingNextLoop && !isBeingDragged
             ? "animate-pending-loop border-amber-400"
@@ -1017,6 +1093,7 @@ export function ClipBlock({
                 peaks={clip.peaks ?? []}
                 color={color}
                 sourceOffsetBeats={displaySourceOffsetBeats}
+                sourceLoopStartBeats={displaySourceLoopStartBeats}
                 sourceDurationBeats={sourceDurationBeats}
                 displayDurationBeats={displayDurationBeats}
               />
@@ -1031,15 +1108,16 @@ export function ClipBlock({
                     startBeat: displayStartBeat,
                     durationBeats: displayDurationBeats,
                     sourceOffsetBeats: displaySourceOffsetBeats,
+                    sourceLoopStartBeats: displaySourceLoopStartBeats,
                     sourceDurationBeats,
                     midiNotes: clip.midiNotes,
                   },
                   loopBars
                 );
                 const seamPcts: number[] = [];
-                if (displayDurationBeats > cycleBeats + 1e-3) {
+                if (displayDurationBeats > firstCycleBeats + 1e-3) {
                   for (
-                    let seam = cycleBeats;
+                    let seam = firstCycleBeats;
                     seam < displayDurationBeats - 1e-3 && seamPcts.length < 256;
                     seam += cycleBeats
                   ) {
@@ -1139,30 +1217,88 @@ export function ClipBlock({
         )}
 
         {/* Always-reachable owner clip menu trigger rendered outside the clipped header */}
-        {hasActionsMenu && (
-          <QuantizePopover
-            clipId={clip.id}
-            clipName={clipDisplayName}
-            noteCount={clip.midiNotes?.length ?? 0}
-            canQuantize={canQuantizeClip}
-            activeGrid={clip.quantizeGrid}
-            activeSwing={clip.quantizeSwing ?? 0}
-            muted={Boolean(clip.muted)}
-            compact={Boolean(clip.muted)}
-            anchorLeft={displayLeftPct < 3 && displayWidthPct < 6}
-            open={menuOpen}
-            onOpenChange={setMenuOpen}
-            onQuantize={onQuantize}
-            onRename={onRename ? startRename : undefined}
-            onResetLength={canResetLength ? handleResetLength : undefined}
-            onToggleMute={
-              onToggleMute
-                ? () => onToggleMute(clip.id, !clip.muted)
-                : undefined
-            }
-            onDelete={onDelete ? () => onDelete(clip.id) : undefined}
-          />
-        )}
+        {hasActionsMenu && (() => {
+          const playheadSplitBeat =
+            menuOpen && isOwner && !clip.muted && onSplitClip
+              ? livePlayheadSplitBeat
+              : null;
+          const halfSplitBeat =
+            isOwner && !clip.muted && onSplitClip
+              ? computeClipMidpointSplitBeat(clip, snapBeats)
+              : null;
+          return (
+            <QuantizePopover
+              clipId={clip.id}
+              clipName={clipDisplayName}
+              noteCount={clip.midiNotes?.length ?? 0}
+              canQuantize={canQuantizeClip}
+              activeGrid={clip.quantizeGrid}
+              activeSwing={clip.quantizeSwing ?? 0}
+              muted={Boolean(clip.muted)}
+              compact={Boolean(clip.muted)}
+              anchorLeft={displayLeftPct < 3 && displayWidthPct < 6}
+              open={menuOpen}
+              onOpenChange={setMenuOpen}
+              onQuantize={onQuantize}
+              onRename={onRename ? startRename : undefined}
+              onResetLength={canResetLength ? handleResetLength : undefined}
+              splitPlayheadLabel={
+                playheadSplitBeat !== null
+                  ? formatBarBeat(playheadSplitBeat)
+                  : undefined
+              }
+              onSplitAtPlayhead={
+                playheadSplitBeat !== null && onSplitClip
+                  ? () => {
+                      const currentSplitBeat = computeClipSplitBeat(
+                        clip,
+                        audioEngine.getCurrentBeat(),
+                        snapBeats
+                      );
+                      if (currentSplitBeat === null) {
+                        useLocalStore
+                          .getState()
+                          .setStatusMessage(
+                            "Playhead is no longer inside this clip to split."
+                          );
+                        return;
+                      }
+                      onSplitClip(clip.id, currentSplitBeat);
+                    }
+                  : undefined
+              }
+              splitHalfLabel={
+                halfSplitBeat !== null ? formatBarBeat(halfSplitBeat) : undefined
+              }
+              onSplitInHalf={
+                halfSplitBeat !== null && onSplitClip
+                  ? () => onSplitClip(clip.id, halfSplitBeat)
+                  : undefined
+              }
+              mergeNextLabel={mergeNextClip ? "Merge + Next" : undefined}
+              onMergeWithNext={
+                isOwner && !clip.muted && mergeNextClip && onMergeClips
+                  ? () => onMergeClips([clip.id, mergeNextClip.id])
+                  : undefined
+              }
+              mergeAllCount={
+                isOwner && !clip.muted ? mergeAllClipIds.length : 0
+              }
+              onMergeAllOnLane={
+                isOwner && !clip.muted && mergeAllClipIds.length >= 2 && onMergeClips
+                  ? () => onMergeClips(mergeAllClipIds)
+                  : undefined
+              }
+              isMerging={isMerging}
+              onToggleMute={
+                onToggleMute
+                  ? () => onToggleMute(clip.id, !clip.muted)
+                  : undefined
+              }
+              onDelete={onDelete ? () => onDelete(clip.id) : undefined}
+            />
+          );
+        })()}
       </div>
     </>
   );

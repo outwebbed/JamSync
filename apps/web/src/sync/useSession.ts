@@ -5,7 +5,9 @@ import {
   DEFAULT_SESSION_MODE,
   clampBpm,
   clampQuantizeSwing,
+  getClipLoopStartBeats,
   getClipSourceDurationBeats,
+  getClipSourceOffsetBeats,
   maxFreeJamBars,
   parseSessionMode,
   quantizeMidiNotes,
@@ -353,7 +355,9 @@ export function useSession({
       const track = client.tracksMap.get(userId);
       if (!track || track.subtrackIds.length <= 1) return false;
 
-      const ownedAudioUrls: string[] = [];
+      const ownedAudioEntries: Array<{ url: string; hash?: string }> = [];
+      const survivingUrls = new Set<string>();
+      const survivingHashes = new Set<string>();
       client.doc.transact(() => {
         const toDelete: string[] = [];
         client.clipsMap.forEach((clip, clipId) => {
@@ -364,7 +368,10 @@ export function useSession({
               clip.audioUrl &&
               !clip.audioUrl.startsWith("blob:")
             ) {
-              ownedAudioUrls.push(clip.audioUrl);
+              ownedAudioEntries.push({
+                url: clip.audioUrl,
+                hash: clip.audioHash,
+              });
             }
           }
         });
@@ -376,11 +383,24 @@ export function useSession({
           ...track,
           subtrackIds: track.subtrackIds.filter((id) => id !== subtrackId),
         });
+        client.clipsMap.forEach((other) => {
+          if (other.audioUrl) survivingUrls.add(other.audioUrl);
+          if (other.audioHash) survivingHashes.add(other.audioHash);
+        });
       });
 
       if (HAS_SERVER && roomKey.length === 0) {
-        for (const audioUrl of ownedAudioUrls) {
-          void fetch(resolveAudioUrl(audioUrl), { method: "DELETE" }).catch(
+        const deletedUrls = new Set<string>();
+        for (const item of ownedAudioEntries) {
+          if (
+            deletedUrls.has(item.url) ||
+            survivingUrls.has(item.url) ||
+            (item.hash && survivingHashes.has(item.hash))
+          ) {
+            continue;
+          }
+          deletedUrls.add(item.url);
+          void fetch(resolveAudioUrl(item.url), { method: "DELETE" }).catch(
             () => undefined
           );
         }
@@ -449,17 +469,53 @@ export function useSession({
     [userId]
   );
 
-  /** Attach the server copy of a take once its upload finishes. */
+  /**
+   * Attach the server copy of a take once its upload finishes, propagating it to
+   * any surviving sibling split clips that share the same source `audioHash`.
+   */
   const setClipAudioUrl = useCallback(
-    (clipId: string, audioUrl: string) => {
+    (clipId: string, audioUrl: string, audioHash?: string) => {
       const client = clientRef.current;
-      const existing = client?.clipsMap.get(clipId);
-      if (!client || !existing || existing.ownerId !== userId) return;
+      if (!client) return;
+      const existing = client.clipsMap.get(clipId);
+      const targetHash = audioHash ?? existing?.audioHash;
+      let attachedCount = 0;
+
       client.doc.transact(() => {
-        client.clipsMap.set(clipId, { ...existing, audioUrl });
+        if (existing && existing.ownerId === userId) {
+          client.clipsMap.set(clipId, { ...existing, audioUrl });
+          attachedCount += 1;
+        }
+        if (targetHash) {
+          client.clipsMap.forEach((other, otherId) => {
+            if (
+              otherId !== clipId &&
+              other.ownerId === userId &&
+              other.type === "audio" &&
+              other.audioHash === targetHash &&
+              !other.audioUrl
+            ) {
+              client.clipsMap.set(otherId, { ...other, audioUrl });
+              attachedCount += 1;
+            }
+          });
+        }
       });
+
+      // If every clip referencing this upload was deleted before the upload
+      // completed, clean up the orphaned server copy.
+      if (
+        attachedCount === 0 &&
+        HAS_SERVER &&
+        roomKey.length === 0 &&
+        !audioUrl.startsWith("blob:")
+      ) {
+        void fetch(resolveAudioUrl(audioUrl), { method: "DELETE" }).catch(
+          () => undefined
+        );
+      }
     },
-    [userId]
+    [roomKey, userId]
   );
 
   /**
@@ -557,13 +613,20 @@ export function useSession({
         Math.max(0.25, Math.min(loopLen - startBeat, patch.durationBeats)).toFixed(4)
       );
 
+      const prevOffset = getClipSourceOffsetBeats(existing);
+      const offsetChanged = Math.abs(sourceOffsetBeats - prevOffset) > 1e-4;
+      const { sourceLoopStartBeats: prevLoopStart, ...baseWithoutLoopStart } = existing;
+
       client.doc.transact(() => {
         client.clipsMap.set(clipId, {
-          ...existing,
+          ...baseWithoutLoopStart,
           startBeat,
           durationBeats,
           sourceOffsetBeats,
           sourceDurationBeats,
+          ...(!offsetChanged && prevLoopStart !== undefined
+            ? { sourceLoopStartBeats: prevLoopStart }
+            : {}),
         });
       });
     },
@@ -647,6 +710,7 @@ export function useSession({
       const existing = client.clipsMap.get(clipId);
       if (!existing || existing.ownerId !== userId) return;
 
+      let stillReferenced = false;
       client.doc.transact(() => {
         client.clipsMap.delete(clipId);
         const sub = client.subtracksMap.get(existing.subtrackId);
@@ -656,10 +720,22 @@ export function useSession({
             clipIds: sub.clipIds.filter((id) => id !== clipId),
           });
         }
+        if (existing.type === "audio" && (existing.audioUrl || existing.audioHash)) {
+          client.clipsMap.forEach((other) => {
+            if (
+              (existing.audioUrl && other.audioUrl === existing.audioUrl) ||
+              (existing.audioHash && other.audioHash === existing.audioHash)
+            ) {
+              stillReferenced = true;
+            }
+          });
+        }
       });
 
-      // Best-effort server blob cleanup for open-room audio clips only
+      // Best-effort server blob cleanup for open-room audio clips only when no
+      // sibling split clip still references the same audio URL or source hash.
       if (
+        !stillReferenced &&
         HAS_SERVER &&
         roomKey.length === 0 &&
         existing.type === "audio" &&
@@ -670,6 +746,148 @@ export function useSession({
           () => undefined
         );
       }
+    },
+    [roomKey, userId]
+  );
+
+  /**
+   * Atomically replace one or more owned clips on a subtrack with new clip(s)
+   * (used by Clip Split and Clip Merge so peers never observe partial states).
+   * Optional `guards` reject stale async merges if source clips or tempo changed.
+   */
+  const replaceClipsOnSubtrack = useCallback(
+    (
+      subtrackId: string,
+      removeClipIds: string[],
+      insertClips: Clip[],
+      guards?: {
+        expectedClips?: readonly Clip[];
+        expectedBpm?: number;
+      }
+    ): boolean => {
+      const client = clientRef.current;
+      if (!client || removeClipIds.length === 0 || insertClips.length === 0) {
+        return false;
+      }
+      const sub = client.subtracksMap.get(subtrackId);
+      if (!sub || sub.parentId !== userId) return false;
+
+      const removeSet = new Set(removeClipIds);
+      const expectedById = new Map(
+        (guards?.expectedClips ?? []).map((c) => [c.id, c])
+      );
+      const removedAudioEntries: Array<{ url: string; hash?: string }> = [];
+
+      const now = Date.now();
+      const stamped = insertClips.map((c) =>
+        c.createdAt === undefined ? { ...c, createdAt: now } : c
+      );
+
+      let committed = false;
+      const stillReferencedUrls = new Set<string>();
+      const stillReferencedHashes = new Set<string>();
+
+      client.doc.transact(() => {
+        const currentSub = client.subtracksMap.get(subtrackId);
+        if (!currentSub || currentSub.parentId !== userId) return;
+
+        if (guards?.expectedBpm !== undefined) {
+          const rawBpm = client.metaMap.get("bpm");
+          const currentBpm = clampBpm(
+            typeof rawBpm === "number" && Number.isFinite(rawBpm)
+              ? rawBpm
+              : DEFAULT_BPM
+          );
+          if (currentBpm !== clampBpm(guards.expectedBpm)) {
+            return;
+          }
+        }
+
+        for (const id of removeSet) {
+          const existing = client.clipsMap.get(id);
+          if (
+            !existing ||
+            existing.ownerId !== userId ||
+            existing.subtrackId !== subtrackId
+          ) {
+            return;
+          }
+          const expected = expectedById.get(id);
+          if (expected) {
+            if (
+              existing.type !== expected.type ||
+              Boolean(existing.muted) !== Boolean(expected.muted) ||
+              Math.abs(existing.startBeat - expected.startBeat) > 1e-4 ||
+              Math.abs(existing.durationBeats - expected.durationBeats) > 1e-4 ||
+              Math.abs(
+                getClipSourceOffsetBeats(existing) -
+                  getClipSourceOffsetBeats(expected)
+              ) > 1e-4 ||
+              Math.abs(
+                getClipLoopStartBeats(existing) - getClipLoopStartBeats(expected)
+              ) > 1e-4 ||
+              Math.abs(
+                getClipSourceDurationBeats(existing) -
+                  getClipSourceDurationBeats(expected)
+              ) > 1e-4 ||
+              (existing.audioHash ?? "") !== (expected.audioHash ?? "")
+            ) {
+              return;
+            }
+          }
+          if (
+            existing.type === "audio" &&
+            existing.audioUrl &&
+            !existing.audioUrl.startsWith("blob:")
+          ) {
+            removedAudioEntries.push({
+              url: existing.audioUrl,
+              hash: existing.audioHash,
+            });
+          }
+        }
+
+        for (const id of removeSet) {
+          client.clipsMap.delete(id);
+        }
+        for (const clip of stamped) {
+          client.clipsMap.set(clip.id, clip);
+        }
+        const remainingIds = currentSub.clipIds.filter((id) => !removeSet.has(id));
+        const insertedIds = stamped.map((c) => c.id);
+        const nextIds = Array.from(new Set([...remainingIds, ...insertedIds]));
+        client.subtracksMap.set(subtrackId, {
+          ...currentSub,
+          clipIds: nextIds,
+        });
+
+        if (removedAudioEntries.length > 0) {
+          client.clipsMap.forEach((c) => {
+            if (c.audioUrl) stillReferencedUrls.add(c.audioUrl);
+            if (c.audioHash) stillReferencedHashes.add(c.audioHash);
+          });
+        }
+        committed = true;
+      });
+
+      if (committed && HAS_SERVER && roomKey.length === 0) {
+        const deletedUrls = new Set<string>();
+        for (const item of removedAudioEntries) {
+          if (
+            deletedUrls.has(item.url) ||
+            stillReferencedUrls.has(item.url) ||
+            (item.hash && stillReferencedHashes.has(item.hash))
+          ) {
+            continue;
+          }
+          deletedUrls.add(item.url);
+          void fetch(resolveAudioUrl(item.url), { method: "DELETE" }).catch(
+            () => undefined
+          );
+        }
+      }
+
+      return committed;
     },
     [roomKey, userId]
   );
@@ -876,6 +1094,7 @@ export function useSession({
     resizeClip,
     quantizeClip,
     deleteClip,
+    replaceClipsOnSubtrack,
     importProject,
     updateAwareness,
   };

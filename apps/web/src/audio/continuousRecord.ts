@@ -1,14 +1,17 @@
 import * as Tone from "tone";
 import {
   BEATS_PER_BAR,
-  FREEJAM_CHUNK_BARS,
+  DEFAULT_FREEJAM_SEGMENT_BARS,
   beatsToSeconds,
   maxFreeJamBars,
   secondsToBeats,
   totalLoopBeats,
+  type FreeJamSegmentBars,
   type MidiNote,
   type SessionMode,
 } from "@jamsync/shared";
+import { useLocalStore } from "../store/useLocalStore";
+import { P2P_LIMITS } from "../sync/p2pConfig";
 import { audioEngine } from "./engine";
 import { getCompensationSec } from "./latency";
 import { externalBridge } from "./midiBridge";
@@ -61,6 +64,7 @@ interface Pass {
 interface Session {
   kind: "audio" | "midi";
   mode: SessionMode;
+  segmentBars: FreeJamSegmentBars;
   hooks: ContinuousHooks;
   bpm: number;
   loopLen: number;
@@ -107,12 +111,13 @@ class ContinuousRecorder {
     const session: Session = {
       kind,
       mode: "syncloop",
+      segmentBars: DEFAULT_FREEJAM_SEGMENT_BARS,
       hooks,
       // Set just before the start beat is scheduled.
       bpm: 0,
       loopLen: 0,
       maxBeats: 0,
-      chunkBeats: FREEJAM_CHUNK_BARS * BEATS_PER_BAR,
+      chunkBeats: BEATS_PER_BAR,
       compSec: 0,
       capture: null,
       releaseMic: null,
@@ -152,12 +157,35 @@ class ContinuousRecorder {
       // Read these only now: the permission prompt can outlast a peer's tempo or
       // loop change, and a suspended context reports no output latency.
       session.mode = audioEngine.getSessionMode();
+      session.segmentBars = useLocalStore.getState().freeJamSegmentBars;
       session.bpm = audioEngine.getBpm();
       session.loopLen = totalLoopBeats(audioEngine.getLoopBars());
       session.maxBeats =
         session.mode === "freejam"
           ? totalLoopBeats(maxFreeJamBars(session.bpm))
           : session.loopLen;
+      if (session.segmentBars === "unbounded") {
+        if (kind === "audio" && session.capture) {
+          // Keep unbounded audio captures under the 25 MiB P2P blob cap (~22 MiB target)
+          // by automatically rolling cleanly onto a new bar-aligned clip only if needed.
+          const channelCount = externalBridge.shouldCaptureStereo() ? 2 : 1;
+          const bytesPerSec = session.capture.sampleRate * channelCount * 2;
+          const safeBytes = Math.floor(P2P_LIMITS.MAX_AUDIO_BLOB_BYTES * 0.88);
+          const safeSec = safeBytes / Math.max(1, bytesPerSec);
+          const safeBars = Math.max(
+            4,
+            Math.floor(secondsToBeats(safeSec, session.bpm) / BEATS_PER_BAR)
+          );
+          session.chunkBeats = Math.min(
+            session.maxBeats,
+            safeBars * BEATS_PER_BAR
+          );
+        } else {
+          session.chunkBeats = session.maxBeats;
+        }
+      } else {
+        session.chunkBeats = session.segmentBars * BEATS_PER_BAR;
+      }
       session.compSec =
         kind === "audio"
           ? getCompensationSec() + externalBridge.getExtraLatencySec()
@@ -254,11 +282,15 @@ class ContinuousRecorder {
   private scheduleNextFreeJamChunk(session: Session): void {
     const pass = session.pass;
     if (this.session !== session || !pass) return;
-    // Align chunk boundaries to the global 4-bar FreeJam grid so collaborators
-    // who jump in on any bar line stream cleanly aligned sequential chunks.
-    const alignedNext =
-      (Math.floor(pass.beat / session.chunkBeats) + 1) * session.chunkBeats;
-    const boundaryBeat = Math.min(session.maxBeats, alignedNext);
+    // In Unbounded mode, record one continuous clip until Stop (rolling only at
+    // the 5-minute ceiling or before exceeding the 25 MiB P2P audio blob limit).
+    // For fixed bar segments (1b/2b/4b/6b/8b), align boundaries to the global bar
+    // grid so collaborators who jump in mid-jam stream cleanly aligned segments.
+    const nextTarget =
+      session.segmentBars === "unbounded"
+        ? pass.beat + session.chunkBeats
+        : (Math.floor(pass.beat / session.chunkBeats) + 1) * session.chunkBeats;
+    const boundaryBeat = Math.min(session.maxBeats, nextTarget);
     if (boundaryBeat <= pass.beat) {
       void this.stop();
       return;

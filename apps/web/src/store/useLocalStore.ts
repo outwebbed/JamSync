@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import {
+  parseFreeJamSegmentBars,
   parseTimelineSnapBeats,
+  type FreeJamSegmentBars,
   type PartnerMuteMode,
   type TimelineSnapBeats,
 } from "@jamsync/shared";
@@ -31,6 +33,7 @@ interface LocalState {
   recordStarting: boolean; // continuous mode: waiting for audio / mic permission
   armedSubtrackId: string | null;
   snapBeats: TimelineSnapBeats;
+  freeJamSegmentBars: FreeJamSegmentBars;
   showSynthKeyboard: boolean;
   keyboardKeyCount: KeyboardViewSize;
   keyboardOctaveShift: number;
@@ -58,6 +61,7 @@ interface LocalState {
   setRecordStarting: (starting: boolean) => void;
   setArmedSubtrackId: (subtrackId: string | null) => void;
   setSnapBeats: (snap: TimelineSnapBeats) => void;
+  setFreeJamSegmentBars: (seg: FreeJamSegmentBars) => void;
   setShowSynthKeyboard: (show: boolean) => void;
   setKeyboardKeyCount: (count: KeyboardViewSize) => void;
   setKeyboardOctaveShift: (shift: number) => void;
@@ -93,6 +97,9 @@ export const useLocalStore = create<LocalState>((set) => ({
   recordStarting: false,
   armedSubtrackId: null,
   snapBeats: parseTimelineSnapBeats(readPref("jamsync_snap_beats")),
+  freeJamSegmentBars: parseFreeJamSegmentBars(
+    readPref("jamsync_freejam_segment_bars")
+  ),
   showSynthKeyboard: false,
   keyboardKeyCount: parseKeyboardViewSize(readPref("jamsync_keyboard_keys")),
   keyboardOctaveShift: 0,
@@ -128,6 +135,10 @@ export const useLocalStore = create<LocalState>((set) => ({
   setSnapBeats: (snapBeats) => {
     writePref("jamsync_snap_beats", String(snapBeats));
     set({ snapBeats });
+  },
+  setFreeJamSegmentBars: (freeJamSegmentBars) => {
+    writePref("jamsync_freejam_segment_bars", String(freeJamSegmentBars));
+    set({ freeJamSegmentBars });
   },
   setShowSynthKeyboard: (showSynthKeyboard) => set({ showSynthKeyboard }),
   setKeyboardKeyCount: (keyboardKeyCount) => {
