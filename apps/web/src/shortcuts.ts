@@ -225,7 +225,7 @@ export const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
 export const QUICK_TIPS: readonly QuickTip[] = [
   {
     title: "Local-first playback & mixing",
-    body: "Play, Pause, Click, Volume, Mute (M), Solo (S), and Partner Mute only affect your local speakers—collaborators keep listening uninterrupted.",
+    body: "Play, Pause, Metronome, Volume, Mute (M), Solo (S), and Partner Mute only affect your local speakers—collaborators keep listening uninterrupted.",
   },
   {
     title: "Glitch-free live clip edits",

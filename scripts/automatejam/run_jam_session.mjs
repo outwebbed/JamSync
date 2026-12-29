@@ -684,9 +684,14 @@ async function setRoomBpmAndLoop(client, bpm, loopBars) {
 
 async function setMetronome(client, enabled) {
   await client.eval(`(() => {
-    const btn = document.querySelector('button[title="Toggle local metronome click"]');
+    const btn =
+      document.querySelector('[data-testid="metronome-toggle"]') ??
+      document.querySelector('button[title*="metronome" i]');
     if (!btn) return;
-    if (btn.className.includes('amber') !== ${Boolean(enabled)}) btn.click();
+    const isPressed = btn.hasAttribute('aria-pressed')
+      ? btn.getAttribute('aria-pressed') === 'true'
+      : btn.className.includes('amber');
+    if (isPressed !== ${Boolean(enabled)}) btn.click();
   })()`);
 }
 
