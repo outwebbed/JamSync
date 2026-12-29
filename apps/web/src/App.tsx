@@ -109,6 +109,7 @@ export default function App() {
   const isPlaying = useLocalStore((s) => s.isPlaying);
   const setIsPlaying = useLocalStore((s) => s.setIsPlaying);
   const setAudioUnlocked = useLocalStore((s) => s.setAudioUnlocked);
+  const metronomeEnabled = useLocalStore((s) => s.metronomeEnabled);
   const isRecording = useLocalStore((s) => s.isRecording);
   const setIsRecording = useLocalStore((s) => s.setIsRecording);
   const countInBeat = useLocalStore((s) => s.countInBeat);
@@ -285,6 +286,11 @@ export default function App() {
   useEffect(() => {
     audioEngine.syncMixer(tracks, localMixerOverrides);
   }, [tracks, localMixerOverrides]);
+
+  // Sync persisted/local metronome toggle to AudioEngine
+  useEffect(() => {
+    audioEngine.setMetronomeEnabled(metronomeEnabled);
+  }, [metronomeEnabled]);
 
   // Sync local-only per-subtrack mute overrides to AudioEngine
   useEffect(() => {

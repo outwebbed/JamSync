@@ -19,8 +19,6 @@ import {
   Pause,
   Play,
   Square,
-  Volume2,
-  VolumeX,
 } from "lucide-react";
 import { audioEngine } from "../audio/engine";
 import { readPref, writePref } from "../prefs";
@@ -34,6 +32,7 @@ import type { SyncStatus } from "../sync/yjsClient";
 import { useLocalStore } from "../store/useLocalStore";
 import { HelpDialog } from "./HelpDialog";
 import { LatencyPopover } from "./LatencyPopover";
+import { MetronomeIcon } from "./MetronomeIcon";
 import { VersionDialog } from "./VersionDialog";
 
 interface TransportBarProps {
@@ -532,9 +531,49 @@ export function TransportBar({
             {barBeatDisplay}
           </span>
         </div>
+
+        {/* Prominent Metronome Toggle (always one click away next to transport) */}
+        <button
+          type="button"
+          data-testid="metronome-toggle"
+          aria-pressed={metronomeEnabled}
+          onClick={handleToggleMetronome}
+          onKeyDown={(e) => {
+            if (e.code === "Space") e.stopPropagation();
+          }}
+          title={
+            metronomeEnabled
+              ? "Disable local metronome click (Shift+M)"
+              : "Enable local metronome click (Shift+M)"
+          }
+          className={`h-9 px-3 rounded-lg border text-xs font-semibold flex items-center gap-2 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
+            metronomeEnabled
+              ? "border-amber-500/60 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 shadow-sm shadow-amber-500/10"
+              : "border-zinc-700/90 bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          <MetronomeIcon
+            enabled={metronomeEnabled}
+            className="h-4 w-4 shrink-0"
+          />
+          <span>Metronome</span>
+          <span
+            aria-hidden="true"
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono uppercase tracking-wider ${
+              metronomeEnabled
+                ? "bg-amber-400/20 text-amber-200"
+                : "bg-zinc-800 text-zinc-400"
+            }`}
+          >
+            {metronomeEnabled && (isPlaying || countInBeat !== null) && (
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-300 animate-pulse motion-reduce:animate-none" />
+            )}
+            {metronomeEnabled ? "On" : "Off"}
+          </span>
+        </button>
       </div>
 
-      {/* Right: BPM, Loop Bars, Metronome, Grid Snap, Keyboard */}
+      {/* Right: BPM, Loop Bars, Latency, Grid Snap, Keyboard */}
       <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 max-w-full">
         {/* BPM Control */}
         <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 h-9">
@@ -597,25 +636,6 @@ export function TransportBar({
           className="h-9 px-2.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-mono text-zinc-300 transition cursor-pointer"
         >
           Snap {snapBeats === 0.5 ? "1/2" : "1"}b
-        </button>
-
-        {/* Metronome Toggle */}
-        <button
-          type="button"
-          onClick={handleToggleMetronome}
-          title="Toggle local metronome click (Shift+M)"
-          className={`h-9 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
-            metronomeEnabled
-              ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
-              : "border-zinc-800 bg-zinc-900 text-zinc-500 hover:text-zinc-300"
-          }`}
-        >
-          {metronomeEnabled ? (
-            <Volume2 className="h-3.5 w-3.5" />
-          ) : (
-            <VolumeX className="h-3.5 w-3.5" />
-          )}
-          <span>Click</span>
         </button>
 
         {/* Synth Keyboard Toggle */}

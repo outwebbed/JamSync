@@ -78,6 +78,8 @@ function clipSignature(clip: Clip): string {
   return `${clip.type}|${clip.ownerId}|${clip.subtrackId}|${clip.startBeat.toFixed(4)}|${clip.durationBeats.toFixed(4)}|${audioKey}|${midiKey}`;
 }
 
+const METRONOME_GAIN = 0.45;
+
 /**
  * Local-First Audio Engine singleton wrapping Tone.Transport.
  *
@@ -235,7 +237,9 @@ class AudioEngine {
   private ensureMetronome(): void {
     if (this.metronomeSynth) return;
     const master = this.ensureMasterBus();
-    this.metronomeGain = new Tone.Gain(0.45).connect(master);
+    this.metronomeGain = new Tone.Gain(
+      this.metronomeEnabled ? METRONOME_GAIN : 0
+    ).connect(master);
     this.metronomeSynth = new Tone.MembraneSynth({
       pitchDecay: 0.012,
       octaves: 3,
@@ -319,8 +323,10 @@ class AudioEngine {
 
   /**
    * Play an audible count-in click (used during the 1-bar pre-record count-in).
+   * Respects the local metronome toggle so disabling the metronome silences clicks at any time.
    */
   playCountInClick(isDownbeat: boolean, time?: number): void {
+    if (!this.metronomeEnabled) return;
     this.ensureMetronome();
     if (!this.metronomeSynth) return;
     const when = time ?? Tone.now();
@@ -373,7 +379,22 @@ class AudioEngine {
   }
 
   setMetronomeEnabled(enabled: boolean): void {
+    if (this.metronomeEnabled === enabled) return;
     this.metronomeEnabled = enabled;
+    if (this.metronomeGain) {
+      const target = enabled ? METRONOME_GAIN : 0;
+      try {
+        const now = Tone.now();
+        this.metronomeGain.gain.cancelScheduledValues(now);
+        this.metronomeGain.gain.rampTo(target, 0.01, now);
+      } catch {
+        this.metronomeGain.gain.value = target;
+      }
+    }
+  }
+
+  isMetronomeEnabled(): boolean {
+    return this.metronomeEnabled;
   }
 
   private getEffectivelyMutedOwners(): Set<string> {
