@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ALLOWED_LOOP_BARS,
+  BEATS_PER_BAR,
   MAX_BPM,
   MIN_BPM,
   formatBarBeat,
@@ -108,6 +109,7 @@ export function TransportBar({
   const setPartnerMuteMode = useLocalStore((s) => s.setPartnerMuteMode);
 
   const [barBeatDisplay, setBarBeatDisplay] = useState("1.1");
+  const [currentBeatInBar, setCurrentBeatInBar] = useState(0);
   const [copiedLink, setCopiedLink] = useState(false);
   const [armedLeft, setArmedLeft] = useState(0);
   const [userShortcutsEnabled, setUserShortcutsEnabled] = useState(
@@ -141,15 +143,23 @@ export function TransportBar({
     return () => cancelAnimationFrame(frameId);
   }, [armedStartBeat, loopBars]);
 
-  // Smooth rAF readout for Bar.Beat display
+  // Smooth rAF readout for Bar.Beat display & beat-locked visual metronome pips
   useEffect(() => {
     let frameId = 0;
     let lastFormatted = "";
+    let lastBeatIdx = -1;
     const tick = () => {
-      const formatted = formatBarBeat(audioEngine.getCurrentBeat());
+      const beat = audioEngine.getCurrentBeat();
+      const formatted = formatBarBeat(beat);
       if (formatted !== lastFormatted) {
         lastFormatted = formatted;
         setBarBeatDisplay(formatted);
+      }
+      const beatIdx =
+        ((Math.floor(beat) % BEATS_PER_BAR) + BEATS_PER_BAR) % BEATS_PER_BAR;
+      if (beatIdx !== lastBeatIdx) {
+        lastBeatIdx = beatIdx;
+        setCurrentBeatInBar(beatIdx);
       }
       frameId = requestAnimationFrame(tick);
     };
@@ -344,6 +354,12 @@ export function TransportBar({
   };
 
   const { label, color: statusColor } = describeStatus(syncStatus);
+  const activeVisualBeat =
+    countInBeat !== null
+      ? Math.max(0, Math.min(BEATS_PER_BAR - 1, countInBeat - 1))
+      : isPlaying
+        ? currentBeatInBar
+        : null;
 
   return (
     <header className="sticky top-0 z-30 w-full max-w-full border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur px-3 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
@@ -532,7 +548,7 @@ export function TransportBar({
           </span>
         </div>
 
-        {/* Prominent Metronome Toggle (always one click away next to transport) */}
+        {/* Prominent Metronome Toggle with always-on 4-beat visual sync indicator */}
         <button
           type="button"
           data-testid="metronome-toggle"
@@ -543,31 +559,66 @@ export function TransportBar({
           }}
           title={
             metronomeEnabled
-              ? "Disable local metronome click (Shift+M)"
-              : "Enable local metronome click (Shift+M)"
+              ? "Disable local metronome click (visual beat stays active) (Shift+M)"
+              : "Enable local metronome click (muted — tracking beat visually) (Shift+M)"
           }
           className={`h-9 px-3 rounded-lg border text-xs font-semibold flex items-center gap-2 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
             metronomeEnabled
               ? "border-amber-500/60 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 shadow-sm shadow-amber-500/10"
-              : "border-zinc-700/90 bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+              : "border-zinc-700/90 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-zinc-100"
           }`}
         >
           <MetronomeIcon
             enabled={metronomeEnabled}
-            className="h-4 w-4 shrink-0"
+            className={`h-4 w-4 shrink-0 ${
+              metronomeEnabled ? "text-amber-300" : "text-zinc-400"
+            }`}
           />
           <span>Metronome</span>
+          {/* 4-beat visual pulse bar — tracks the sync-loop beat whether click is On or Off */}
           <span
             aria-hidden="true"
-            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono uppercase tracking-wider ${
+            data-testid="metronome-beat-indicator"
+            data-active-beat={activeVisualBeat !== null ? activeVisualBeat + 1 : 0}
+            className="inline-flex items-center gap-1 px-1"
+          >
+            {Array.from({ length: BEATS_PER_BAR }, (_, beatIdx) => {
+              const isDownbeat = beatIdx === 0;
+              const isActive = activeVisualBeat === beatIdx;
+              const sizeClass = isDownbeat ? "h-3 w-1.5" : "h-2 w-1.5";
+              const colorClass = isActive
+                ? metronomeEnabled
+                  ? isDownbeat
+                    ? "bg-amber-300 shadow-[0_0_8px_rgba(252,211,77,0.85)]"
+                    : "bg-amber-400/95 shadow-[0_0_6px_rgba(251,191,36,0.65)]"
+                  : isDownbeat
+                    ? "bg-sky-300 shadow-[0_0_8px_rgba(125,211,252,0.9)]"
+                    : "bg-sky-400/95 shadow-[0_0_6px_rgba(56,189,248,0.7)]"
+                : metronomeEnabled
+                  ? isDownbeat
+                    ? "bg-amber-500/35"
+                    : "bg-amber-500/20"
+                  : isDownbeat
+                    ? "bg-zinc-600"
+                    : "bg-zinc-700/90";
+              return (
+                <span
+                  key={beatIdx}
+                  className={`rounded-full transition-colors duration-75 ${sizeClass} ${colorClass} ${
+                    isActive ? "metronome-beat-active" : ""
+                  }`}
+                />
+              );
+            })}
+          </span>
+          <span
+            aria-hidden="true"
+            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-mono uppercase tracking-wider ${
               metronomeEnabled
                 ? "bg-amber-400/20 text-amber-200"
                 : "bg-zinc-800 text-zinc-400"
             }`}
           >
-            {metronomeEnabled && (isPlaying || countInBeat !== null) && (
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-300 animate-pulse motion-reduce:animate-none" />
-            )}
             {metronomeEnabled ? "On" : "Off"}
           </span>
         </button>
