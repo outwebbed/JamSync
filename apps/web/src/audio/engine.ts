@@ -998,12 +998,15 @@ class AudioEngine {
     for (const item of resolved) {
       const channel = this.getOrCreateTrackChannel(item.id);
       const effectiveMute = item.muted || (anySolo && !item.solo);
-      channel.mute = effectiveMute;
-      if (item.volume <= 0.001) {
-        channel.volume.value = -Infinity;
-      } else {
-        channel.volume.value = Tone.gainToDb(Math.min(1.25, item.volume));
+      // Set volume BEFORE mute: Tone.Volume's volume setter clears mute=false!
+      if (!effectiveMute) {
+        if (item.volume <= 0.001) {
+          channel.volume.value = -Infinity;
+        } else {
+          channel.volume.value = Tone.gainToDb(Math.min(1.25, item.volume));
+        }
       }
+      channel.mute = effectiveMute;
     }
     this.cancelMutedExternalClipNotes();
   }
@@ -1803,6 +1806,7 @@ class AudioEngine {
       Tone.getTransport().clear(this.metronomeEventId);
       this.metronomeEventId = null;
     }
+    Tone.getTransport().cancel(0);
     this.metronomeSynth?.dispose();
     this.metronomeSynth = null;
     this.metronomeGain?.dispose();
@@ -1813,7 +1817,18 @@ class AudioEngine {
   }
 }
 
+const GLOBAL_ENGINE_KEY = "__jamsyncActiveEngine";
+const globalScope = globalThis as Record<string, unknown>;
+if (
+  globalScope[GLOBAL_ENGINE_KEY] &&
+  typeof (globalScope[GLOBAL_ENGINE_KEY] as AudioEngine).disposeAll ===
+    "function"
+) {
+  (globalScope[GLOBAL_ENGINE_KEY] as AudioEngine).disposeAll();
+}
+
 export const audioEngine = new AudioEngine();
+globalScope[GLOBAL_ENGINE_KEY] = audioEngine;
 
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
