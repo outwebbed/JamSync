@@ -1641,12 +1641,16 @@ class AudioEngine {
     if (!entry) return;
 
     // Auto-dispose the transient audition shortly after its shifted end beat passes.
+    // Defer disposal off Tone's clock callback so player.stop()/releaseAll() never
+    // trigger Tone.js's scheduled-callback timing warning.
     const cleanupBeat = Math.min(maxBeats, liveEndBeat + 0.5);
     const cleanupId = Tone.getTransport().scheduleOnce(() => {
-      if (this.freeJamLiveEntries.get(clip.id) === entry) {
-        this.freeJamLiveEntries.delete(clip.id);
-        this.disposeClipResources(entry);
-      }
+      setTimeout(() => {
+        if (this.freeJamLiveEntries.get(clip.id) === entry) {
+          this.freeJamLiveEntries.delete(clip.id);
+          this.disposeClipResources(entry);
+        }
+      }, 0);
     }, beatsToToneTime(cleanupBeat));
     entry.transportEventIds = [...(entry.transportEventIds ?? []), cleanupId];
     this.freeJamLiveEntries.set(clip.id, entry);
