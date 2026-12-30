@@ -591,22 +591,22 @@ export function TransportBar({
           </button>
         )}
 
-        {/* Record mode: SyncLoop (Continuous vs Count-in) or FreeJam segment streaming */}
+        {/* Record mode: SyncLoop (Continuous vs Count-in) or FreeJam trailing live feed */}
         {isFreeJam ? (
           <div
             data-testid="freejam-stream-badge"
             title={
               freeJamSegmentBars === "unbounded"
-                ? "FreeJam records one continuous clip until Stop (auto-splits only before the 25 MB P2P audio ceiling). Change segment length in the bar below."
-                : `FreeJam streams gap-free ${freeJamSegmentBars}-measure segments to peers while you keep playing (up to 5:00 max). Change segment length in the bar below.`
+                ? "FreeJam Unbounded records one continuous clip published when you press Stop (auto-splits only before the 25 MB P2P audio ceiling). Select 1b–8b below for a measure-by-measure trailing live feed."
+                : `FreeJam trailing live feed: publishes each completed ${freeJamSegmentBars}-measure segment as you cross into the next measure so collaborators hear and see your jam fill in live (up to 5:00 max).`
             }
             className="flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 h-9 text-[11px] font-medium text-emerald-300 whitespace-nowrap"
           >
             <Radio className="h-3.5 w-3.5 shrink-0" />
             <span>
               {freeJamSegmentBars === "unbounded"
-                ? "Unbounded"
-                : `${formatFreeJamSegmentLabel(freeJamSegmentBars)} Stream`}
+                ? "Unbounded (On Stop)"
+                : `${formatFreeJamSegmentLabel(freeJamSegmentBars)} Live Feed`}
             </span>
           </div>
         ) : (

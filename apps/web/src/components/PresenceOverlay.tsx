@@ -1,10 +1,12 @@
 import {
+  BEATS_PER_BAR,
   FREEJAM_SEGMENT_OPTIONS,
   TIMELINE_SNAP_BEATS_BY_GRID,
   TIMELINE_SNAP_GRIDS,
   formatBarBeat,
   formatFreeJamSegmentLabel,
   type FreeJamSegmentBars,
+  type LiveRecordingAwareness,
   type PartnerMuteMode,
   type SessionMode,
   type TimelineSnapGrid,
@@ -12,6 +14,7 @@ import {
 } from "@jamsync/shared";
 import {
   Grid3X3,
+  Headphones,
   Layers,
   MoveHorizontal,
   Radio,
@@ -26,6 +29,7 @@ interface PresenceOverlayProps {
   currentUserId: string;
   partnerClipIds: string[];
   sessionMode?: SessionMode;
+  onFollowLivePeer?: (liveRecording: LiveRecordingAwareness) => void;
 }
 
 const PARTNER_MUTE_OPTIONS: {
@@ -77,6 +81,7 @@ export function PresenceOverlay({
   currentUserId,
   partnerClipIds,
   sessionMode = "syncloop",
+  onFollowLivePeer,
 }: PresenceOverlayProps) {
   const partnerMuteMode = useLocalStore((s) => s.partnerMuteMode);
   const partnerMuteCutoffAt = useLocalStore((s) => s.partnerMuteCutoffAt);
@@ -144,6 +149,29 @@ export function PresenceOverlay({
                 </span>
               )}
 
+              {!isMe &&
+                sessionMode === "freejam" &&
+                user.liveRecording &&
+                user.liveRecording.mode === "freejam" &&
+                onFollowLivePeer && (
+                  <button
+                    type="button"
+                    data-testid="follow-live-btn"
+                    onClick={() => onFollowLivePeer(user.liveRecording!)}
+                    onKeyDown={(e) => {
+                      if (e.code === "Space") e.stopPropagation();
+                    }}
+                    title={`Jump your local playhead to ${user.name}'s trailing live feed (Bar ${Math.floor(user.liveRecording.currentBeat / BEATS_PER_BAR) + 1}) without affecting anyone else`}
+                    className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/50 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 transition cursor-pointer"
+                  >
+                    <Headphones className="h-2.5 w-2.5 shrink-0" />
+                    <span>
+                      Follow Live · Bar{" "}
+                      {Math.floor(user.liveRecording.currentBeat / BEATS_PER_BAR) + 1}
+                    </span>
+                  </button>
+                )}
+
               {!user.isRecording && user.draggingClip && (
                 <span className="inline-flex items-center gap-1 text-[10px] font-mono text-sky-300">
                   <MoveHorizontal className="h-3 w-3" />
@@ -185,8 +213,8 @@ export function PresenceOverlay({
                   disabled={recordBusy}
                   title={
                     seg === "unbounded"
-                      ? "Record continuously as one single clip until Stop (auto-splits only before the 25 MB P2P audio ceiling)"
-                      : `Stream a new FreeJam clip every ${seg} measure${seg === 1 ? "" : "s"} while you keep playing`
+                      ? "Record continuously as one single clip published when you press Stop (auto-splits only before the 25 MB P2P audio ceiling)"
+                      : `Trailing live feed: publishes each completed ${seg}-measure segment immediately as you play so collaborators hear and see it fill in live`
                   }
                   onClick={() => setFreeJamSegmentBars(seg)}
                   onKeyDown={(e) => {
