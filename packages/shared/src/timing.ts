@@ -215,6 +215,7 @@ export function quantizeMidiNotes(
       timeBeat,
       durationBeats,
       velocity,
+      ...(n.tiedFromPrev && timeBeat <= 0.05 ? { tiedFromPrev: true } : {}),
     };
   });
 
@@ -703,12 +704,21 @@ export function expandMidiClipNotes(
         0.01,
         Math.min(cyclePlayable - inCycleBeat, loopLen - timelineBeat)
       );
+      const keepTie =
+        Boolean(n.tiedFromPrev) &&
+        iteration === 0 &&
+        clippedStart <= 0.05 &&
+        segOffset <= 0.05;
       const effectiveNote: MidiNote =
-        clippedStart > noteStart + 1e-4 || clippedDur < n.durationBeats - 1e-4
+        clippedStart > noteStart + 1e-4 ||
+        clippedDur < n.durationBeats - 1e-4 ||
+        Boolean(n.tiedFromPrev) !== keepTie
           ? {
-              ...n,
+              note: n.note,
               timeBeat: Number(clippedStart.toFixed(4)),
               durationBeats: Number(clippedDur.toFixed(4)),
+              velocity: n.velocity,
+              ...(keepTie ? { tiedFromPrev: true } : {}),
             }
           : n;
       events.push({
@@ -723,6 +733,145 @@ export function expandMidiClipNotes(
   }
 
   return events;
+}
+
+const MIDI_TIE_EPSILON_BEATS = 0.05;
+
+/**
+ * Expand a MIDI clip's playable note events while seamlessly tying held notes
+ * that span across contiguous unmuted FreeJam segment clips on the same lane:
+ *
+ * - A continuation note (`tiedFromPrev === true` at beat ~0 of a clip) is
+ *   skipped when an immediately preceding unmuted clip on the same lane holds
+ *   the same pitch right up to the shared boundary (preventing an audible gap
+ *   and re-attack on the bar line).
+ * - The originating note in the preceding clip extends its duration and
+ *   `remainingBeats` continuously through the entire contiguous tied chain.
+ * - If the preceding clip is muted, deleted, or moved away, the continuation
+ *   note plays normally on its own so no notes are silently lost.
+ */
+export function expandMidiClipNotesWithTies(
+  clip: Clip,
+  allClips: readonly Clip[],
+  loopBars: number
+): ExpandedMidiEvent[] {
+  const baseEvents = expandMidiClipNotes(clip, loopBars);
+  if (baseEvents.length === 0) return [];
+  if (clip.muted) return baseEvents;
+
+  const loopLen = totalLoopBeats(loopBars);
+  const clipEnd = Math.min(loopLen, clip.startBeat + clip.durationBeats);
+
+  const laneClips = allClips
+    .filter(
+      (c) =>
+        c.type === "midi" &&
+        !c.muted &&
+        c.ownerId === clip.ownerId &&
+        c.subtrackId === clip.subtrackId
+    )
+    .sort((a, b) =>
+      a.startBeat !== b.startBeat ? a.startBeat - b.startBeat : a.id.localeCompare(b.id)
+    );
+
+  const expandedCache = new Map<string, ExpandedMidiEvent[]>();
+  const getExpanded = (c: Clip): ExpandedMidiEvent[] => {
+    if (c.id === clip.id) return baseEvents;
+    let cached = expandedCache.get(c.id);
+    if (!cached) {
+      cached = expandMidiClipNotes(c, loopBars);
+      expandedCache.set(c.id, cached);
+    }
+    return cached;
+  };
+
+  const resolved: ExpandedMidiEvent[] = [];
+
+  for (const ev of baseEvents) {
+    // 1. Skip tied continuation notes whose pitch is already sustained right up
+    // to this clip's start by an immediately preceding unmuted clip on the lane.
+    if (ev.note.tiedFromPrev && ev.clipRelativeBeat <= MIDI_TIE_EPSILON_BEATS) {
+      const carriedByPrev = laneClips.some((prevClip) => {
+        if (prevClip.id === clip.id) return false;
+        const prevEnd = Math.min(loopLen, prevClip.startBeat + prevClip.durationBeats);
+        if (Math.abs(prevEnd - clip.startBeat) > MIDI_TIE_EPSILON_BEATS) {
+          return false;
+        }
+        return getExpanded(prevClip).some((prevEv) => {
+          if (prevEv.note.note !== ev.note.note) return false;
+          const prevNoteDur = Math.min(
+            prevEv.remainingBeats,
+            Math.max(0.01, prevEv.note.durationBeats)
+          );
+          return prevEv.timelineBeat + prevNoteDur >= prevEnd - MIDI_TIE_EPSILON_BEATS;
+        });
+      });
+      if (carriedByPrev) continue;
+    }
+
+    // 2. If this note sustains right up to the end of `clip`, walk forward
+    // across contiguous unmuted clips to extend its duration through any tied chain.
+    const origDur = Math.min(ev.remainingBeats, Math.max(0.01, ev.note.durationBeats));
+    let extendedEnd = Math.min(loopLen, ev.timelineBeat + origDur);
+
+    if (extendedEnd >= clipEnd - MIDI_TIE_EPSILON_BEATS && clipEnd < loopLen - 1e-4) {
+      let currEnd = clipEnd;
+      const visited = new Set<string>([clip.id]);
+
+      while (currEnd < loopLen - 1e-4) {
+        const nextClip = laneClips.find((cand) => {
+          if (visited.has(cand.id)) return false;
+          return Math.abs(cand.startBeat - currEnd) <= MIDI_TIE_EPSILON_BEATS;
+        });
+        if (!nextClip) break;
+
+        const nextEv = getExpanded(nextClip).find(
+          (candEv) =>
+            candEv.note.note === ev.note.note &&
+            candEv.note.tiedFromPrev === true &&
+            candEv.clipRelativeBeat <= MIDI_TIE_EPSILON_BEATS
+        );
+        if (!nextEv) break;
+
+        visited.add(nextClip.id);
+        const nextClipEnd = Math.min(
+          loopLen,
+          nextClip.startBeat + nextClip.durationBeats
+        );
+        const nextNoteDur = Math.min(
+          nextEv.remainingBeats,
+          Math.max(0.01, nextEv.note.durationBeats)
+        );
+        const nextNoteEnd = Math.min(loopLen, nextEv.timelineBeat + nextNoteDur);
+        if (nextNoteEnd > extendedEnd) {
+          extendedEnd = nextNoteEnd;
+        }
+        if (nextNoteEnd < nextClipEnd - MIDI_TIE_EPSILON_BEATS) {
+          break;
+        }
+        currEnd = nextClipEnd;
+      }
+    }
+
+    const totalDur = Number(Math.max(0.01, extendedEnd - ev.timelineBeat).toFixed(4));
+    if (totalDur > origDur + 1e-4) {
+      const nextRemaining = Number(
+        Math.min(loopLen - ev.timelineBeat, Math.max(ev.remainingBeats, totalDur)).toFixed(4)
+      );
+      resolved.push({
+        ...ev,
+        remainingBeats: nextRemaining,
+        note: {
+          ...ev.note,
+          durationBeats: totalDur,
+        },
+      });
+    } else {
+      resolved.push(ev);
+    }
+  }
+
+  return resolved;
 }
 
 const MIN_SPLIT_PIECE_BEATS = 0.25;
@@ -895,6 +1044,9 @@ export function splitClipAtBeat(
         timeBeat: Number(Math.max(0, relStart).toFixed(4)),
         durationBeats: Number(clampedDur.toFixed(4)),
         velocity: ev.note.velocity,
+        ...(ev.note.tiedFromPrev && relStart <= MIDI_TIE_EPSILON_BEATS
+          ? { tiedFromPrev: true }
+          : {}),
       });
     } else if (relStart < clip.durationBeats - 1e-4) {
       const shiftedStart = Math.max(0, relStart - leftDuration);
@@ -991,6 +1143,7 @@ export function mergeMidiClips(
         timeBeat: Number(safeStart.toFixed(4)),
         durationBeats: Number(safeDur.toFixed(4)),
         velocity: ev.note.velocity,
+        ...(ev.note.tiedFromPrev ? { tiedFromPrev: true } : {}),
       });
     }
   }
@@ -1001,7 +1154,8 @@ export function mergeMidiClips(
     return b.velocity - a.velocity;
   });
 
-  // Deduplicate exact same-pitch collisions and trim same-pitch overlaps cleanly.
+  // Deduplicate exact same-pitch collisions, coalesce tied boundary notes into
+  // single continuous sustains, and trim genuine same-pitch overlaps cleanly.
   const deduped: MidiNote[] = [];
   const seenOnsets = new Map<string, MidiNote>();
   for (const n of collected) {
@@ -1010,6 +1164,7 @@ export function mergeMidiClips(
     if (prev) {
       prev.durationBeats = Math.max(prev.durationBeats, n.durationBeats);
       prev.velocity = Math.max(prev.velocity, n.velocity);
+      if (!n.tiedFromPrev) delete prev.tiedFromPrev;
     } else {
       const copy = { ...n };
       deduped.push(copy);
@@ -1017,14 +1172,35 @@ export function mergeMidiClips(
     }
   }
 
+  const mergedNotes: MidiNote[] = [];
   const lastByPitch = new Map<string, MidiNote>();
   for (const n of deduped) {
     const prev = lastByPitch.get(n.note);
+    if (
+      prev &&
+      n.tiedFromPrev &&
+      prev.timeBeat + prev.durationBeats >= n.timeBeat - MIDI_TIE_EPSILON_BEATS
+    ) {
+      const combinedEnd = Math.min(
+        totalDuration,
+        Math.max(prev.timeBeat + prev.durationBeats, n.timeBeat + n.durationBeats)
+      );
+      prev.durationBeats = Number(
+        Math.max(0.01, combinedEnd - prev.timeBeat).toFixed(4)
+      );
+      continue;
+    }
     if (prev && prev.timeBeat + prev.durationBeats > n.timeBeat - 0.02) {
       prev.durationBeats = Number(
         Math.max(0.01, n.timeBeat - prev.timeBeat - 0.02).toFixed(4)
       );
     }
+    // Preserve `tiedFromPrev` only if this note remains at the merged clip's left edge
+    // so an even earlier unmerged clip can still tie seamlessly into the merged result.
+    if (n.tiedFromPrev && n.timeBeat > MIDI_TIE_EPSILON_BEATS) {
+      delete n.tiedFromPrev;
+    }
+    mergedNotes.push(n);
     lastByPitch.set(n.note, n);
   }
 
@@ -1036,12 +1212,12 @@ export function mergeMidiClips(
     id: mergedId,
     subtrackId: first.subtrackId,
     ownerId: first.ownerId,
-    name: (name ?? `Merged · ${barLabel} (${deduped.length} notes)`).slice(0, 48),
+    name: (name ?? `Merged · ${barLabel} (${mergedNotes.length} notes)`).slice(0, 48),
     startBeat: Number(minStart.toFixed(4)),
     durationBeats: totalDuration,
     sourceDurationBeats: totalDuration,
     type: "midi",
-    midiNotes: deduped,
+    midiNotes: mergedNotes,
     createdAt: Date.now(),
   };
 }

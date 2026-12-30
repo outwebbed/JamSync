@@ -15,7 +15,7 @@ import {
   beatsToToneTime,
   clampBpm,
   expandAudioClipSegments,
-  expandMidiClipNotes,
+  expandMidiClipNotesWithTies,
   findSpanningAudioSegment,
   getClipLoopStartBeats,
   getClipSourceDurationBeats,
@@ -34,6 +34,8 @@ import {
 } from "@jamsync/shared";
 
 const AUDIO_BUFFER_WAIT_TIMEOUT_MS = 2500;
+const AUDIO_FADE_IN_SEC = 0.008;
+const AUDIO_FADE_OUT_SEC = 0.01;
 
 interface ScheduledMidiEvent {
   time: string;
@@ -48,7 +50,7 @@ interface ScheduledClipEntry {
   ownerId: string;
   startBeat: number;
   type: "audio" | "midi";
-  players?: Tone.Player[];
+  activeSources?: Set<Tone.ToneBufferSource>;
   part?: Tone.Part<ScheduledMidiEvent>;
   synth?: Tone.PolySynth;
   muteGain?: Tone.Gain;
@@ -88,16 +90,22 @@ function audioBufferKey(
 function clipSignature(
   clip: Clip,
   effectiveBars: number,
-  sessionMode: SessionMode
+  sessionMode: SessionMode,
+  allActiveClips?: readonly Clip[]
 ): string {
-  const midiKey = clip.midiNotes
-    ? clip.midiNotes
-        .map(
-          (n) =>
-            `${n.note}@${n.timeBeat.toFixed(3)}:${n.durationBeats.toFixed(3)}:${n.velocity.toFixed(2)}`
-        )
-        .join("|")
-    : "";
+  const midiKey =
+    clip.type === "midi"
+      ? (allActiveClips
+          ? expandMidiClipNotesWithTies(clip, allActiveClips, effectiveBars).map(
+              (ev) =>
+                `${ev.note.note}@${ev.timelineBeat.toFixed(3)}:${ev.note.durationBeats.toFixed(3)}:${ev.remainingBeats.toFixed(3)}:${ev.note.velocity.toFixed(2)}`
+            )
+          : (clip.midiNotes ?? []).map(
+              (n) =>
+                `${n.note}@${n.timeBeat.toFixed(3)}:${n.durationBeats.toFixed(3)}:${n.velocity.toFixed(2)}:${n.tiedFromPrev ? "T" : ""}`
+            )
+        ).join("|")
+      : "";
   // The hash identifies the audio itself: gaining a server URL, or switching
   // between it and a local blob: URL, is not a change to the clip.
   const audioKey = clip.audioHash ?? clip.audioUrl ?? "";
@@ -125,6 +133,7 @@ const METRONOME_GAIN = 0.45;
  */
 class AudioEngine {
   private started = false;
+  private transportPlaying = false;
   private startPromise: Promise<void> | null = null;
   private pendingSeekBeat: number | null = null;
   private playRequestId = 0;
@@ -692,17 +701,21 @@ class AudioEngine {
     }
     if (transport.state !== "started") {
       const resumeBeat = this.getBeatAtTransportTime();
-      const startWhen = Tone.now() + 0.005;
+      const startWhen = Tone.now();
+      this.transportPlaying = true;
       transport.start(startWhen);
       if (resumeBeat > 0.005) {
         this.startSpanningAudioClipsAtBeat(resumeBeat, startWhen);
       }
+    } else {
+      this.transportPlaying = true;
     }
     return true;
   }
 
   pause(): void {
     this.playRequestId += 1;
+    this.transportPlaying = false;
     if (!this.started) return;
     const transport = Tone.getTransport();
     if (transport.state === "started") {
@@ -714,6 +727,7 @@ class AudioEngine {
 
   stop(): void {
     this.playRequestId += 1;
+    this.transportPlaying = false;
     this.pendingSeekBeat = null;
     if (!this.started) return;
     const transport = Tone.getTransport();
@@ -735,6 +749,10 @@ class AudioEngine {
     // Starts synchronously once audio is up, so a caller that already awaited
     // ensureStarted() has no gap in which its state could change.
     const go = () => {
+      this.stopActivePlayback();
+      this.restorePartiallyScheduledClips();
+      this.maxDurationTriggered = false;
+      this.transportPlaying = true;
       const transport = Tone.getTransport();
       transport.seconds = 0;
       transport.start(`+${leadSec}`);
@@ -781,7 +799,7 @@ class AudioEngine {
 
   private applySeekBeat(beat: number): void {
     const transport = Tone.getTransport();
-    const wasPlaying = transport.state === "started";
+    const wasPlaying = transport.state === "started" || this.transportPlaying;
     this.stopActivePlayback();
     this.restorePartiallyScheduledClips();
     this.maxDurationTriggered = false;
@@ -804,6 +822,100 @@ class AudioEngine {
   }
 
   /**
+   * Spawn a fresh, stateless `ToneBufferSource` for one audio segment playback.
+   * Avoids `Tone.Player`'s stateful `StateTimeline` (`increasing = true`), which
+   * could silently drop future triggers after seeks, pauses, or restarts.
+   */
+  private startBufferSegment(
+    entry: ScheduledClipEntry,
+    buffer: AudioBuffer,
+    time: number,
+    offsetSec: number,
+    safeDur: number
+  ): void {
+    if (!entry.muteGain) return;
+    if (!entry.activeSources) {
+      entry.activeSources = new Set();
+    }
+    const sources = entry.activeSources;
+    const source = new Tone.ToneBufferSource({
+      url: buffer,
+      fadeIn: AUDIO_FADE_IN_SEC,
+      fadeOut: AUDIO_FADE_OUT_SEC,
+      onended: () => {
+        sources.delete(source);
+        try {
+          source.dispose();
+        } catch {
+          // Ignore already-disposed source
+        }
+      },
+    }).connect(entry.muteGain);
+    sources.add(source);
+    const playDur = Math.max(0.005, safeDur - AUDIO_FADE_OUT_SEC);
+    try {
+      source.start(time, offsetSec, playDur);
+    } catch (err) {
+      sources.delete(source);
+      try {
+        source.dispose();
+      } catch {
+        // Ignore already-disposed source
+      }
+      console.warn("JamSync: failed to start audio clip segment", err);
+    }
+  }
+
+  /**
+   * Start a single scheduled audio clip entry if one of its segments spans
+   * `targetBeat` at the exact mid-clip sample offset.
+   */
+  private startSpanningAudioClipEntry(
+    entry: ScheduledClipEntry,
+    targetBeat: number,
+    when: number
+  ): void {
+    if (entry.type !== "audio" || !entry.muteGain) return;
+    const key = audioBufferKey(entry.clip);
+    const buffer = key ? this.buffers.get(key) : null;
+    if (!buffer) return;
+
+    const effectiveBars = this.getMaxTimelineBars();
+    const spanning = findSpanningAudioSegment(
+      entry.clip,
+      targetBeat,
+      effectiveBars
+    );
+    if (!spanning) return;
+    if (
+      entry.partialMinStartBeat !== undefined &&
+      spanning.segment.timelineStartBeat < entry.partialMinStartBeat - 1e-4
+    ) {
+      return;
+    }
+
+    const sourceDurationBeats = getClipSourceDurationBeats(entry.clip);
+    const bufDur = buffer.duration;
+    const offsetSec = mapClipSourceOffsetToSeconds(
+      spanning.sourceBeatAtTarget,
+      sourceDurationBeats,
+      bufDur
+    );
+    if (offsetSec >= bufDur - 0.005) return;
+
+    const remainSec = beatsToSeconds(spanning.remainingBeats, this.bpm);
+    const safeDur = Math.max(0.01, Math.min(remainSec, bufDur - offsetSec));
+
+    // Guard against Tone.Transport also firing the exact boundary callback a few ms later.
+    if (Math.abs(targetBeat - spanning.segment.timelineStartBeat) < 0.05) {
+      entry.skipScheduledBeat = spanning.segment.timelineStartBeat;
+      entry.skipScheduledUntilMs = performance.now() + 250;
+    }
+
+    this.startBufferSegment(entry, buffer, when, offsetSec, safeDur);
+  }
+
+  /**
    * Start any scheduled audio clip whose segment spans `targetBeat` at the
    * exact mid-clip sample offset (fixes silence after seeking or resuming
    * playback anywhere after beat 1 of an audio/VST recording).
@@ -812,62 +924,9 @@ class AudioEngine {
     targetBeat: number,
     startTime?: number
   ): void {
-    const effectiveBars = this.getMaxTimelineBars();
     const when = startTime ?? Tone.now() + 0.005;
-    const nowMs = performance.now();
-
     for (const entry of this.scheduledClips.values()) {
-      if (
-        entry.type !== "audio" ||
-        !entry.players ||
-        entry.players.length === 0
-      ) {
-        continue;
-      }
-      const key = audioBufferKey(entry.clip);
-      const buffer = key ? this.buffers.get(key) : null;
-      if (!buffer) continue;
-
-      const spanning = findSpanningAudioSegment(
-        entry.clip,
-        targetBeat,
-        effectiveBars
-      );
-      if (!spanning) continue;
-      if (
-        entry.partialMinStartBeat !== undefined &&
-        spanning.segment.timelineStartBeat < entry.partialMinStartBeat - 1e-4
-      ) {
-        continue;
-      }
-
-      const player =
-        entry.players[spanning.segmentIndex % entry.players.length]!;
-      if (!player.loaded) continue;
-
-      const sourceDurationBeats = getClipSourceDurationBeats(entry.clip);
-      const bufDur = buffer.duration;
-      const offsetSec = mapClipSourceOffsetToSeconds(
-        spanning.sourceBeatAtTarget,
-        sourceDurationBeats,
-        bufDur
-      );
-      if (offsetSec >= bufDur - 0.005) continue;
-
-      const remainSec = beatsToSeconds(spanning.remainingBeats, this.bpm);
-      const safeDur = Math.max(0.01, Math.min(remainSec, bufDur - offsetSec));
-
-      // Guard against Tone.Transport also firing the exact boundary callback a few ms later.
-      if (Math.abs(targetBeat - spanning.segment.timelineStartBeat) < 0.05) {
-        entry.skipScheduledBeat = spanning.segment.timelineStartBeat;
-        entry.skipScheduledUntilMs = nowMs + 250;
-      }
-
-      try {
-        player.start(when, offsetSec, safeDur);
-      } catch {
-        // Guard against rapid seek edge cases
-      }
+      this.startSpanningAudioClipEntry(entry, targetBeat, when);
     }
   }
 
@@ -890,12 +949,14 @@ class AudioEngine {
     // silences active players and synth voices immediately with zero tail lag.
     const now = Tone.immediate();
     for (const entry of this.scheduledClips.values()) {
-      if (entry.players) {
-        for (const player of entry.players) {
+      if (entry.activeSources) {
+        for (const source of Array.from(entry.activeSources)) {
+          entry.activeSources.delete(source);
           try {
-            player.stop(now);
+            source.stop(now);
+            source.dispose();
           } catch {
-            // Ignore already-stopped or unloaded player
+            // Ignore already-stopped or disposed source
           }
         }
       }
@@ -1119,13 +1180,14 @@ class AudioEngine {
     if (playing && !isFreeJam) {
       const deferredRanges: Clip[] = [];
       for (const clip of clips) {
-        const sig = clipSignature(clip, effectiveBars, this.sessionMode);
+        const sig = clipSignature(clip, effectiveBars, this.sessionMode, clips);
         const existing = this.scheduledClips.get(clip.id);
         const pending = this.pendingSwaps.get(clip.id);
         const unchanged =
           (existing && existing.signature === sig && !pending) ||
           (pending &&
-            clipSignature(pending.clip, effectiveBars, this.sessionMode) === sig);
+            clipSignature(pending.clip, effectiveBars, this.sessionMode, clips) ===
+              sig);
         if (unchanged) {
           if (pending && existing) {
             deferredRanges.push(existing.clip);
@@ -1182,7 +1244,7 @@ class AudioEngine {
         }
         for (const clip of clips) {
           if (syncLoopDeferredClipIds.has(clip.id)) continue;
-          const sig = clipSignature(clip, effectiveBars, this.sessionMode);
+          const sig = clipSignature(clip, effectiveBars, this.sessionMode, clips);
           const existing = this.scheduledClips.get(clip.id);
           if (existing && existing.signature === sig && !this.pendingSwaps.has(clip.id)) {
             continue;
@@ -1232,7 +1294,7 @@ class AudioEngine {
       // First pass over modified-in-place sounding clips (e.g. left half of split)
       // so newly added right halves in step 2 see the lane's coveredEnd immediately.
       for (const clip of clips) {
-        const sig = clipSignature(clip, effectiveBars, this.sessionMode);
+        const sig = clipSignature(clip, effectiveBars, this.sessionMode, clips);
         const existing = this.scheduledClips.get(clip.id);
         if (!existing || existing.signature === sig) continue;
         if (!this.ensureLoaded(clip)) continue;
@@ -1251,7 +1313,7 @@ class AudioEngine {
 
     // 2. Schedule new or changed clips with boundary safety
     for (const clip of clips) {
-      const sig = clipSignature(clip, effectiveBars, this.sessionMode);
+      const sig = clipSignature(clip, effectiveBars, this.sessionMode, clips);
       const existing = this.scheduledClips.get(clip.id);
       const pending = this.pendingSwaps.get(clip.id);
 
@@ -1264,7 +1326,7 @@ class AudioEngine {
       }
       if (
         pending &&
-        clipSignature(pending.clip, effectiveBars, this.sessionMode) === sig
+        clipSignature(pending.clip, effectiveBars, this.sessionMode, clips) === sig
       ) {
         continue; // Already queued identically for next loop
       }
@@ -1381,6 +1443,12 @@ class AudioEngine {
       this.setDecodeState(key, { phase: "ready", progress: 100 });
       return true;
     }
+    // If the audio bytes are already in Web Audio `decodeAudioData`, let that
+    // decode finish instead of aborting and decoding a second time when OPFS
+    // swaps `/api/audio/...` to a `blob:` URL.
+    if (this.buffers.has(key) && this.decodeStates.get(key)?.phase === "decoding") {
+      return false;
+    }
     if (!this.buffers.has(key) || this.bufferLoadUrls.get(key) !== url) {
       this.bufferLoadControllers.get(key)?.abort();
       const controller = new AbortController();
@@ -1468,6 +1536,19 @@ class AudioEngine {
         this.buffers.set(key, buffer);
         this.setDecodeState(key, { phase: "ready", progress: 100 });
         this.syncClips(this.allClips);
+        if (this.isPlaying()) {
+          const beatNow = this.getCurrentBeat();
+          const when = Tone.now() + 0.005;
+          for (const entry of this.scheduledClips.values()) {
+            if (
+              entry.type === "audio" &&
+              audioBufferKey(entry.clip) === key &&
+              (!entry.activeSources || entry.activeSources.size === 0)
+            ) {
+              this.startSpanningAudioClipEntry(entry, beatNow, when);
+            }
+          }
+        }
       })()
         .catch((err) => {
           if (controller.signal.aborted) return;
@@ -1605,14 +1686,47 @@ class AudioEngine {
   private buildScheduledClipEntry(
     clip: Clip,
     effectiveBars: number,
-    options?: { minStartBeat?: number; oneShot?: boolean }
+    options?: {
+      minStartBeat?: number;
+      oneShot?: boolean;
+      allActiveClips?: readonly Clip[];
+    }
   ): ScheduledClipEntry | null {
     const channel = this.getOrCreateTrackChannel(clip.ownerId);
-    const sig = clipSignature(clip, effectiveBars, this.sessionMode);
+    const activeClips =
+      options?.allActiveClips ?? Array.from(this.latestClips.values());
+    const sig = clipSignature(clip, effectiveBars, this.sessionMode, activeClips);
     const minStartBeat = options?.minStartBeat;
 
     if (clip.type === "midi") {
-      const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
+      const expanded = expandMidiClipNotesWithTies(
+        clip,
+        activeClips,
+        effectiveBars
+      ).filter(
+        (ev) => minStartBeat === undefined || ev.timelineBeat >= minStartBeat - 1e-4
+      );
+      if (expanded.length === 0) {
+        // Keep entry registered with its resolved signature (e.g. when every note
+        // in this segment is tied seamlessly from a preceding FreeJam segment) so
+        // syncClips does not churn, and automatically re-activates if the earlier
+        // clip is later muted, moved, or deleted.
+        return {
+          clipId: clip.id,
+          signature: sig,
+          ownerId: clip.ownerId,
+          startBeat: clip.startBeat,
+          type: "midi",
+          ...(minStartBeat !== undefined
+            ? { partialMinStartBeat: minStartBeat }
+            : {}),
+          clip,
+        };
+      }
+
+      const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(
+        channel
+      );
       const synth = new Tone.PolySynth(Tone.Synth, {
         oscillator: { type: "triangle" },
         envelope: {
@@ -1624,9 +1738,6 @@ class AudioEngine {
       }).connect(muteGain);
       synth.volume.value = -6;
 
-      const expanded = expandMidiClipNotes(clip, effectiveBars).filter(
-        (ev) => minStartBeat === undefined || ev.timelineBeat >= minStartBeat - 1e-4
-      );
       const events: ScheduledMidiEvent[] = expanded.map((ev) => ({
         time: beatsToToneTime(ev.timelineBeat),
         midi: ev.note,
@@ -1718,33 +1829,22 @@ class AudioEngine {
         return null;
       }
       const muteGain = new Tone.Gain(this.isClipMuted(clip.id) ? 0 : 1).connect(channel);
-      const makePlayer = () =>
-        new Tone.Player({
-          url: buffer,
-          autostart: false,
-          fadeIn: 0.008,
-          fadeOut: 0.01,
-        }).connect(muteGain);
-      // Alternate two lightweight Tone.Player wrappers (sharing the same AudioBuffer)
-      // when self-looped so fadeOut/fadeIn across back-to-back loop seams never click.
-      const players =
-        segments.length > 1 ? [makePlayer(), makePlayer()] : [makePlayer()];
+      const activeSources = new Set<Tone.ToneBufferSource>();
 
       const sourceDurationBeats = getClipSourceDurationBeats(clip);
       const transportEventIds: number[] = [];
       const entryRef: { current: ScheduledClipEntry | null } = { current: null };
       for (let i = 0; i < segments.length; i++) {
         const seg = segments[i]!;
-        const player = players[i % players.length]!;
         const startPos = beatsToToneTime(seg.timelineStartBeat);
         const scheduleFn = options?.oneShot
           ? Tone.getTransport().scheduleOnce.bind(Tone.getTransport())
           : Tone.getTransport().schedule.bind(Tone.getTransport());
         const eventId = scheduleFn((time) => {
-          if (!player.loaded || Tone.getTransport().state !== "started") return;
+          if (Tone.getTransport().state !== "started") return;
           const activeEntry = entryRef.current;
+          if (!activeEntry) return;
           if (
-            activeEntry &&
             activeEntry.skipScheduledBeat !== undefined &&
             activeEntry.skipScheduledUntilMs !== undefined &&
             Math.abs(activeEntry.skipScheduledBeat - seg.timelineStartBeat) < 1e-3 &&
@@ -1765,11 +1865,7 @@ class AudioEngine {
           if (offsetSec >= bufDur - 0.005) return;
           const segDurSec = beatsToSeconds(seg.durationBeats, this.bpm);
           const safeDur = Math.max(0.01, Math.min(segDurSec, bufDur - offsetSec));
-          try {
-            player.start(time, offsetSec, safeDur);
-          } catch {
-            // Guard against rapid transport boundary edge cases
-          }
+          this.startBufferSegment(activeEntry, buffer, time, offsetSec, safeDur);
         }, startPos);
         transportEventIds.push(eventId);
       }
@@ -1780,7 +1876,7 @@ class AudioEngine {
         ownerId: clip.ownerId,
         startBeat: clip.startBeat,
         type: "audio",
-        players,
+        activeSources,
         muteGain,
         transportEventIds,
         ...(minStartBeat !== undefined ? { partialMinStartBeat: minStartBeat } : {}),
@@ -1829,6 +1925,7 @@ class AudioEngine {
     const shiftedClip: Clip = { ...clip, startBeat: liveStartBeat };
     const entry = this.buildScheduledClipEntry(shiftedClip, effectiveBars, {
       oneShot: true,
+      allActiveClips: [shiftedClip],
     });
     if (!entry) return;
 
@@ -1856,16 +1953,17 @@ class AudioEngine {
       }
       entry.transportEventIds = undefined;
     }
-    if (entry.players) {
-      for (const player of entry.players) {
+    if (entry.activeSources) {
+      for (const source of Array.from(entry.activeSources)) {
+        entry.activeSources.delete(source);
         try {
-          player.stop();
-          player.dispose();
+          source.stop();
+          source.dispose();
         } catch {
-          // Ignore already-disposed player
+          // Ignore already-disposed source
         }
       }
-      entry.players = undefined;
+      entry.activeSources = undefined;
     }
     if (entry.part) {
       try {
@@ -1919,12 +2017,12 @@ class AudioEngine {
     const stopAt = Math.max(now, boundaryTime);
     let tailMs = 100;
 
-    if (entry.players) {
-      for (const player of entry.players) {
+    if (entry.activeSources) {
+      for (const source of entry.activeSources) {
         try {
-          player.stop(stopAt);
+          source.stop(stopAt);
         } catch {
-          // Ignore already-stopped player
+          // Ignore already-stopped source
         }
       }
     }
