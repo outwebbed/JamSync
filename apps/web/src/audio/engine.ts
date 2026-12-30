@@ -209,9 +209,43 @@ class AudioEngine {
   private soloedSubtrackIds = new Set<string>();
   private mutedClipIds = new Set<string>();
   private localUserId: string | null = null;
+  /**
+   * True while the local musician is armed or actively recording. Suppresses
+   * time-shifted FreeJam live-feed auditions so linear overdubs never drift
+   * out-of-phase against shifted past bars.
+   */
+  private localRecordingActive = false;
 
   setLocalUserId(userId: string | null): void {
     this.localUserId = userId;
+  }
+
+  setLocalRecordingActive(active: boolean): void {
+    if (this.localRecordingActive === active) return;
+    this.localRecordingActive = active;
+    if (active) {
+      this.clearFreeJamLiveAuditions();
+      // Restore full canonical schedules for any clips that were only suppressed
+      // to avoid doubling a now-cancelled shifted live audition (without touching
+      // active split/merge handoffs).
+      for (const [clipId, entry] of Array.from(this.scheduledClips.entries())) {
+        if (
+          entry.partialMinStartBeat !== undefined &&
+          entry.partialMinStartBeat >
+            entry.clip.startBeat + entry.clip.durationBeats + 0.5
+        ) {
+          this.disposeScheduledClip(clipId);
+          const latest = this.latestClips.get(clipId) ?? entry.clip;
+          if (latest && this.ensureLoaded(latest)) {
+            this.scheduleClipNow(latest);
+          }
+        }
+      }
+    }
+  }
+
+  isLocalRecordingActive(): boolean {
+    return this.localRecordingActive;
   }
 
   setPendingChangeListener(listener: PendingChangeListener | null): void {
@@ -1525,6 +1559,7 @@ class AudioEngine {
       const isFreshRemoteLiveFreeJamChunk =
         isFreeJam &&
         playing &&
+        !this.localRecordingActive &&
         !existing &&
         !this.seenFreeJamClipIds.has(clip.id) &&
         Boolean(this.localUserId) &&
@@ -2135,6 +2170,7 @@ class AudioEngine {
    * earlier still-decoding predecessor).
    */
   private enqueueFreeJamLiveAudition(clip: Clip): void {
+    if (this.localRecordingActive) return;
     if (!clip.freeJamStreamId || clip.freeJamStreamSeq === undefined) {
       this.scheduleFreeJamLiveAuditionNow(clip);
       return;
@@ -2240,7 +2276,13 @@ class AudioEngine {
       const stalledSeq = blockedOnSeq;
       const timerId = setTimeout(() => {
         this.freeJamStreamStallTimers.delete(streamKey);
-        if (!this.isPlaying() || this.sessionMode !== "freejam") return;
+        if (
+          !this.isPlaying() ||
+          this.sessionMode !== "freejam" ||
+          this.localRecordingActive
+        ) {
+          return;
+        }
         let skipped = this.freeJamSkippedSeqsByStream.get(streamKey);
         if (!skipped) {
           skipped = new Set();
@@ -2457,6 +2499,7 @@ class AudioEngine {
     this.metronomeGain = null;
     this.masterLimiter?.dispose();
     this.masterLimiter = null;
+    this.localRecordingActive = false;
     this.started = false;
   }
 }

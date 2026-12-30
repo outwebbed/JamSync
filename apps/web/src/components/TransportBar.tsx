@@ -23,6 +23,7 @@ import {
   FileArchive,
   HelpCircle,
   Keyboard,
+  Layers,
   Lock,
   LockOpen,
   Pause,
@@ -69,6 +70,7 @@ interface TransportBarProps {
   onToggleRecord?: () => void;
   onSplitAtPlayhead?: () => void;
   canRecord?: boolean;
+  onOpenAppendLoop?: () => void;
   onOpenProjectTransfer?: () => void;
   onOpenAudioExport?: () => void;
 }
@@ -110,6 +112,7 @@ export function TransportBar({
   onToggleRecord,
   onSplitAtPlayhead,
   canRecord = false,
+  onOpenAppendLoop,
   onOpenProjectTransfer,
   onOpenAudioExport,
 }: TransportBarProps) {
@@ -852,6 +855,26 @@ export function TransportBar({
                 {bars}b
               </button>
             ))}
+            {onOpenAppendLoop && (
+              <button
+                type="button"
+                data-testid="append-to-freejam-btn"
+                disabled={recordBusy}
+                onClick={onOpenAppendLoop}
+                onKeyDown={(e) => {
+                  if (e.code === "Space") e.stopPropagation();
+                }}
+                title={
+                  recordBusy
+                    ? "Stop recording before appending this loop section to FreeJam"
+                    : "Snapshot & chain this SyncLoop section (1×, 2×, or 4×) into a linear FreeJam song arrangement"
+                }
+                className="ml-1 px-2 py-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Layers className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>To FreeJam</span>
+              </button>
+            )}
           </div>
         )}
 
