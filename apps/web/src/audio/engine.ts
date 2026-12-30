@@ -28,6 +28,7 @@ import {
   totalLoopBeats,
   type Clip,
   type ContributorTrack,
+  type ExpandedMidiEvent,
   type MidiNote,
   type PartnerMuteMode,
   type SessionMode,
@@ -49,11 +50,14 @@ interface ScheduledClipEntry {
   signature: string;
   ownerId: string;
   startBeat: number;
+  /** Resolved sounding end beat (extends past `clip.durationBeats` for tied MIDI sustains). */
+  soundingEndBeat: number;
   type: "audio" | "midi";
   activeSources?: Set<Tone.ToneBufferSource>;
   part?: Tone.Part<ScheduledMidiEvent>;
   synth?: Tone.PolySynth;
   muteGain?: Tone.Gain;
+  resolvedMidiEvents?: ExpandedMidiEvent[];
   transportEventIds?: number[];
   /** Non-null when only triggers >= this beat were scheduled to protect a still-sounding edit. */
   partialMinStartBeat?: number;
@@ -65,6 +69,7 @@ interface ScheduledClipEntry {
 
 interface PendingSwap {
   clip: Clip;
+  signature: string;
   cancel: () => void;
 }
 
@@ -321,6 +326,25 @@ class AudioEngine {
     }
     this.partnerMute = { mode, currentUserId, baselineClipIds };
     this.recomputeMutedClips();
+    if (this.started && this.allClips.length > 0) {
+      // Refresh tied MIDI schedules so partner-muted clips never extend or
+      // suppress audible tied neighbors across `future` / `past` cutoffs.
+      this.syncClips(this.allClips);
+    }
+  }
+
+  /**
+   * Filter active clips to those effectively audible under local partner-mute
+   * rules when resolving cross-clip MIDI ties.
+   */
+  private getEffectiveTieClips(clips: readonly Clip[]): Clip[] {
+    const { mode, currentUserId, baselineClipIds } = this.partnerMute;
+    if (mode === "off" || !currentUserId) {
+      return clips as Clip[];
+    }
+    return clips.filter(
+      (c) => !isClipMutedByPartnerMode(c, currentUserId, mode, baselineClipIds)
+    );
   }
 
   private isClipMuted(clipId: string): boolean {
@@ -706,6 +730,7 @@ class AudioEngine {
       transport.start(startWhen);
       if (resumeBeat > 0.005) {
         this.startSpanningAudioClipsAtBeat(resumeBeat, startWhen);
+        this.startSpanningMidiClipsAtBeat(resumeBeat, startWhen);
       }
     } else {
       this.transportPlaying = true;
@@ -815,9 +840,11 @@ class AudioEngine {
 
     transport.seconds = beatsToSeconds(targetBeat, this.bpm);
     if (wasPlaying) {
-      // Immediately start any audio clip spanning targetBeat at its exact sample
-      // offset so seeking mid-clip (or dead-on a clip boundary) plays without silence.
-      this.startSpanningAudioClipsAtBeat(targetBeat, Tone.now() + 0.005);
+      // Immediately start any audio/MIDI clips spanning targetBeat at their exact
+      // offset so seeking mid-clip or mid-tied-sustain plays without silence.
+      const startWhen = Tone.now() + 0.005;
+      this.startSpanningAudioClipsAtBeat(targetBeat, startWhen);
+      this.startSpanningMidiClipsAtBeat(targetBeat, startWhen);
     }
   }
 
@@ -927,6 +954,73 @@ class AudioEngine {
     const when = startTime ?? Tone.now() + 0.005;
     for (const entry of this.scheduledClips.values()) {
       this.startSpanningAudioClipEntry(entry, targetBeat, when);
+    }
+  }
+
+  /**
+   * Restart any resolved MIDI notes (including multi-clip tied sustains) that
+   * started before `targetBeat` and still sustain past `targetBeat`, for their
+   * remaining duration when seeking or resuming mid-note.
+   */
+  private startSpanningMidiClipsAtBeat(
+    targetBeat: number,
+    startTime?: number
+  ): void {
+    const when = startTime ?? Tone.now() + 0.005;
+    const mutedOwners = this.getEffectivelyMutedOwners();
+
+    for (const entry of this.scheduledClips.values()) {
+      if (
+        entry.type !== "midi" ||
+        !entry.synth ||
+        !entry.muteGain ||
+        !entry.resolvedMidiEvents ||
+        entry.resolvedMidiEvents.length === 0
+      ) {
+        continue;
+      }
+      for (const ev of entry.resolvedMidiEvents) {
+        if (
+          entry.partialMinStartBeat !== undefined &&
+          ev.timelineBeat < entry.partialMinStartBeat - 1e-4
+        ) {
+          continue;
+        }
+        const noteDurBeats = Math.min(
+          ev.remainingBeats,
+          Math.max(0.01, ev.note.durationBeats)
+        );
+        const noteEnd = ev.timelineBeat + noteDurBeats;
+        if (ev.timelineBeat < targetBeat - 0.005 && noteEnd > targetBeat + 0.02) {
+          const remainBeats = noteEnd - targetBeat;
+          const durSec = Math.max(0.04, beatsToSeconds(remainBeats, this.bpm));
+          const velocity = Math.min(1, Math.max(0.05, ev.note.velocity));
+          const routedExternally =
+            !this.isClipMuted(entry.clipId) &&
+            !mutedOwners.has(entry.ownerId) &&
+            externalBridge.shouldRouteClipToMidiOut(
+              entry.ownerId,
+              this.localUserId
+            );
+          if (routedExternally) {
+            externalBridge.scheduleClipNote(
+              entry.clipId,
+              ev.note.note,
+              velocity,
+              when,
+              durSec
+            );
+            if (externalBridge.shouldMuteLocalSynth()) {
+              continue;
+            }
+          }
+          try {
+            entry.synth.triggerAttackRelease(ev.note.note, durSec, when, velocity);
+          } catch {
+            // Guard against rapid seek edge cases
+          }
+        }
+      }
     }
   }
 
@@ -1124,11 +1218,19 @@ class AudioEngine {
     const currentBeat = this.getCurrentBeat();
     const effectiveBars = this.getMaxTimelineBars();
     const isFreeJam = this.sessionMode === "freejam";
+    const tieClips = this.getEffectiveTieClips(clips);
     const clipsOverlap = (a: Clip, b: Clip) =>
       a.ownerId === b.ownerId &&
       a.subtrackId === b.subtrackId &&
       a.startBeat < b.startBeat + b.durationBeats - 1e-4 &&
       b.startBeat < a.startBeat + a.durationBeats - 1e-4;
+    const clipsTiedAdjacent = (a: Clip, b: Clip) =>
+      a.type === "midi" &&
+      b.type === "midi" &&
+      a.ownerId === b.ownerId &&
+      a.subtrackId === b.subtrackId &&
+      (Math.abs(a.startBeat + a.durationBeats - b.startBeat) <= 0.05 ||
+        Math.abs(b.startBeat + b.durationBeats - a.startBeat) <= 0.05);
 
     // 1. Dispose removed clips (and cancel any pending swaps for them).
     // Clips that were muted OR replaced by overlapping split/merge clips on the
@@ -1180,14 +1282,12 @@ class AudioEngine {
     if (playing && !isFreeJam) {
       const deferredRanges: Clip[] = [];
       for (const clip of clips) {
-        const sig = clipSignature(clip, effectiveBars, this.sessionMode, clips);
+        const sig = clipSignature(clip, effectiveBars, this.sessionMode, tieClips);
         const existing = this.scheduledClips.get(clip.id);
         const pending = this.pendingSwaps.get(clip.id);
         const unchanged =
           (existing && existing.signature === sig && !pending) ||
-          (pending &&
-            clipSignature(pending.clip, effectiveBars, this.sessionMode, clips) ===
-              sig);
+          (pending && pending.signature === sig);
         if (unchanged) {
           if (pending && existing) {
             deferredRanges.push(existing.clip);
@@ -1198,23 +1298,26 @@ class AudioEngine {
         const existingActivelyPlaying =
           Boolean(existing) &&
           existing!.startBeat <= currentBeat + 0.02 &&
-          currentBeat < existing!.startBeat + existing!.clip.durationBeats;
+          currentBeat < existing!.soundingEndBeat;
         if (!(aheadOfPlayhead && !existingActivelyPlaying)) {
           syncLoopDeferredClipIds.add(clip.id);
+          deferredRanges.push(clip);
           if (existing) {
             deferredRanges.push(existing.clip);
           }
         }
       }
 
-      // Fixed-point expansion across overlapping outgoing <-> incoming clips so
-      // splits and merges act as a single coordinated loop-boundary swap.
+      // Fixed-point expansion across overlapping outgoing <-> incoming clips and
+      // adjacent tied MIDI segments so splits, merges, and tied unmutes swap
+      // atomically at the exact same loopStart boundary.
       let changed = true;
-      for (let pass = 0; changed && pass < 4; pass++) {
+      for (let pass = 0; changed && pass < 6; pass++) {
         changed = false;
         for (const outId of outgoingCoordinated) {
-          const old = this.scheduledClips.get(outId)?.clip;
-          if (!old) continue;
+          const entry = this.scheduledClips.get(outId);
+          const old = entry?.clip;
+          if (!entry || !old) continue;
           const replacements = clips.filter((c) => clipsOverlap(old, c));
           if (replacements.some((c) => !this.ensureLoaded(c))) {
             if (!syncLoopWaitingOutgoingIds.has(outId)) {
@@ -1226,7 +1329,7 @@ class AudioEngine {
           }
           const oldActivelyPlaying =
             old.startBeat <= currentBeat + 0.02 &&
-            currentBeat < old.startBeat + old.durationBeats;
+            currentBeat < entry.soundingEndBeat;
           const shouldDeferOutgoing =
             oldActivelyPlaying ||
             this.deferredMutes.has(outId) ||
@@ -1235,7 +1338,8 @@ class AudioEngine {
                 syncLoopDeferredClipIds.has(c.id) ||
                 this.pendingSwaps.has(c.id) ||
                 deferredRanges.some((r) => clipsOverlap(r, c))
-            );
+            ) ||
+            deferredRanges.some((r) => clipsTiedAdjacent(r, old));
           if (shouldDeferOutgoing && !syncLoopDeferredOutgoingIds.has(outId)) {
             syncLoopDeferredOutgoingIds.add(outId);
             deferredRanges.push(old);
@@ -1244,13 +1348,18 @@ class AudioEngine {
         }
         for (const clip of clips) {
           if (syncLoopDeferredClipIds.has(clip.id)) continue;
-          const sig = clipSignature(clip, effectiveBars, this.sessionMode, clips);
+          const sig = clipSignature(clip, effectiveBars, this.sessionMode, tieClips);
           const existing = this.scheduledClips.get(clip.id);
           if (existing && existing.signature === sig && !this.pendingSwaps.has(clip.id)) {
             continue;
           }
-          if (deferredRanges.some((r) => clipsOverlap(r, clip))) {
+          if (
+            deferredRanges.some(
+              (r) => clipsOverlap(r, clip) || clipsTiedAdjacent(r, clip)
+            )
+          ) {
             syncLoopDeferredClipIds.add(clip.id);
+            deferredRanges.push(clip);
             if (existing) deferredRanges.push(existing.clip);
             changed = true;
           }
@@ -1259,8 +1368,8 @@ class AudioEngine {
     }
 
     // In FreeJam while playing, retire any sounding outgoing/replaced clip at its
-    // natural end and record the covered beat per lane so newly inserted split
-    // halves or merged clips never double-play over the still-sounding audio.
+    // resolved sounding end and record the covered beat per lane so newly inserted
+    // split halves, merged clips, or tied neighbors never cut off or double-play.
     const freeJamCoveredEndByLane = new Map<string, number>();
     const laneKeyOf = (c: Pick<Clip, "ownerId" | "subtrackId">) =>
       `${c.ownerId}:${c.subtrackId}`;
@@ -1275,7 +1384,7 @@ class AudioEngine {
           // Wait for replacement audio to finish decoding before retiring outgoing.
           continue;
         }
-        const oldEnd = old.startBeat + old.durationBeats;
+        const oldEnd = entry.soundingEndBeat;
         const oldActivelyPlaying =
           old.startBeat <= currentBeat + 0.02 && currentBeat < oldEnd;
         if (oldActivelyPlaying) {
@@ -1291,14 +1400,15 @@ class AudioEngine {
           this.disposeScheduledClip(outId);
         }
       }
-      // First pass over modified-in-place sounding clips (e.g. left half of split)
-      // so newly added right halves in step 2 see the lane's coveredEnd immediately.
+      // First pass over modified-in-place sounding clips (e.g. left half of split
+      // or a tied origin whose future continuation moved) so newly added clips in
+      // step 2 see the lane's coveredEnd immediately.
       for (const clip of clips) {
-        const sig = clipSignature(clip, effectiveBars, this.sessionMode, clips);
+        const sig = clipSignature(clip, effectiveBars, this.sessionMode, tieClips);
         const existing = this.scheduledClips.get(clip.id);
         if (!existing || existing.signature === sig) continue;
         if (!this.ensureLoaded(clip)) continue;
-        const existingEndBeat = existing.startBeat + existing.clip.durationBeats;
+        const existingEndBeat = existing.soundingEndBeat;
         const existingActivelyPlaying =
           existing.startBeat <= currentBeat + 0.02 && currentBeat < existingEndBeat;
         if (existingActivelyPlaying) {
@@ -1313,7 +1423,7 @@ class AudioEngine {
 
     // 2. Schedule new or changed clips with boundary safety
     for (const clip of clips) {
-      const sig = clipSignature(clip, effectiveBars, this.sessionMode, clips);
+      const sig = clipSignature(clip, effectiveBars, this.sessionMode, tieClips);
       const existing = this.scheduledClips.get(clip.id);
       const pending = this.pendingSwaps.get(clip.id);
 
@@ -1324,10 +1434,7 @@ class AudioEngine {
       if (existing && existing.signature === sig && !pending) {
         continue; // Unchanged
       }
-      if (
-        pending &&
-        clipSignature(pending.clip, effectiveBars, this.sessionMode, clips) === sig
-      ) {
+      if (pending && pending.signature === sig) {
         continue; // Already queued identically for next loop
       }
 
@@ -1352,7 +1459,7 @@ class AudioEngine {
       const existingActivelyPlaying =
         Boolean(existing) &&
         existing!.startBeat <= currentBeat + 0.02 &&
-        currentBeat < existing!.startBeat + existing!.clip.durationBeats;
+        currentBeat < existing!.soundingEndBeat;
 
       if (isFreeJam) {
         this.cancelPendingSwap(clip.id);
@@ -1360,9 +1467,9 @@ class AudioEngine {
           ? freeJamCoveredEndByLane.get(laneKeyOf(clip))
           : undefined;
         if (playing && existing && existingActivelyPlaying) {
-          // Preserve active audio/MIDI until its natural end while replacing future
-          // triggers cleanly so edits never cut off sounding notes or double-trigger.
-          const existingEndBeat = existing.startBeat + existing.clip.durationBeats;
+          // Preserve active audio/MIDI until its resolved sounding end while
+          // replacing future triggers cleanly so edits never cut off sounding notes.
+          const existingEndBeat = existing.soundingEndBeat;
           const minBeat = Math.max(existingEndBeat, laneCoveredEnd ?? 0);
           const remainSec = Math.max(
             0,
@@ -1404,7 +1511,7 @@ class AudioEngine {
         // Invariant 3: newStartBeat <= currentPlayheadBeat, the clip's current
         // schedule is actively playing, or it belongs to a coordinated split/merge
         // replacement group. Swap cleanly together at loop wrap.
-        this.queueClipForNextLoop(clip);
+        this.queueClipForNextLoop(clip, sig);
       }
     }
 
@@ -1631,7 +1738,7 @@ class AudioEngine {
     };
   }
 
-  private queueClipForNextLoop(clip: Clip): void {
+  private queueClipForNextLoop(clip: Clip, signature: string): void {
     const existingPending = this.pendingSwaps.get(clip.id);
     if (existingPending) {
       existingPending.cancel();
@@ -1653,7 +1760,7 @@ class AudioEngine {
       }
     });
 
-    this.pendingSwaps.set(clip.id, { clip, cancel });
+    this.pendingSwaps.set(clip.id, { clip, signature, cancel });
   }
 
   private cancelPendingSwap(clipId: string): void {
@@ -1694,9 +1801,11 @@ class AudioEngine {
   ): ScheduledClipEntry | null {
     const channel = this.getOrCreateTrackChannel(clip.ownerId);
     const activeClips =
-      options?.allActiveClips ?? Array.from(this.latestClips.values());
+      options?.allActiveClips ??
+      this.getEffectiveTieClips(Array.from(this.latestClips.values()));
     const sig = clipSignature(clip, effectiveBars, this.sessionMode, activeClips);
     const minStartBeat = options?.minStartBeat;
+    const baseEndBeat = clip.startBeat + clip.durationBeats;
 
     if (clip.type === "midi") {
       const expanded = expandMidiClipNotesWithTies(
@@ -1706,6 +1815,13 @@ class AudioEngine {
       ).filter(
         (ev) => minStartBeat === undefined || ev.timelineBeat >= minStartBeat - 1e-4
       );
+      let soundingEndBeat = baseEndBeat;
+      for (const ev of expanded) {
+        const evEnd =
+          ev.timelineBeat +
+          Math.min(ev.remainingBeats, Math.max(0.01, ev.note.durationBeats));
+        if (evEnd > soundingEndBeat) soundingEndBeat = evEnd;
+      }
       if (expanded.length === 0) {
         // Keep entry registered with its resolved signature (e.g. when every note
         // in this segment is tied seamlessly from a preceding FreeJam segment) so
@@ -1716,6 +1832,7 @@ class AudioEngine {
           signature: sig,
           ownerId: clip.ownerId,
           startBeat: clip.startBeat,
+          soundingEndBeat: baseEndBeat,
           type: "midi",
           ...(minStartBeat !== undefined
             ? { partialMinStartBeat: minStartBeat }
@@ -1779,10 +1896,12 @@ class AudioEngine {
         signature: sig,
         ownerId: clip.ownerId,
         startBeat: clip.startBeat,
+        soundingEndBeat,
         type: "midi",
         part,
         synth,
         muteGain,
+        resolvedMidiEvents: expanded,
         ...(minStartBeat !== undefined ? { partialMinStartBeat: minStartBeat } : {}),
         clip,
       };
@@ -1821,6 +1940,7 @@ class AudioEngine {
             signature: sig,
             ownerId: clip.ownerId,
             startBeat: clip.startBeat,
+            soundingEndBeat: baseEndBeat,
             type: "audio",
             partialMinStartBeat: minStartBeat,
             clip,
@@ -1875,6 +1995,7 @@ class AudioEngine {
         signature: sig,
         ownerId: clip.ownerId,
         startBeat: clip.startBeat,
+        soundingEndBeat: baseEndBeat,
         type: "audio",
         activeSources,
         muteGain,

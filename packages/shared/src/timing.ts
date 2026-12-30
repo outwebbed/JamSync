@@ -236,6 +236,7 @@ export function quantizeMidiNotes(
     if (prev) {
       prev.durationBeats = Math.max(prev.durationBeats, n.durationBeats);
       prev.velocity = Math.max(prev.velocity, n.velocity);
+      if (!n.tiedFromPrev) delete prev.tiedFromPrev;
     } else {
       const copy = { ...n };
       deduped.push(copy);
@@ -819,19 +820,24 @@ export function expandMidiClipNotesWithTies(
       const visited = new Set<string>([clip.id]);
 
       while (currEnd < loopLen - 1e-4) {
-        const nextClip = laneClips.find((cand) => {
-          if (visited.has(cand.id)) return false;
-          return Math.abs(cand.startBeat - currEnd) <= MIDI_TIE_EPSILON_BEATS;
-        });
-        if (!nextClip) break;
-
-        const nextEv = getExpanded(nextClip).find(
-          (candEv) =>
-            candEv.note.note === ev.note.note &&
-            candEv.note.tiedFromPrev === true &&
-            candEv.clipRelativeBeat <= MIDI_TIE_EPSILON_BEATS
-        );
-        if (!nextEv) break;
+        let nextClip: Clip | null = null;
+        let nextEv: ExpandedMidiEvent | null = null;
+        for (const cand of laneClips) {
+          if (visited.has(cand.id)) continue;
+          if (Math.abs(cand.startBeat - currEnd) > MIDI_TIE_EPSILON_BEATS) continue;
+          const matchedEv = getExpanded(cand).find(
+            (candEv) =>
+              candEv.note.note === ev.note.note &&
+              candEv.note.tiedFromPrev === true &&
+              candEv.clipRelativeBeat <= MIDI_TIE_EPSILON_BEATS
+          );
+          if (matchedEv) {
+            nextClip = cand;
+            nextEv = matchedEv;
+            break;
+          }
+        }
+        if (!nextClip || !nextEv) break;
 
         visited.add(nextClip.id);
         const nextClipEnd = Math.min(
