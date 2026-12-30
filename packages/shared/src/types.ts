@@ -117,6 +117,8 @@ export interface MidiNote {
   timeBeat: number;     // Offset relative to clip startBeat
   durationBeats: number;
   velocity: number;     // 0.0 to 1.0
+  /** True when this note continues a key already held across the previous FreeJam segment boundary. */
+  tiedFromPrev?: boolean;
 }
 
 export interface Clip {

@@ -27,6 +27,7 @@ interface ActiveCaptureNote {
   note: string;
   startBeat: number;
   velocity: number;
+  tiedFromPrev?: boolean;
 }
 
 export interface RecordedMidiResult {
@@ -216,6 +217,7 @@ class SynthManager {
             Math.max(0.125, relativeEnd - active.startBeat).toFixed(4)
           ),
           velocity: Number(active.velocity.toFixed(2)),
+          ...(active.tiedFromPrev ? { tiedFromPrev: true } : {}),
         });
       }
       if (this.activeCaptureNotes.size === 0) {
@@ -308,25 +310,33 @@ class SynthManager {
 
   /**
    * Close the current capture pass after `durationBeats`. Notes still held are
-   * cut at the end and, if `nextStartBeat` is given, re-opened at the start of
-   * the next pass (capture keeps running); otherwise capture stops.
+   * cut cleanly at the boundary and, if `nextStartBeat` is given, re-opened at
+   * the start of the next pass (capture keeps running); when `tieHeldNotes` is
+   * true (FreeJam sequential segments), the re-opened continuation is marked
+   * `tiedFromPrev` so playback sustains smoothly across the bar line without
+   * an audible gap or re-attack.
    */
   rollCapture(
     durationBeats: number,
     nextStartBeat: number | null,
-    nextStartTime = 0
+    nextStartTime = 0,
+    options?: { tieHeldNotes?: boolean }
   ): RecordedMidiResult {
     const startBeat = this.captureStartBeat;
+    const tieNext = Boolean(options?.tieHeldNotes);
     for (const active of this.activeCaptureNotes.values()) {
+      const remainingToEdge = Math.max(0.01, durationBeats - active.startBeat);
       this.capturedNotes.push({
         note: active.note,
         timeBeat: Number(active.startBeat.toFixed(4)),
-        durationBeats: Number(
-          Math.max(0.125, durationBeats - active.startBeat).toFixed(4)
-        ),
+        durationBeats: Number(remainingToEdge.toFixed(4)),
         velocity: Number(active.velocity.toFixed(2)),
+        ...(active.tiedFromPrev ? { tiedFromPrev: true } : {}),
       });
-      if (nextStartBeat !== null) active.startBeat = 0;
+      if (nextStartBeat !== null) {
+        active.startBeat = 0;
+        active.tiedFromPrev = tieNext;
+      }
     }
     if (nextStartBeat === null) {
       this.activeCaptureNotes.clear();

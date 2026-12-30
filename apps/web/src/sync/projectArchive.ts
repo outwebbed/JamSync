@@ -609,6 +609,7 @@ function sanitizeMidiNotes(raw: unknown, maxDuration: number): MidiNote[] {
       timeBeat: Number(rec.timeBeat.toFixed(4)),
       durationBeats: Number(Math.min(maxDuration, rec.durationBeats).toFixed(4)),
       velocity: Number(velocity.toFixed(2)),
+      ...(rec.tiedFromPrev === true ? { tiedFromPrev: true } : {}),
     });
   }
   return notes;
@@ -653,6 +654,7 @@ function sanitizeOriginalMidiNotes(
       timeBeat: rec.timeBeat,
       durationBeats: rec.durationBeats,
       velocity: rec.velocity,
+      ...(rec.tiedFromPrev === true ? { tiedFromPrev: true } : {}),
     });
   }
   return notes;

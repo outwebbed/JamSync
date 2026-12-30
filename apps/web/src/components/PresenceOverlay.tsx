@@ -165,13 +165,13 @@ export function PresenceOverlay({
             aria-label="FreeJam recording segment length"
             title={
               recordBusy
-                ? "Stop recording to change FreeJam segment length"
-                : "Length of each recorded segment streamed while jamming in FreeJam mode (1b default, or Unbounded single clip)"
+                ? "Stop recording to change FreeJam recording segment length"
+                : "Length of each recorded clip segment in FreeJam mode (1b–8b per clip, or Unbounded for one continuous clip). Use Grid to snap clip drags, resizes, and splits."
             }
           >
             <span className="inline-flex items-center gap-1 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
               <Layers className="h-3 w-3 text-emerald-400" aria-hidden="true" />
-              <span>Segment</span>
+              <span>Rec Seg</span>
             </span>
             {FREEJAM_SEGMENT_OPTIONS.map((seg: FreeJamSegmentBars) => {
               const active = freeJamSegmentBars === seg;
@@ -210,7 +210,7 @@ export function PresenceOverlay({
           className="inline-flex flex-wrap items-center gap-1 max-w-full rounded-md border border-zinc-800 bg-zinc-950/80 p-0.5"
           role="group"
           aria-label="Clip drag and resize snap grid"
-          title="Snap grid for dragging and resizing clips (Shift+G)"
+          title="Snap grid for dragging, resizing, and splitting clips (Shift+G)"
         >
           <span className="inline-flex items-center gap-1 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
             <Grid3X3 className="h-3 w-3 text-sky-400" aria-hidden="true" />

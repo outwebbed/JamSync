@@ -6,6 +6,7 @@ import {
   computeFreeJamExportBars,
   expandAudioClipSegments,
   expandMidiClipNotes,
+  expandMidiClipNotesWithTies,
   getClipSourceDurationBeats,
   isClipMutedByPartnerMode,
   loopDurationSeconds,
@@ -330,7 +331,7 @@ async function renderClipsOffline(params: {
         const dest = getBus(clip.ownerId);
 
         if (clip.type === "midi") {
-          const expanded = expandMidiClipNotes(clip, loopBars);
+          const expanded = expandMidiClipNotesWithTies(clip, clips, loopBars);
           if (expanded.length === 0) continue;
           const synth = new Tone.PolySynth(Tone.Synth, {
             oscillator: { type: "triangle" },
