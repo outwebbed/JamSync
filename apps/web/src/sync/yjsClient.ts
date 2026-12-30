@@ -215,8 +215,26 @@ export class JamSyncYjsClient {
   }
 
   getSubtracks(): Subtrack[] {
+    // Derive clipIds authoritatively from clipsMap so independent clip inserts
+    // merge cleanly across peers without rewriting contributor-owned subtrack
+    // metadata entries in Y.Map<Subtrack>.
+    const clipIdsBySubtrack = new Map<string, string[]>();
+    this.clipsMap.forEach((clip) => {
+      const list = clipIdsBySubtrack.get(clip.subtrackId);
+      if (list) {
+        list.push(clip.id);
+      } else {
+        clipIdsBySubtrack.set(clip.subtrackId, [clip.id]);
+      }
+    });
+
     const list: Subtrack[] = [];
-    this.subtracksMap.forEach((sub) => list.push(sub));
+    this.subtracksMap.forEach((sub) => {
+      list.push({
+        ...sub,
+        clipIds: clipIdsBySubtrack.get(sub.id) ?? [],
+      });
+    });
     return list;
   }
 

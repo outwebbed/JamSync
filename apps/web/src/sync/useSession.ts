@@ -1130,13 +1130,11 @@ export function useSession({
         if (!plan.canApply) return;
 
         for (const clip of createdClips) {
-          const sub = client.subtracksMap.get(clip.subtrackId);
-          if (!sub) continue;
+          if (!client.subtracksMap.has(clip.subtrackId)) continue;
+          // Write only to clipsMap (keyed per clipId) rather than rewriting other
+          // contributors' subtracksMap entries; subtrack clipIds are derived from
+          // clipsMap so concurrent lane renames and appends merge CRDT-safely.
           client.clipsMap.set(clip.id, clip);
-          client.subtracksMap.set(clip.subtrackId, {
-            ...sub,
-            clipIds: [...sub.clipIds, clip.id],
-          });
           createdCount += 1;
         }
 
