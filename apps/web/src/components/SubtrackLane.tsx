@@ -20,6 +20,10 @@ import {
 } from "lucide-react";
 import { useLocalStore } from "../store/useLocalStore";
 import { ClipBlock, type RemoteDragInfo } from "./ClipBlock";
+import {
+  LiveRecordingBlock,
+  type LiveRecordingOverlayInfo,
+} from "./LiveRecordingBlock";
 import { TakeSelector } from "./TakeSelector";
 import { TRACK_HEADER_WIDTH_PX } from "./TimelineGrid";
 
@@ -28,9 +32,12 @@ interface SubtrackLaneProps {
   clips: Clip[];
   color: string;
   loopBars: number;
+  bpm: number;
   isOwner: boolean;
   canDeleteSubtrack?: boolean;
   isRemoteRecordingOnLane?: boolean;
+  liveRecording?: LiveRecordingOverlayInfo | null;
+  recentLiveClipIds?: Record<string, boolean>;
   remoteDragsByClipId?: Record<string, RemoteDragInfo>;
   onRenameSubtrack?: (subtrackId: string, name: string) => void;
   onDeleteSubtrack?: (subtrackId: string) => void;
@@ -62,9 +69,12 @@ export function SubtrackLane({
   clips,
   color,
   loopBars,
+  bpm,
   isOwner,
   canDeleteSubtrack = false,
   isRemoteRecordingOnLane = false,
+  liveRecording = null,
+  recentLiveClipIds = {},
   remoteDragsByClipId = {},
   onRenameSubtrack,
   onDeleteSubtrack,
@@ -575,6 +585,17 @@ export function SubtrackLane({
           ))}
         </div>
 
+        {/* Live growing FreeJam recording block (local or remote via Awareness) */}
+        {liveRecording && (
+          <LiveRecordingBlock
+            info={liveRecording}
+            subtrackType={subtrack.type}
+            color={color}
+            loopBars={loopBars}
+            bpm={bpm}
+          />
+        )}
+
         {/* Clips */}
         {clips.map((clip, i) => (
           <ClipBlock
@@ -587,6 +608,7 @@ export function SubtrackLane({
             isSubtrackMuted={isSubtrackMuted}
             isMutedBySubtrackSolo={isMutedByOtherSolo}
             isSelected={selectedClipIds.includes(clip.id)}
+            justArrived={Boolean(recentLiveClipIds[clip.id])}
             mergeNextClip={
               isOwner ? findMergeNextClip(clip, activeLaneClips) : null
             }

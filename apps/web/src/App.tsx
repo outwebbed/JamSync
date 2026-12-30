@@ -5,6 +5,7 @@ import {
   MAX_FREEJAM_SECONDS,
   beatsToSeconds,
   computeClipSplitBeat,
+  computeFreeJamFollowBeat,
   computeFreeJamTimelineBars,
   formatBarBeat,
   formatElapsedClock,
@@ -15,6 +16,7 @@ import {
   splitClipAtBeat,
   totalLoopBeats,
   type Clip,
+  type LiveRecordingAwareness,
   type SessionMode,
   type UserAwareness,
 } from "@jamsync/shared";
@@ -35,6 +37,7 @@ import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
 import { AudioExportDialog } from "./components/AudioExportDialog";
 import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
+import type { LiveRecordingOverlayInfo } from "./components/LiveRecordingBlock";
 import { ParentTrack } from "./components/ParentTrack";
 import { PresenceOverlay } from "./components/PresenceOverlay";
 import {
@@ -130,6 +133,10 @@ export default function App() {
   const recordMode = useLocalStore((s) => s.recordMode);
   const setArmedStartBeat = useLocalStore((s) => s.setArmedStartBeat);
   const setRecordStarting = useLocalStore((s) => s.setRecordStarting);
+  const liveRecordingSegment = useLocalStore((s) => s.liveRecordingSegment);
+  const setLiveRecordingSegment = useLocalStore(
+    (s) => s.setLiveRecordingSegment
+  );
   const armedSubtrackId = useLocalStore((s) => s.armedSubtrackId);
   const setArmedSubtrackId = useLocalStore((s) => s.setArmedSubtrackId);
   const showSynthKeyboard = useLocalStore((s) => s.showSynthKeyboard);
@@ -151,6 +158,12 @@ export default function App() {
 
   const [freeJamPlayheadBar, setFreeJamPlayheadBar] = useState(0);
   const [isMergingClips, setIsMergingClips] = useState(false);
+  const [recentLiveClipIds, setRecentLiveClipIds] = useState<
+    Record<string, boolean>
+  >({});
+  const knownClipIdsRef = useRef<Set<string> | null>(null);
+  const joinedAtMsRef = useRef<number>(0);
+  const recentClipTimersRef = useRef<Map<string, number>>(new Map());
   const recordTimerRef = useRef<number | null>(null);
   const recordingSessionSeqRef = useRef(0);
   const activeRecordingSessionRef = useRef<number | null>(null);
@@ -300,6 +313,88 @@ export default function App() {
     }, 250);
     return () => window.clearInterval(timer);
   }, [isFreeJam]);
+
+  // Pulse newly arriving FreeJam trailing live-feed clips briefly as they lock in
+  // (clock-skew free: only clips seen after initial room hydration animate).
+  useEffect(() => {
+    if (!joined) {
+      knownClipIdsRef.current = null;
+      joinedAtMsRef.current = 0;
+      return;
+    }
+    if (knownClipIdsRef.current === null) {
+      knownClipIdsRef.current = new Set(clips.map((c) => c.id));
+      joinedAtMsRef.current = performance.now();
+      return;
+    }
+    const known = knownClipIdsRef.current;
+    // Skip arrival pulse for initial room hydration right after joining.
+    const hydratingInitialRoom =
+      known.size === 0 && performance.now() - joinedAtMsRef.current < 2000;
+    const newlyArrived: string[] = [];
+    for (const clip of clips) {
+      if (!known.has(clip.id)) {
+        known.add(clip.id);
+        if (!hydratingInitialRoom && clip.freeJamStreamId && !clip.muted) {
+          newlyArrived.push(clip.id);
+        }
+      }
+    }
+    if (newlyArrived.length === 0) return;
+
+    setRecentLiveClipIds((prev) => {
+      const next = { ...prev };
+      for (const id of newlyArrived) next[id] = true;
+      return next;
+    });
+    for (const id of newlyArrived) {
+      const prevTimer = recentClipTimersRef.current.get(id);
+      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      const timerId = window.setTimeout(() => {
+        recentClipTimersRef.current.delete(id);
+        setRecentLiveClipIds((prev) => {
+          if (!prev[id]) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }, 1400);
+      recentClipTimersRef.current.set(id, timerId);
+    }
+  }, [clips, joined]);
+
+  useEffect(() => {
+    const timers = recentClipTimersRef.current;
+    return () => {
+      for (const timerId of timers.values()) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  // Broadcast live FreeJam recording beat heartbeat via ephemeral Awareness (~6 Hz)
+  // so remote collaborators watch the active recording segment grow smoothly.
+  useEffect(() => {
+    if (!joined || !liveRecordingSegment || liveRecordingSegment.mode !== "freejam") {
+      return;
+    }
+    const sendHeartbeat = () => {
+      const beat = Math.max(
+        liveRecordingSegment.startBeat,
+        audioEngine.getCurrentBeat()
+      );
+      updateAwareness({
+        liveRecording: {
+          ...liveRecordingSegment,
+          currentBeat: Number(beat.toFixed(3)),
+        },
+      });
+    };
+    sendHeartbeat();
+    const timer = window.setInterval(sendHeartbeat, 150);
+    return () => window.clearInterval(timer);
+  }, [joined, liveRecordingSegment, updateAwareness]);
 
   // Auto-arm user's first subtrack once synced into the room
   useEffect(() => {
@@ -465,6 +560,34 @@ export default function App() {
       setSessionMode(nextMode);
     },
     [setSessionMode, setStatusMessage]
+  );
+
+  const handleFollowLivePeer = useCallback(
+    async (liveRec: LiveRecordingAwareness) => {
+      const s = useLocalStore.getState();
+      if (
+        s.recordStarting ||
+        s.isRecording ||
+        s.armedStartBeat !== null ||
+        s.countInBeat !== null
+      ) {
+        setStatusMessage("Stop recording before jumping to a collaborator's live feed.");
+        return;
+      }
+      const targetBeat = computeFreeJamFollowBeat(
+        liveRec,
+        clipsRef.current,
+        meta.bpm
+      );
+      await audioEngine.ensureStarted();
+      setAudioUnlocked(true);
+      audioEngine.seekToBeat(targetBeat);
+      if (!audioEngine.isPlaying()) {
+        const started = await audioEngine.play();
+        if (started) setIsPlaying(true);
+      }
+    },
+    [meta.bpm, setAudioUnlocked, setIsPlaying, setStatusMessage]
   );
 
   const handleTogglePlay = useCallback(async () => {
@@ -858,6 +981,12 @@ export default function App() {
               durationBeats: take.durationBeats,
               type: "midi",
               midiNotes: take.midiNotes,
+              ...(take.freeJamStreamId
+                ? {
+                    freeJamStreamId: take.freeJamStreamId,
+                    freeJamStreamSeq: take.freeJamStreamSeq,
+                  }
+                : {}),
             };
           } else {
             const channels = take.channels.length > 0 ? take.channels : [take.pcm];
@@ -885,6 +1014,12 @@ export default function App() {
               type: "audio",
               audioHash,
               peaks: extractWaveformPeaks(buffer, 128),
+              ...(take.freeJamStreamId
+                ? {
+                    freeJamStreamId: take.freeJamStreamId,
+                    freeJamStreamSeq: take.freeJamStreamSeq,
+                  }
+                : {}),
             };
           }
           if (signal.aborted) return; // unmounted / room changed meanwhile
@@ -919,6 +1054,25 @@ export default function App() {
           setArmedStartBeat(null);
           setIsRecording(true);
         },
+        onSegmentChange: (seg) => {
+          if (seg && seg.mode === "freejam") {
+            const live: LiveRecordingAwareness = {
+              subtrackId,
+              startBeat: seg.startBeat,
+              sessionStartBeat: seg.sessionStartBeat,
+              currentBeat: Number(
+                Math.max(seg.startBeat, audioEngine.getCurrentBeat()).toFixed(3)
+              ),
+              segmentBars: seg.segmentBars,
+              mode: seg.mode,
+            };
+            setLiveRecordingSegment(live);
+            updateAwareness({ liveRecording: live });
+          } else {
+            setLiveRecordingSegment(null);
+            updateAwareness({ liveRecording: null });
+          }
+        },
         onTake: async (take, signal) => {
           try {
             await saveTake(take, signal);
@@ -932,6 +1086,8 @@ export default function App() {
           setRecordStarting(false);
           setArmedStartBeat(null);
           setIsRecording(false);
+          setLiveRecordingSegment(null);
+          updateAwareness({ liveRecording: null });
         },
         onMaxDurationReached: () => {
           setIsPlaying(false);
@@ -951,10 +1107,12 @@ export default function App() {
       setAudioUnlocked,
       setIsPlaying,
       setIsRecording,
+      setLiveRecordingSegment,
       setRecordStarting,
       setShowSynthKeyboard,
       setStatusMessage,
       shareViaServer,
+      updateAwareness,
       userId,
     ]
   );
@@ -1351,14 +1509,54 @@ export default function App() {
     return { remoteAwarenessByUserId: byUser, remoteDragsByClipId: byClip };
   }, [awarenessUsers, userId]);
 
+  // Index live FreeJam recording blocks (both local and remote via Awareness) by subtrackId
+  const { liveRecordingsBySubtrack, maxRemoteLiveBeat } = useMemo(() => {
+    const bySub: Record<string, LiveRecordingOverlayInfo> = {};
+    let maxBeat = 0;
+    if (!isFreeJam) {
+      return { liveRecordingsBySubtrack: bySub, maxRemoteLiveBeat: 0 };
+    }
+    if (liveRecordingSegment && liveRecordingSegment.mode === "freejam") {
+      bySub[liveRecordingSegment.subtrackId] = {
+        subtrackId: liveRecordingSegment.subtrackId,
+        startBeat: liveRecordingSegment.startBeat,
+        sessionStartBeat: liveRecordingSegment.sessionStartBeat,
+        currentBeat: liveRecordingSegment.currentBeat,
+        segmentBars: liveRecordingSegment.segmentBars,
+        isLocal: true,
+        recorderName: userName || "You",
+        inputLevel: 0,
+      };
+      maxBeat = Math.max(maxBeat, liveRecordingSegment.currentBeat);
+    }
+    for (const u of awarenessUsers) {
+      if (u.userId === userId) continue;
+      const lr = u.liveRecording;
+      if (lr && lr.mode === "freejam") {
+        bySub[lr.subtrackId] = {
+          subtrackId: lr.subtrackId,
+          startBeat: lr.startBeat,
+          sessionStartBeat: lr.sessionStartBeat,
+          currentBeat: lr.currentBeat,
+          segmentBars: lr.segmentBars,
+          isLocal: false,
+          recorderName: u.name,
+          inputLevel: u.inputLevel,
+        };
+        maxBeat = Math.max(maxBeat, lr.currentBeat);
+      }
+    }
+    return { liveRecordingsBySubtrack: bySub, maxRemoteLiveBeat: maxBeat };
+  }, [awarenessUsers, isFreeJam, liveRecordingSegment, userId, userName]);
+
   const displayedBars = useMemo(() => {
     if (!isFreeJam) return meta.loopBars;
-    return computeFreeJamTimelineBars(
-      meta.bpm,
-      clips,
-      freeJamPlayheadBar * BEATS_PER_BAR
+    const furthestPlayhead = Math.max(
+      freeJamPlayheadBar * BEATS_PER_BAR,
+      maxRemoteLiveBeat
     );
-  }, [clips, freeJamPlayheadBar, isFreeJam, meta.bpm, meta.loopBars]);
+    return computeFreeJamTimelineBars(meta.bpm, clips, furthestPlayhead);
+  }, [clips, freeJamPlayheadBar, isFreeJam, maxRemoteLiveBeat, meta.bpm, meta.loopBars]);
 
   const armedSubtrack = subtracks.find(
     (s) => s.id === armedSubtrackId && s.parentId === userId
@@ -1425,6 +1623,7 @@ export default function App() {
           currentUserId={userId}
           partnerClipIds={partnerClipIds}
           sessionMode={sessionMode}
+          onFollowLivePeer={handleFollowLivePeer}
         />
       )}
 
@@ -1454,10 +1653,13 @@ export default function App() {
               subtracks={subtracks.filter((s) => s.parentId === track.id)}
               clipsBySubtrack={clipsBySubtrack}
               loopBars={displayedBars}
+              bpm={meta.bpm}
               isOwner={track.id === userId}
               isRecordingRemote={Boolean(remoteState?.isRecording)}
               remoteArmedSubtrackId={remoteState?.armedSubtrackId ?? null}
               remoteInputLevel={remoteState?.inputLevel ?? 0}
+              liveRecordingsBySubtrack={liveRecordingsBySubtrack}
+              recentLiveClipIds={recentLiveClipIds}
               remoteDragsByClipId={remoteDragsByClipId}
               onToggleExpand={toggleTrackExpanded}
               onAddSubtrack={handleAddSubtrack}

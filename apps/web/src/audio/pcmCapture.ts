@@ -8,7 +8,7 @@ class JamsyncPcmTap extends AudioWorkletProcessor {
     super();
     const ch = options && options.processorOptions && options.processorOptions.channelCount === 2 ? 2 : 1;
     this.chCount = ch;
-    this.bufs = Array.from({ length: ch }, () => new Float32Array(2048));
+    this.bufs = Array.from({ length: ch }, () => new Float32Array(1024));
     this.n = 0;
     this.f0 = 0;
   }
@@ -25,7 +25,7 @@ class JamsyncPcmTap extends AudioWorkletProcessor {
       if (this.n === this.bufs[0].length) {
         const transfer = this.bufs.map((b) => b.buffer);
         this.port.postMessage({ frame: this.f0, channels: this.bufs }, transfer);
-        this.bufs = Array.from({ length: this.chCount }, () => new Float32Array(2048));
+        this.bufs = Array.from({ length: this.chCount }, () => new Float32Array(1024));
         this.n = 0;
       }
     }
@@ -71,6 +71,7 @@ export class PcmCapture {
   readonly channelCount: 1 | 2;
   private chunks: Chunk[] = [];
   private disposed = false;
+  private frameWaiters: Array<{ frame: number; resolve: () => void }> = [];
   private node: AudioWorkletNode;
   private source: MediaStreamAudioSourceNode;
   private sink: GainNode;
@@ -90,6 +91,18 @@ export class PcmCapture {
     });
     this.node.port.onmessage = (e: MessageEvent<Chunk>) => {
       this.chunks.push(e.data);
+      if (this.frameWaiters.length > 0) {
+        const latest = this.latestFrame();
+        const remaining: Array<{ frame: number; resolve: () => void }> = [];
+        for (const waiter of this.frameWaiters) {
+          if (latest >= waiter.frame) {
+            waiter.resolve();
+          } else {
+            remaining.push(waiter);
+          }
+        }
+        this.frameWaiters = remaining;
+      }
     };
     // Silent sink keeps the worklet pulled by the graph without monitoring the input.
     this.sink = ctx.createGain();
@@ -117,16 +130,24 @@ export class PcmCapture {
     return last ? last.frame + len : 0;
   }
 
-  /** Resolves once frames up to `frame` arrived, on dispose, or after `timeoutMs`. */
-  async waitForFrame(frame: number, timeoutMs = 2500): Promise<void> {
-    const deadline = performance.now() + timeoutMs;
-    while (
-      !this.disposed &&
-      this.latestFrame() < frame &&
-      performance.now() < deadline
-    ) {
-      await new Promise((r) => setTimeout(r, 20));
+  /** Resolves immediately once frames up to `frame` arrive, on dispose, or after `timeoutMs`. */
+  waitForFrame(frame: number, timeoutMs = 2500): Promise<void> {
+    if (this.disposed || this.latestFrame() >= frame) {
+      return Promise.resolve();
     }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timerId);
+        this.frameWaiters = this.frameWaiters.filter((w) => w !== waiter);
+        resolve();
+      };
+      const waiter = { frame, resolve: done };
+      const timerId = setTimeout(done, timeoutMs);
+      this.frameWaiters.push(waiter);
+    });
   }
 
   /** Copy `length` frames from `startFrame` for all captured channels (1 or 2). */
@@ -168,6 +189,11 @@ export class PcmCapture {
 
   dispose(): void {
     this.disposed = true;
+    const waiters = this.frameWaiters;
+    this.frameWaiters = [];
+    for (const waiter of waiters) {
+      waiter.resolve();
+    }
     this.node.port.onmessage = null;
     try {
       this.source.disconnect();

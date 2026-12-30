@@ -147,6 +147,10 @@ class AudioEngine {
   private freeJamLiveEntries = new Map<string, ScheduledClipEntry>();
   /** Per-subtrack end beat cursor so consecutive remote FreeJam chunks stream gap-free. */
   private freeJamStreamCursorBySubtrack = new Map<string, number>();
+  /** Reserved bar-aligned audition beats for earlier-seq FreeJam chunks still decoding. */
+  private freeJamReservedSlotByClipId = new Map<string, number>();
+  /** Subscribers notified when active FreeJam live-audition clip IDs change. */
+  private freeJamLiveListeners = new Set<() => void>();
   /** Clips already known (while stopped or previously auditioned) so only fresh live chunks stream. */
   private seenFreeJamClipIds = new Set<string>();
   private retiringClips = new Set<RetiringClipEntry>();
@@ -230,6 +234,25 @@ class AudioEngine {
 
     if (this.allClips.length > 0) {
       this.syncClips(this.allClips);
+    }
+  }
+
+  /** Subscribe to active FreeJam live-audition clip updates (`useSyncExternalStore`). */
+  subscribeLiveAuditions = (listener: () => void): (() => void) => {
+    this.freeJamLiveListeners.add(listener);
+    return () => {
+      this.freeJamLiveListeners.delete(listener);
+    };
+  };
+
+  /** True while a remote FreeJam clip is queued or playing in the trailing live feed. */
+  isClipLiveAuditioning(clipId: string): boolean {
+    return this.freeJamLiveEntries.has(clipId);
+  }
+
+  private emitLiveAuditions(): void {
+    for (const listener of this.freeJamLiveListeners) {
+      listener();
     }
   }
 
@@ -727,22 +750,31 @@ class AudioEngine {
   }
 
   /**
-   * Start the transport from beat 0 `leadSec` from now (used when recording is
-   * armed while stopped, so events scheduled at beat 0 are not missed).
+   * Start the transport from `beat` `leadSec` from now (used when recording is
+   * armed while stopped, so events scheduled at `beat` are not missed).
    */
-  startFromBeginning(leadSec: number): void | Promise<void> {
+  startFromBeat(beat: number, leadSec: number): void | Promise<void> {
     this.pendingSeekBeat = null;
     // Starts synchronously once audio is up, so a caller that already awaited
     // ensureStarted() has no gap in which its state could change.
     const go = () => {
       const transport = Tone.getTransport();
-      transport.seconds = 0;
+      const safeBeat = Math.max(0, beat);
+      transport.seconds = beatsToSeconds(safeBeat, this.bpm);
       transport.start(`+${leadSec}`);
     };
     if (!this.started || Tone.getContext().state !== "running") {
       return this.ensureStarted().then(go);
     }
     go();
+  }
+
+  /**
+   * Start the transport from beat 0 `leadSec` from now (used when recording is
+   * armed while stopped, so events scheduled at beat 0 are not missed).
+   */
+  startFromBeginning(leadSec: number): void | Promise<void> {
+    return this.startFromBeat(0, leadSec);
   }
 
   /**
@@ -928,11 +960,16 @@ class AudioEngine {
   }
 
   private clearFreeJamLiveAuditions(): void {
+    const hadEntries = this.freeJamLiveEntries.size > 0;
     for (const entry of this.freeJamLiveEntries.values()) {
       this.disposeClipResources(entry);
     }
     this.freeJamLiveEntries.clear();
     this.freeJamStreamCursorBySubtrack.clear();
+    this.freeJamReservedSlotByClipId.clear();
+    if (hadEntries) {
+      this.emitLiveAuditions();
+    }
   }
 
   isPlaying(): boolean {
@@ -1095,10 +1132,20 @@ class AudioEngine {
         this.cancelPendingSwap(clipId);
       }
     }
+    let removedLiveEntry = false;
     for (const [clipId, entry] of Array.from(this.freeJamLiveEntries.entries())) {
       if (!incomingMap.has(clipId)) {
         this.freeJamLiveEntries.delete(clipId);
         this.disposeClipResources(entry);
+        removedLiveEntry = true;
+      }
+    }
+    if (removedLiveEntry) {
+      this.emitLiveAuditions();
+    }
+    for (const clipId of Array.from(this.freeJamReservedSlotByClipId.keys())) {
+      if (!incomingMap.has(clipId)) {
+        this.freeJamReservedSlotByClipId.delete(clipId);
       }
     }
     for (const clipId of Array.from(this.seenFreeJamClipIds)) {
@@ -1273,6 +1320,7 @@ class AudioEngine {
       // for this clip stays; loading re-runs this sync.
       if (!this.ensureLoaded(clip)) continue;
 
+      const liveCatchupLeadBeats = secondsToBeats(0.04, this.bpm);
       const isFreshRemoteLiveFreeJamChunk =
         isFreeJam &&
         playing &&
@@ -1280,9 +1328,8 @@ class AudioEngine {
         !this.seenFreeJamClipIds.has(clip.id) &&
         Boolean(this.localUserId) &&
         clip.ownerId !== this.localUserId &&
-        clip.createdAt !== undefined &&
-        Date.now() - clip.createdAt < 45_000 &&
-        clip.startBeat <= currentBeat + 0.08;
+        Boolean(clip.freeJamStreamId) &&
+        clip.startBeat <= currentBeat + liveCatchupLeadBeats;
 
       this.seenFreeJamClipIds.add(clip.id);
 
@@ -1297,6 +1344,8 @@ class AudioEngine {
         const laneCoveredEnd = playing
           ? freeJamCoveredEndByLane.get(laneKeyOf(clip))
           : undefined;
+        const willLiveAudition =
+          isFreshRemoteLiveFreeJamChunk && laneCoveredEnd === undefined;
         if (playing && existing && existingActivelyPlaying) {
           // Preserve active audio/MIDI until its natural end while replacing future
           // triggers cleanly so edits never cut off sounding notes or double-trigger.
@@ -1317,12 +1366,17 @@ class AudioEngine {
           // defer this replacement/split-right clip's triggers until `laneCoveredEnd`.
           this.disposeScheduledClip(clip.id);
           this.scheduleClipNow(clip, { minStartBeat: laneCoveredEnd });
+        } else if (willLiveAudition) {
+          // Defer canonical triggers past currentBeat so a segment arriving right
+          // on the beat never double-plays at both its canonical beat and live audition.
+          this.disposeScheduledClip(clip.id);
+          this.scheduleClipNow(clip, { minStartBeat: currentBeat + 0.25 });
         } else {
           this.disposeScheduledClip(clip.id);
           this.scheduleClipNow(clip);
         }
 
-        if (isFreshRemoteLiveFreeJamChunk && laneCoveredEnd === undefined) {
+        if (willLiveAudition) {
           // A remote peer's FreeJam chunk arrived after its recorded beat window
           // already passed our live playhead: audition it bar-aligned without
           // altering its canonical timeline position.
@@ -1539,6 +1593,7 @@ class AudioEngine {
     mutedClips: string[];
     mutedOwners: string[];
     soloedSubtracks: string[];
+    liveAuditions: string[];
   } {
     return {
       scheduled: Array.from(this.scheduledClips.keys()),
@@ -1547,6 +1602,7 @@ class AudioEngine {
       mutedClips: Array.from(this.mutedClipIds),
       mutedOwners: Array.from(this.getEffectivelyMutedOwners()),
       soloedSubtracks: Array.from(this.soloedSubtrackIds),
+      liveAuditions: Array.from(this.freeJamLiveEntries.keys()),
     };
   }
 
@@ -1807,18 +1863,64 @@ class AudioEngine {
   /**
    * Queue a one-shot, bar-aligned live audition of a remote peer's newly
    * arrived FreeJam chunk when its canonical beat window already passed the
-   * local playhead, chaining consecutive chunks per subtrack gap-free.
+   * local playhead, chaining consecutive chunks per subtrack gap-free and
+   * preserving `freeJamStreamSeq` order across concurrent async audio decodes.
    */
   private scheduleFreeJamLiveAudition(clip: Clip): void {
     const effectiveBars = this.getMaxTimelineBars();
     const maxBeats = totalLoopBeats(effectiveBars);
-    const nextBar = this.getNextBarBeat(0.12);
-    const prevCursor = this.freeJamStreamCursorBySubtrack.get(clip.subtrackId) ?? 0;
-    const liveStartBeat = Math.max(nextBar, prevCursor);
+    const currentBeat = this.getCurrentBeat();
+    const minLeadBeats = secondsToBeats(0.04, this.bpm);
+    const nextBar = this.getNextBarBeat(0.04);
+
+    let liveStartBeat: number;
+    const reserved = this.freeJamReservedSlotByClipId.get(clip.id);
+    if (reserved !== undefined) {
+      this.freeJamReservedSlotByClipId.delete(clip.id);
+      if (reserved >= currentBeat + minLeadBeats) {
+        liveStartBeat = reserved;
+      } else {
+        const prevCursor =
+          this.freeJamStreamCursorBySubtrack.get(clip.subtrackId) ?? 0;
+        liveStartBeat = Math.max(nextBar, prevCursor);
+      }
+    } else {
+      let cursor = Math.max(
+        nextBar,
+        this.freeJamStreamCursorBySubtrack.get(clip.subtrackId) ?? 0
+      );
+      if (clip.freeJamStreamId && clip.freeJamStreamSeq !== undefined) {
+        const earlierPending = this.allClips
+          .filter(
+            (other) =>
+              other.id !== clip.id &&
+              !other.muted &&
+              other.subtrackId === clip.subtrackId &&
+              other.freeJamStreamId === clip.freeJamStreamId &&
+              other.freeJamStreamSeq !== undefined &&
+              other.freeJamStreamSeq < clip.freeJamStreamSeq! &&
+              !this.seenFreeJamClipIds.has(other.id) &&
+              !this.freeJamReservedSlotByClipId.has(other.id)
+          )
+          .sort((a, b) => (a.freeJamStreamSeq ?? 0) - (b.freeJamStreamSeq ?? 0))
+          .slice(0, 2);
+        for (const earlier of earlierPending) {
+          if (cursor >= maxBeats - 0.25) break;
+          this.freeJamReservedSlotByClipId.set(earlier.id, cursor);
+          cursor = Math.min(maxBeats, cursor + earlier.durationBeats);
+        }
+      }
+      liveStartBeat = cursor;
+    }
+
     if (liveStartBeat >= maxBeats - 0.25) return;
 
     const liveEndBeat = Math.min(maxBeats, liveStartBeat + clip.durationBeats);
-    this.freeJamStreamCursorBySubtrack.set(clip.subtrackId, liveEndBeat);
+    const prevCursor =
+      this.freeJamStreamCursorBySubtrack.get(clip.subtrackId) ?? 0;
+    if (liveEndBeat > prevCursor) {
+      this.freeJamStreamCursorBySubtrack.set(clip.subtrackId, liveEndBeat);
+    }
 
     const existingLive = this.freeJamLiveEntries.get(clip.id);
     if (existingLive) {
@@ -1830,7 +1932,10 @@ class AudioEngine {
     const entry = this.buildScheduledClipEntry(shiftedClip, effectiveBars, {
       oneShot: true,
     });
-    if (!entry) return;
+    if (!entry) {
+      if (existingLive) this.emitLiveAuditions();
+      return;
+    }
 
     // Auto-dispose the transient audition shortly after its shifted end beat passes.
     // Defer disposal off Tone's clock callback so player.stop()/releaseAll() never
@@ -1841,11 +1946,13 @@ class AudioEngine {
         if (this.freeJamLiveEntries.get(clip.id) === entry) {
           this.freeJamLiveEntries.delete(clip.id);
           this.disposeClipResources(entry);
+          this.emitLiveAuditions();
         }
       }, 0);
     }, beatsToToneTime(cleanupBeat));
     entry.transportEventIds = [...(entry.transportEventIds ?? []), cleanupId];
     this.freeJamLiveEntries.set(clip.id, entry);
+    this.emitLiveAuditions();
   }
 
   private disposeClipResources(entry: ScheduledClipEntry): void {

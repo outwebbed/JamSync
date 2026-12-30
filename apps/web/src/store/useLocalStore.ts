@@ -3,6 +3,7 @@ import {
   parseFreeJamSegmentBars,
   parseTimelineSnapBeats,
   type FreeJamSegmentBars,
+  type LiveRecordingAwareness,
   type PartnerMuteMode,
   type TimelineSnapBeats,
 } from "@jamsync/shared";
@@ -31,6 +32,7 @@ interface LocalState {
   recordMode: RecordMode;
   armedStartBeat: number | null; // continuous mode: armed, waiting for this bar line
   recordStarting: boolean; // continuous mode: waiting for audio / mic permission
+  liveRecordingSegment: LiveRecordingAwareness | null;
   armedSubtrackId: string | null;
   snapBeats: TimelineSnapBeats;
   freeJamSegmentBars: FreeJamSegmentBars;
@@ -59,6 +61,7 @@ interface LocalState {
   setRecordMode: (mode: RecordMode) => void;
   setArmedStartBeat: (beat: number | null) => void;
   setRecordStarting: (starting: boolean) => void;
+  setLiveRecordingSegment: (segment: LiveRecordingAwareness | null) => void;
   setArmedSubtrackId: (subtrackId: string | null) => void;
   setSnapBeats: (snap: TimelineSnapBeats) => void;
   setFreeJamSegmentBars: (seg: FreeJamSegmentBars) => void;
@@ -95,6 +98,7 @@ export const useLocalStore = create<LocalState>((set) => ({
   recordMode: readPref("jamsync_record_mode") === "countin" ? "countin" : "continuous",
   armedStartBeat: null,
   recordStarting: false,
+  liveRecordingSegment: null,
   armedSubtrackId: null,
   snapBeats: parseTimelineSnapBeats(readPref("jamsync_snap_beats")),
   freeJamSegmentBars: parseFreeJamSegmentBars(
@@ -131,6 +135,8 @@ export const useLocalStore = create<LocalState>((set) => ({
   },
   setArmedStartBeat: (armedStartBeat) => set({ armedStartBeat }),
   setRecordStarting: (recordStarting) => set({ recordStarting }),
+  setLiveRecordingSegment: (liveRecordingSegment) =>
+    set({ liveRecordingSegment }),
   setArmedSubtrackId: (armedSubtrackId) => set({ armedSubtrackId }),
   setSnapBeats: (snapBeats) => {
     writePref("jamsync_snap_beats", String(snapBeats));

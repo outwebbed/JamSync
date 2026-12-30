@@ -13,6 +13,7 @@ import {
   GripVertical,
   Loader2,
   Music,
+  Radio,
   Repeat,
   VolumeX,
 } from "lucide-react";
@@ -57,6 +58,7 @@ interface ClipBlockProps {
   isSubtrackMuted?: boolean;
   isMutedBySubtrackSolo?: boolean;
   isSelected?: boolean;
+  justArrived?: boolean;
   mergeNextClip?: Clip | null;
   mergeAllClipIds?: string[];
   isMerging?: boolean;
@@ -285,6 +287,7 @@ export function ClipBlock({
   isSubtrackMuted = false,
   isMutedBySubtrackSolo = false,
   isSelected = false,
+  justArrived = false,
   mergeNextClip = null,
   mergeAllClipIds = [],
   isMerging = false,
@@ -335,6 +338,10 @@ export function ClipBlock({
   const decodeState = useSyncExternalStore(
     audioEngine.subscribeDecodeState,
     () => audioEngine.getClipDecodeState(clip)
+  );
+  const isLiveAuditioning = useSyncExternalStore(
+    audioEngine.subscribeLiveAuditions,
+    () => audioEngine.isClipLiveAuditioning(clip.id)
   );
 
   const [localDragStartBeat, setLocalDragStartBeat] = useState<number | null>(
@@ -882,6 +889,8 @@ export function ClipBlock({
         data-decode-progress={decodeState?.progress ?? 0}
         data-audio-hash={clip.audioHash}
         data-muted={clip.muted ? "true" : "false"}
+        data-live-feed={isLiveAuditioning ? "true" : "false"}
+        data-freejam-stream={clip.freeJamStreamId ?? ""}
         data-quantize-grid={clip.quantizeGrid ?? "off"}
         data-quantize-swing={clip.quantizeSwing ?? 0}
         style={{
@@ -908,7 +917,11 @@ export function ClipBlock({
         } ${
           isPendingNextLoop && !isBeingDragged
             ? "animate-pending-loop border-amber-400"
-            : ""
+            : isLiveAuditioning && !isBeingDragged
+              ? "animate-live-feed border-emerald-400"
+              : justArrived && !isBeingDragged
+                ? "animate-clip-arrive"
+                : ""
         }`}
       >
         {/* Clipped visual surface (header + waveform/MIDI notes) */}
@@ -1071,6 +1084,16 @@ export function ClipBlock({
               {clip.type === "midi" && isPendingNextLoop && !isBeingDragged && (
                 <span className="px-1 rounded bg-amber-400/90 text-zinc-950 font-bold text-[9px] uppercase tracking-tight">
                   Next loop
+                </span>
+              )}
+              {isLiveAuditioning && !isBeingDragged && !isLocallyMuted && (
+                <span
+                  data-testid="clip-live-feed-badge"
+                  title="Playing now in your trailing FreeJam live feed"
+                  className="inline-flex items-center gap-0.5 px-1 rounded bg-emerald-400/90 text-zinc-950 font-bold text-[9px] uppercase tracking-tight"
+                >
+                  <Radio className="h-2.5 w-2.5 animate-pulse shrink-0" aria-hidden="true" />
+                  <span>Live Feed</span>
                 </span>
               )}
               {clip.type === "midi" && clip.quantizeGrid && (

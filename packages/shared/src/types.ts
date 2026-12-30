@@ -157,6 +157,10 @@ export interface Clip {
   quantizeSwing?: number;
   /** Snapshot of original unquantized MIDI notes so grid/swing changes are lossless & reversible. */
   originalMidiNotes?: MidiNote[];
+  /** Unique identifier of the live FreeJam recording session that produced this segment. */
+  freeJamStreamId?: string;
+  /** Strictly increasing 0-based segment index within `freeJamStreamId` for ordered live audition. */
+  freeJamStreamSeq?: number;
   createdAt?: number;   // Local epoch ms when the take was created (metadata)
 }
 
@@ -174,6 +178,19 @@ export interface DraggingClipPreview {
   previewSourceOffsetBeats?: number;
 }
 
+export interface LiveRecordingAwareness {
+  subtrackId: string;
+  /** Beat where the currently capturing segment started (rolls forward each measure/segment). */
+  startBeat: number;
+  /** Beat where this continuous recording take began. */
+  sessionStartBeat: number;
+  /** Latest playhead beat reported by the recorder. */
+  currentBeat: number;
+  /** Segment length setting active for this recording ("unbounded" or bar count). */
+  segmentBars: FreeJamSegmentBars;
+  mode: SessionMode;
+}
+
 export interface UserAwareness {
   userId: string;
   name: string;
@@ -182,6 +199,7 @@ export interface UserAwareness {
   armedSubtrackId: string | null;
   inputLevel: number;   // 0.0 to 1.0 for live meter badge
   draggingClip: DraggingClipPreview | null;
+  liveRecording?: LiveRecordingAwareness | null;
 }
 
 export interface AudioUploadResponse {

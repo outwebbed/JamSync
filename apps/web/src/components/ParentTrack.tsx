@@ -17,6 +17,7 @@ import {
 import { useLocalStore } from "../store/useLocalStore";
 import type { RemoteDragInfo } from "./ClipBlock";
 import { ContributorAvatar } from "./ContributorAvatar";
+import type { LiveRecordingOverlayInfo } from "./LiveRecordingBlock";
 import { SubtrackLane } from "./SubtrackLane";
 import { TRACK_HEADER_WIDTH_PX } from "./TimelineGrid";
 
@@ -25,10 +26,13 @@ interface ParentTrackProps {
   subtracks: Subtrack[];
   clipsBySubtrack: Record<string, Clip[]>;
   loopBars: number;
+  bpm: number;
   isOwner: boolean;
   isRecordingRemote?: boolean;
   remoteArmedSubtrackId?: string | null;
   remoteInputLevel?: number;
+  liveRecordingsBySubtrack?: Record<string, LiveRecordingOverlayInfo>;
+  recentLiveClipIds?: Record<string, boolean>;
   remoteDragsByClipId?: Record<string, RemoteDragInfo>;
   onToggleExpand: (trackId: string) => void;
   onAddSubtrack: (trackId: string, type: "audio" | "midi") => void;
@@ -62,10 +66,13 @@ export function ParentTrack({
   subtracks,
   clipsBySubtrack,
   loopBars,
+  bpm,
   isOwner,
   isRecordingRemote = false,
   remoteArmedSubtrackId = null,
   remoteInputLevel = 0,
+  liveRecordingsBySubtrack = {},
+  recentLiveClipIds = {},
   remoteDragsByClipId = {},
   onToggleExpand,
   onAddSubtrack,
@@ -335,11 +342,14 @@ export function ParentTrack({
               clips={clipsBySubtrack[subtrack.id] ?? []}
               color={track.color}
               loopBars={loopBars}
+              bpm={bpm}
               isOwner={isOwner}
               canDeleteSubtrack={isOwner && subtracks.length > 1}
               isRemoteRecordingOnLane={
                 isRecordingRemote && remoteArmedSubtrackId === subtrack.id
               }
+              liveRecording={liveRecordingsBySubtrack[subtrack.id] ?? null}
+              recentLiveClipIds={recentLiveClipIds}
               remoteDragsByClipId={remoteDragsByClipId}
               onRenameSubtrack={onRenameSubtrack}
               onDeleteSubtrack={onDeleteSubtrack}

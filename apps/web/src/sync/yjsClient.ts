@@ -240,6 +240,7 @@ export class JamSyncYjsClient {
           inputLevel:
             typeof candidate.inputLevel === "number" ? candidate.inputLevel : 0,
           draggingClip: candidate.draggingClip ?? null,
+          liveRecording: candidate.liveRecording ?? null,
         });
       }
     });
@@ -251,8 +252,8 @@ export class JamSyncYjsClient {
    * Never mutates Y.Doc.
    */
   updateAwareness(patch: Partial<UserAwareness>): void {
-    const isLevelOnly =
-      Object.keys(patch).length === 1 && "inputLevel" in patch;
+    const keys = Object.keys(patch);
+    const isLevelOnly = keys.length === 1 && "inputLevel" in patch;
 
     if (isLevelOnly) {
       const now = performance.now();

@@ -12,6 +12,7 @@ import {
   type Clip,
   type ClipResizePatch,
   type FreeJamSegmentBars,
+  type LiveRecordingAwareness,
   type MidiNote,
   type MidiQuantizeGrid,
   type SessionMode,
@@ -138,6 +139,47 @@ export function computeFreeJamExportBars(
   }
   const bars = Math.ceil(furthestBeat / BEATS_PER_BAR);
   return Math.min(cap, Math.max(4, bars));
+}
+
+/**
+ * Compute the ideal bar-aligned beat for a contributor clicking "Follow Live"
+ * while a remote peer is actively recording in FreeJam mode.
+ *
+ * Jumps straight to the recorder's most recently committed segment behind the
+ * active recording head (so the listener immediately hears the trailing segment
+ * and rolls seamlessly into every new segment as it commits), or falls back to
+ * the start of the active recording session when no segment has committed yet.
+ */
+export function computeFreeJamFollowBeat(
+  liveRecording: Pick<
+    LiveRecordingAwareness,
+    "subtrackId" | "startBeat" | "sessionStartBeat" | "currentBeat"
+  >,
+  clips: ReadonlyArray<
+    Pick<Clip, "subtrackId" | "startBeat" | "durationBeats" | "muted">
+  >,
+  bpm: number
+): number {
+  const maxBeats = totalLoopBeats(maxFreeJamBars(bpm));
+  const maxTarget = Math.max(0, maxBeats - BEATS_PER_BAR);
+
+  let latestCommitted: Pick<Clip, "startBeat" | "durationBeats"> | null = null;
+  for (const clip of clips) {
+    if (clip.muted || clip.subtrackId !== liveRecording.subtrackId) continue;
+    if (clip.startBeat > liveRecording.currentBeat + 0.05) continue;
+    if (
+      !latestCommitted ||
+      clip.startBeat > latestCommitted.startBeat
+    ) {
+      latestCommitted = clip;
+    }
+  }
+
+  const rawTarget = latestCommitted
+    ? latestCommitted.startBeat
+    : Math.max(0, liveRecording.sessionStartBeat);
+  const barAligned = Math.floor(Math.max(0, rawTarget) / BEATS_PER_BAR) * BEATS_PER_BAR;
+  return Math.min(maxTarget, Math.max(0, barAligned));
 }
 
 /**
@@ -837,8 +879,14 @@ export function splitClipAtBeat(
       rightSourceOffset = loopStart;
     }
 
+    const {
+      freeJamStreamId: _fsId,
+      freeJamStreamSeq: _fsSeq,
+      ...audioBase
+    } = clip;
+
     const left: Clip = {
-      ...clip,
+      ...audioBase,
       ...(leftName !== undefined ? { name: leftName } : {}),
       durationBeats: leftDuration,
       sourceDurationBeats: sourceDuration,
@@ -855,7 +903,7 @@ export function splitClipAtBeat(
     }
 
     const right: Clip = {
-      ...clip,
+      ...audioBase,
       id: rightClipId,
       ...(rightName !== undefined ? { name: rightName } : {}),
       startBeat: rightStart,
@@ -920,6 +968,8 @@ export function splitClipAtBeat(
     originalMidiNotes: _orig,
     quantizeGrid: _qg,
     quantizeSwing: _qs,
+    freeJamStreamId: _fsId,
+    freeJamStreamSeq: _fsSeq,
     ...midiBase
   } = clip;
 
