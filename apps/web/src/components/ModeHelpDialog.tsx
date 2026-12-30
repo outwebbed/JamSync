@@ -72,7 +72,7 @@ export const COLLABORATION_MODE_GUIDES: readonly ModeGuideSpec[] = [
       {
         title: "Sculpt, mute & mix locally",
         detail:
-          "Use Grid (1/4, 1/8, 1/16) to trim, stretch-loop, or split (S) clips, and use M / S / Partners mute freely without affecting peers.",
+          "Use Grid (1/4, 1/8, 1/16) to trim, stretch-loop, or split (Shift+S) clips, and use M / S / Partners mute freely without affecting peers.",
       },
     ],
     watchOutTitle: "How SyncLoop handles new takes",
@@ -84,7 +84,7 @@ export const COLLABORATION_MODE_GUIDES: readonly ModeGuideSpec[] = [
     name: "FreeJam",
     tagline: "Linear Multi-Track & Overdub (up to 5:00)",
     shortDesc:
-      "Uncapped linear timeline for full songs, backing tracks, transitions, and long uninterrupted solos.",
+      "Linear timeline (up to 5:00) for full songs, backing tracks, transitions, and long uninterrupted solos.",
     status: "available",
     accent: "emerald",
     whoHearsWhom:
@@ -114,7 +114,7 @@ export const COLLABORATION_MODE_GUIDES: readonly ModeGuideSpec[] = [
       {
         title: "Slice & arrange on the Grid",
         detail:
-          "Use Grid (1/4, 1/8, 1/16) to drag clip edges, split (S) into sub-measure snippets, or Shift+Click multiple clips to Merge them back together.",
+          "Use Grid (1/4, 1/8, 1/16) to drag clip edges, split (Shift+S) into sub-measure snippets, or Shift+Click multiple clips to Merge them back together.",
       },
     ],
     watchOutTitle: "Linear timeline vs. two-way live call-and-response",
