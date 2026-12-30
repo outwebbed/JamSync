@@ -53,6 +53,7 @@ export interface LiveSegmentInfo {
   sessionStartBeat: number;
   segmentBars: FreeJamSegmentBars;
   mode: SessionMode;
+  streamId?: string;
 }
 
 export interface ContinuousHooks {
@@ -317,6 +318,7 @@ class ContinuousRecorder {
       sessionStartBeat: session.sessionStartBeat,
       segmentBars: session.segmentBars,
       mode: session.mode,
+      ...(session.freeJamStreamId ? { streamId: session.freeJamStreamId } : {}),
     });
   }
 
@@ -374,6 +376,7 @@ class ContinuousRecorder {
       sessionStartBeat: session.sessionStartBeat,
       segmentBars: session.segmentBars,
       mode: session.mode,
+      ...(session.freeJamStreamId ? { streamId: session.freeJamStreamId } : {}),
     });
     this.endPass(session, pass, beats, true, time, boundaryBeat);
     this.scheduleNextFreeJamChunk(session);

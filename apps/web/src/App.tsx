@@ -1058,6 +1058,7 @@ export default function App() {
           if (seg && seg.mode === "freejam") {
             const live: LiveRecordingAwareness = {
               subtrackId,
+              ...(seg.streamId ? { streamId: seg.streamId } : {}),
               startBeat: seg.startBeat,
               sessionStartBeat: seg.sessionStartBeat,
               currentBeat: Number(

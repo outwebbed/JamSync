@@ -63,12 +63,13 @@ export function LiveRecordingBlock({
   const lastSampleBeatRef = useRef<number>(-1);
 
   useEffect(() => {
-    remoteAnchorRef.current = {
-      beat: info.currentBeat,
-      atMs: performance.now(),
-      level: info.inputLevel,
-    };
-  }, [info.currentBeat, info.inputLevel]);
+    remoteAnchorRef.current.level = info.inputLevel;
+  }, [info.inputLevel]);
+
+  useEffect(() => {
+    remoteAnchorRef.current.beat = info.currentBeat;
+    remoteAnchorRef.current.atMs = performance.now();
+  }, [info.currentBeat, info.startBeat, info.subtrackId]);
 
   // Reset live canvas sample strip whenever a new segment starts.
   useEffect(() => {

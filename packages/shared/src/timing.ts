@@ -153,10 +153,13 @@ export function computeFreeJamExportBars(
 export function computeFreeJamFollowBeat(
   liveRecording: Pick<
     LiveRecordingAwareness,
-    "subtrackId" | "startBeat" | "sessionStartBeat" | "currentBeat"
+    "subtrackId" | "streamId" | "startBeat" | "sessionStartBeat" | "currentBeat"
   >,
   clips: ReadonlyArray<
-    Pick<Clip, "subtrackId" | "startBeat" | "durationBeats" | "muted">
+    Pick<
+      Clip,
+      "subtrackId" | "startBeat" | "durationBeats" | "muted" | "freeJamStreamId"
+    >
   >,
   bpm: number
 ): number {
@@ -166,6 +169,11 @@ export function computeFreeJamFollowBeat(
   let latestCommitted: Pick<Clip, "startBeat" | "durationBeats"> | null = null;
   for (const clip of clips) {
     if (clip.muted || clip.subtrackId !== liveRecording.subtrackId) continue;
+    if (liveRecording.streamId) {
+      if (clip.freeJamStreamId !== liveRecording.streamId) continue;
+    } else if (clip.startBeat < liveRecording.sessionStartBeat - 0.05) {
+      continue;
+    }
     if (clip.startBeat > liveRecording.currentBeat + 0.05) continue;
     if (
       !latestCommitted ||

@@ -180,6 +180,8 @@ export interface DraggingClipPreview {
 
 export interface LiveRecordingAwareness {
   subtrackId: string;
+  /** Unique identifier of the active FreeJam recording stream (matches `Clip.freeJamStreamId`). */
+  streamId?: string;
   /** Beat where the currently capturing segment started (rolls forward each measure/segment). */
   startBeat: number;
   /** Beat where this continuous recording take began. */
