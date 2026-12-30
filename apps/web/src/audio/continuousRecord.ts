@@ -157,7 +157,7 @@ class ContinuousRecorder {
     hooks.onStarting();
 
     try {
-      await audioEngine.ensureStarted();
+      await audioEngine.preparePlayback();
       // Cancelled while audio was starting: don't go on to prompt for the mic.
       if (this.session !== session) return;
       if (kind === "audio") {
@@ -405,10 +405,13 @@ class ContinuousRecorder {
     const freeJamStreamId = isFreeJamChunk ? session.freeJamStreamId : null;
     if (session.kind === "midi") {
       // MIDI notes are only in memory: always roll the capture, then filter.
+      // In FreeJam mode, tag notes still held across sequential segment boundaries
+      // so playback sustains seamlessly across bar lines with no gap or re-attack.
       const r = synthManager.rollCapture(
         durationBeats,
         continuing ? nextStartBeat : null,
-        nextPassTime
+        nextPassTime,
+        { tieHeldNotes: isFreeJamChunk && continuing }
       );
       if (durationBeats < MIN_TAKE_BEATS || r.midiNotes.length === 0) return;
       const streamSeq = freeJamStreamId ? session.freeJamStreamSeq++ : undefined;
