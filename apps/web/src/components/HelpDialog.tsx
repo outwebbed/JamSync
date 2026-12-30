@@ -1,11 +1,28 @@
 import { useEffect, type DialogHTMLAttributes, type RefObject } from "react";
-import { HelpCircle, Keyboard, Lightbulb, X } from "lucide-react";
+import type { SessionMode } from "@jamsync/shared";
+import {
+  ArrowUpRight,
+  BookOpen,
+  Clock,
+  HelpCircle,
+  Keyboard,
+  Lightbulb,
+  Radio,
+  Repeat,
+  X,
+} from "lucide-react";
 import { QUICK_TIPS, SHORTCUT_SECTIONS } from "../shortcuts";
+import {
+  COLLABORATION_MODE_GUIDES,
+  type CollaborationModeGuideId,
+} from "./ModeHelpDialog";
 
 interface HelpDialogProps {
   dialogRef: RefObject<HTMLDialogElement | null>;
   shortcutsEnabled: boolean;
   onToggleShortcutsEnabled: () => void;
+  activeSessionMode?: SessionMode;
+  onOpenModeHelp?: (mode: CollaborationModeGuideId) => void;
 }
 
 const lightDismissAttr = {
@@ -38,6 +55,8 @@ export function HelpDialog({
   dialogRef,
   shortcutsEnabled,
   onToggleShortcutsEnabled,
+  activeSessionMode = "syncloop",
+  onOpenModeHelp,
 }: HelpDialogProps) {
   // Fallback for browsers without native <dialog closedby="any"> support (e.g., Safari).
   useEffect(() => {
@@ -153,6 +172,79 @@ export function HelpDialog({
           aria-label="Keyboard shortcuts and quick tips"
           className="flex-1 overflow-y-auto px-5 py-4 space-y-5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-400"
         >
+          {/* Clickable Collaboration Mode Guides */}
+          {onOpenModeHelp && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                  <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Collaboration Mode Guides</span>
+                </div>
+                <span className="text-[11px] text-zinc-400">
+                  Click any mode for step-by-step instructions
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {COLLABORATION_MODE_GUIDES.map((guide) => {
+                  const isActive =
+                    guide.status === "available" &&
+                    guide.id === activeSessionMode;
+                  const borderAccent = isActive
+                    ? guide.accent === "sky"
+                      ? "border-sky-500/50 bg-sky-500/10"
+                      : "border-emerald-500/50 bg-emerald-500/10"
+                    : "border-zinc-800/90 bg-zinc-950/60 hover:border-zinc-700 hover:bg-zinc-900/90";
+                  return (
+                    <button
+                      key={guide.id}
+                      type="button"
+                      data-testid={`help-mode-card-${guide.id}`}
+                      onClick={() => {
+                        dialogRef.current?.close();
+                        onOpenModeHelp(guide.id);
+                      }}
+                      className={`group rounded-xl border p-3 text-left transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 ${borderAccent}`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+                          {guide.id === "syncloop" ? (
+                            <Repeat className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+                          ) : guide.id === "freejam" ? (
+                            <Radio className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Clock className="h-3.5 w-3.5 text-violet-400 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{guide.name}</span>
+                        </span>
+                        {isActive ? (
+                          <span className="rounded-full bg-zinc-950/90 border border-emerald-500/40 px-1.5 py-0 text-[9px] font-semibold uppercase text-emerald-300">
+                            Active
+                          </span>
+                        ) : guide.status === "coming-soon" ? (
+                          <span className="rounded-full bg-violet-500/15 border border-violet-500/35 px-1.5 py-0 text-[9px] font-semibold uppercase text-violet-300">
+                            Soon
+                          </span>
+                        ) : (
+                          <ArrowUpRight
+                            className="h-3.5 w-3.5 text-zinc-500 group-hover:text-zinc-200 transition shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-zinc-400 leading-snug">
+                        {guide.shortDesc}
+                      </p>
+                      <span className="mt-2 inline-flex items-center gap-1 text-[10px] font-semibold text-sky-300 group-hover:text-sky-200">
+                        <span>Open guide</span>
+                        <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Shortcuts sections */}
           <div className="space-y-4">
             <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-sky-400">

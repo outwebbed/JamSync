@@ -46,6 +46,10 @@ import { ExternalBridgeDialog } from "./ExternalBridgeDialog";
 import { HelpDialog } from "./HelpDialog";
 import { LatencyPopover } from "./LatencyPopover";
 import { MetronomeIcon } from "./MetronomeIcon";
+import {
+  ModeHelpDialog,
+  type CollaborationModeGuideId,
+} from "./ModeHelpDialog";
 import { VersionDialog } from "./VersionDialog";
 
 interface TransportBarProps {
@@ -139,7 +143,20 @@ export function TransportBar({
   );
   const versionDialogRef = useRef<HTMLDialogElement>(null);
   const helpDialogRef = useRef<HTMLDialogElement>(null);
+  const modeHelpDialogRef = useRef<HTMLDialogElement>(null);
+  const [modeHelpTab, setModeHelpTab] = useState<CollaborationModeGuideId>(
+    () => (sessionMode === "freejam" ? "freejam" : "syncloop")
+  );
   const externalBridgeDialogRef = useRef<HTMLDialogElement>(null);
+
+  const handleOpenModeHelp = (mode?: CollaborationModeGuideId) => {
+    const targetMode: CollaborationModeGuideId =
+      mode ?? (sessionMode === "freejam" ? "freejam" : "syncloop");
+    setModeHelpTab(targetMode);
+    if (modeHelpDialogRef.current && !modeHelpDialogRef.current.open) {
+      modeHelpDialogRef.current.showModal();
+    }
+  };
   const bridge = useSyncExternalStore(
     externalBridge.subscribe,
     externalBridge.getSnapshot
@@ -778,6 +795,19 @@ export function TransportBar({
             <Radio className="h-3 w-3 shrink-0" />
             <span>FreeJam</span>
           </button>
+          <button
+            type="button"
+            data-testid="mode-help-btn"
+            onClick={() => handleOpenModeHelp()}
+            onKeyDown={(e) => {
+              if (e.code === "Space") e.stopPropagation();
+            }}
+            aria-label={`How to use ${isFreeJam ? "FreeJam" : "SyncLoop"} and other JamSync modes`}
+            title={`How to use ${isFreeJam ? "FreeJam" : "SyncLoop"} effectively (plus SyncLoop, FreeJam & IntervalJam guides)`}
+            className="ml-0.5 px-1.5 py-1 rounded-md text-zinc-400 hover:text-sky-300 hover:bg-zinc-800/80 inline-flex items-center justify-center transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+          >
+            <HelpCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          </button>
         </div>
 
         {/* Loop Bars Selector (SyncLoop) or Elapsed Cap Readout (FreeJam) */}
@@ -915,6 +945,16 @@ export function TransportBar({
         dialogRef={helpDialogRef}
         shortcutsEnabled={userShortcutsEnabled}
         onToggleShortcutsEnabled={handleToggleShortcutsEnabled}
+        activeSessionMode={sessionMode}
+        onOpenModeHelp={handleOpenModeHelp}
+      />
+      <ModeHelpDialog
+        dialogRef={modeHelpDialogRef}
+        selectedMode={modeHelpTab}
+        activeSessionMode={sessionMode}
+        recordBusy={recordBusy}
+        onSelectMode={setModeHelpTab}
+        onSwitchSessionMode={onChangeSessionMode}
       />
       <ExternalBridgeDialog dialogRef={externalBridgeDialogRef} />
     </header>
