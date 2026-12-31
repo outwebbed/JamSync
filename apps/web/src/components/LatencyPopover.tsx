@@ -93,9 +93,9 @@ export function LatencyPopover() {
         title="Recording latency compensation"
         aria-label="Latency settings"
         aria-expanded={open}
-        className="h-9 px-2.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-mono text-zinc-300 flex items-center gap-1.5 transition cursor-pointer"
+        className="h-9 px-1.5 xl:px-2 shrink-0 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-mono text-zinc-300 flex items-center gap-1 xl:gap-1.5 transition cursor-pointer"
       >
-        <Gauge className="h-3.5 w-3.5" />
+        <Gauge className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span data-testid="latency-offset">{offsetMs}ms</span>
       </button>
       {open &&
