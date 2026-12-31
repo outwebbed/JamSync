@@ -437,7 +437,7 @@ export function TransportBar({
         : null;
 
   return (
-    <header className="sticky top-0 z-30 w-full max-w-full border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur px-3 xl:px-4 py-2 flex flex-col gap-2">
+    <header className="sticky top-0 z-30 w-full max-w-full border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur px-3 2xl:px-4 py-2 flex flex-col gap-2">
       {/* Row 1: Brand & Room (Left) + Local Transport Controls (Right) */}
       <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 max-w-full">
         {/* Left: Brand & Room */}
@@ -466,7 +466,7 @@ export function TransportBar({
             </div>
           </button>
 
-          <div className="hidden xl:block h-5 w-px bg-zinc-800 shrink-0" />
+          <div className="hidden 2xl:block h-5 w-px bg-zinc-800 shrink-0" />
 
           <div className="inline-flex items-stretch min-w-0 max-w-full">
             <button
@@ -480,7 +480,7 @@ export function TransportBar({
                   ? "Private room (E2E encrypted via #key) — click to copy full invite link"
                   : "Open room (no #key) — anyone with this room name can join. Click to copy link"
               }
-              className="inline-flex items-center gap-1.5 xl:gap-2 min-w-0 max-w-full rounded-l-md border border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-2 xl:px-2.5 py-1 text-xs text-zinc-300 transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 2xl:gap-2 min-w-0 max-w-full rounded-l-md border border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-2 2xl:px-2.5 py-1 text-xs text-zinc-300 transition cursor-pointer"
             >
               <span className={`h-2 w-2 rounded-full shrink-0 ${statusColor}`} />
               {isPrivateRoom ? (
@@ -495,7 +495,7 @@ export function TransportBar({
                 />
               )}
               <span className="font-mono text-zinc-200 truncate max-w-[9.5rem] lg:max-w-[11rem] xl:max-w-none">{roomId}</span>
-              <span className="text-zinc-500 whitespace-nowrap sr-only sm:not-sr-only sm:inline sm:truncate sm:max-w-[8.75rem] xl:max-w-none">{label}</span>
+              <span className="text-zinc-500 whitespace-nowrap sr-only sm:not-sr-only sm:inline sm:truncate sm:max-w-[8.75rem] xl:max-w-[12rem] 2xl:max-w-none">{label}</span>
               {copiedLink ? (
                 <span className="inline-flex items-center gap-1 text-emerald-400 font-medium whitespace-nowrap shrink-0">
                   <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -515,7 +515,7 @@ export function TransportBar({
               }}
               aria-label="Keyboard shortcuts and quick tips (Help)"
               title="Keyboard shortcuts & quick tips (?)"
-              className="inline-flex items-center gap-1 rounded-r-md border border-l-0 border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-1.5 xl:px-2 py-1 text-xs font-medium text-zinc-300 hover:text-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 transition cursor-pointer shrink-0"
+              className="inline-flex items-center gap-1 rounded-r-md border border-l-0 border-zinc-800 bg-zinc-900 hover:bg-zinc-800/80 px-1.5 2xl:px-2 py-1 text-xs font-medium text-zinc-300 hover:text-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 transition cursor-pointer shrink-0"
             >
               <HelpCircle className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
               <span>Help</span>
@@ -524,7 +524,7 @@ export function TransportBar({
         </div>
 
         {/* Right: Local Transport Controls */}
-        <div className="flex flex-wrap items-center gap-1.5 xl:gap-2 max-w-full">
+        <div className="flex flex-wrap sm:flex-nowrap sm:shrink-0 items-center gap-1.5 2xl:gap-2 max-w-full">
           <button
             type="button"
             onClick={onStop}
@@ -539,7 +539,7 @@ export function TransportBar({
             type="button"
             onClick={onTogglePlay}
             title={isPlaying ? "Pause local transport (Space)" : "Play local transport (Space)"}
-            className={`h-9 px-2.5 xl:px-3.5 shrink-0 whitespace-nowrap rounded-lg font-medium text-sm flex items-center gap-1.5 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 ${
+            className={`h-9 px-2.5 2xl:px-3.5 shrink-0 whitespace-nowrap rounded-lg font-medium text-sm flex items-center gap-1.5 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 ${
               isPlaying
                 ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950 shadow-md shadow-emerald-500/20"
                 : "bg-sky-500 hover:bg-sky-400 text-zinc-950 shadow-md shadow-sky-500/20"
@@ -574,7 +574,7 @@ export function TransportBar({
                       ? "Record into armed subtrack: starts on the next bar, one take per loop pass (R)"
                       : "Record into armed subtrack with 1-bar count-in (R)"
               }
-              className={`h-9 px-2 xl:px-3 shrink-0 whitespace-nowrap rounded-lg font-medium text-sm flex items-center gap-1.5 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-400 ${
+              className={`h-9 px-2 2xl:px-3 shrink-0 whitespace-nowrap rounded-lg font-medium text-sm flex items-center gap-1.5 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-400 ${
                 recordBusy
                   ? "bg-rose-600 hover:bg-rose-500 text-white animate-pulse cursor-pointer shadow-md shadow-rose-600/30"
                   : canRecord
@@ -642,7 +642,7 @@ export function TransportBar({
           )}
 
           {/* Bar.Beat Readout */}
-          <div className="px-2 xl:px-2.5 h-9 shrink-0 rounded-lg border border-zinc-800 bg-zinc-900 flex items-center gap-1.5 font-mono">
+          <div className="px-2 2xl:px-2.5 h-9 shrink-0 rounded-lg border border-zinc-800 bg-zinc-900 flex items-center gap-1.5 font-mono">
             <span className="text-[10px] uppercase tracking-wider text-zinc-500">
               Pos
             </span>
@@ -666,7 +666,7 @@ export function TransportBar({
                 ? "Metronome On — disable local click (visual beat stays active) (Shift+M)"
                 : "Metronome Off — enable local click (muted — tracking beat visually) (Shift+M)"
             }
-            className={`h-9 px-2 xl:px-2.5 shrink-0 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
+            className={`h-9 px-2 2xl:px-2.5 shrink-0 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
               metronomeEnabled
                 ? "border-amber-500/60 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 shadow-sm shadow-amber-500/10"
                 : "border-zinc-700/90 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-zinc-100"
@@ -729,11 +729,11 @@ export function TransportBar({
       </div>
 
       {/* Row 2: Session Tempo, Mode & Loop/Clock (Left) + Workspace Tools (Right) */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 xl:gap-2 min-w-0 max-w-full">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 2xl:gap-2 min-w-0 max-w-full">
         {/* Session Timing & Mode Controls */}
-        <div className="flex flex-wrap items-center gap-1.5 xl:gap-2 min-w-0 max-w-full">
+        <div className="flex flex-wrap md:flex-nowrap md:shrink-0 items-center gap-1.5 2xl:gap-2 min-w-0 max-w-full">
           {/* BPM Control */}
-          <div className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-1.5 xl:px-2 h-9 shrink-0">
+          <div className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-1.5 2xl:px-2 h-9 shrink-0">
             <span className="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">
               BPM
             </span>
@@ -743,7 +743,7 @@ export function TransportBar({
               max={MAX_BPM}
               value={bpm}
               onChange={(e) => onChangeBpm(Number(e.target.value))}
-              className="w-12 xl:w-20 accent-sky-400 cursor-pointer"
+              className="w-12 2xl:w-20 accent-sky-400 cursor-pointer"
               aria-label="Tempo BPM"
             />
             <input
@@ -780,7 +780,7 @@ export function TransportBar({
               onKeyDown={(e) => {
                 if (e.code === "Space") e.stopPropagation();
               }}
-              className={`px-1.5 xl:px-2 py-1 rounded-md border text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+              className={`px-1.5 2xl:px-2 py-1 rounded-md border text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                 !isFreeJam
                   ? "bg-sky-500/20 text-sky-300 border-sky-500/40"
                   : "border-transparent text-zinc-400 hover:text-zinc-200"
@@ -798,7 +798,7 @@ export function TransportBar({
               onKeyDown={(e) => {
                 if (e.code === "Space") e.stopPropagation();
               }}
-              className={`px-1.5 xl:px-2 py-1 rounded-md border text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+              className={`px-1.5 2xl:px-2 py-1 rounded-md border text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                 isFreeJam
                   ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
                   : "border-transparent text-zinc-400 hover:text-zinc-200"
@@ -844,7 +844,7 @@ export function TransportBar({
               className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 h-9 shrink-0 max-w-full"
               title="Cycle loop length: 2, 4, 8, 16, or 32 bars (Shift+L)"
             >
-              <span className="px-1 xl:px-1.5 text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
+              <span className="px-1 2xl:px-1.5 text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
                 Loop
               </span>
               {ALLOWED_LOOP_BARS.map((bars) => (
@@ -855,7 +855,7 @@ export function TransportBar({
                   aria-pressed={loopBars === bars}
                   disabled={recordBusy}
                   onClick={() => onChangeLoopBars(bars)}
-                  className={`px-1 xl:px-1.5 py-1 rounded-md border text-xs font-mono font-semibold whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                  className={`px-1 2xl:px-1.5 py-1 rounded-md border text-xs font-mono font-semibold whitespace-nowrap transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                     loopBars === bars
                       ? "bg-sky-500/20 text-sky-300 border-sky-500/40"
                       : "border-transparent text-zinc-400 hover:text-zinc-200"
@@ -888,8 +888,9 @@ export function TransportBar({
           )}
         </div>
 
-        {/* Workspace Tools: Latency, Snap, Synth, Bridge, Project, Export */}
-        <div className="flex flex-wrap items-center gap-1 xl:gap-1.5 max-w-full">
+        {/* Workspace Tools: Latency, Snap, Synth, Bridge, Project, Export.
+            Kept atomic on sm+ so Export never orphans onto a lone wrapped line. */}
+        <div className="flex flex-wrap sm:flex-nowrap sm:shrink-0 items-center gap-1 2xl:gap-1.5 max-w-full">
           <LatencyPopover />
 
           {/* Snap Grid */}
@@ -897,7 +898,7 @@ export function TransportBar({
             type="button"
             onClick={() => setSnapBeats(nextTimelineSnapBeats(snapBeats))}
             title="Cycle clip drag & resize snap grid: 1/4, 1/8, or 1/16 measure (Shift+G)"
-            className="h-9 px-1.5 xl:px-2 shrink-0 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-mono text-zinc-300 transition cursor-pointer"
+            className="h-9 px-1.5 2xl:px-2 shrink-0 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-mono text-zinc-300 transition cursor-pointer"
           >
             Snap {snapBeatsToGridLabel(snapBeats)}
           </button>
@@ -908,7 +909,7 @@ export function TransportBar({
             aria-pressed={showSynthKeyboard}
             onClick={() => setShowSynthKeyboard(!showSynthKeyboard)}
             title="Toggle built-in PolySynth keyboard (Shift+K)"
-            className={`h-9 px-1.5 xl:px-2 shrink-0 whitespace-nowrap rounded-lg border text-xs font-medium flex items-center gap-1 xl:gap-1.5 transition cursor-pointer ${
+            className={`h-9 px-1.5 2xl:px-2 shrink-0 whitespace-nowrap rounded-lg border text-xs font-medium flex items-center gap-1 2xl:gap-1.5 transition cursor-pointer ${
               showSynthKeyboard
                 ? "border-violet-500/50 bg-violet-500/15 text-violet-300"
                 : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
@@ -933,7 +934,7 @@ export function TransportBar({
                   : `External VST Bridge active (Audio Loopback)${bridge.localLiveSynthMuted ? " · Live PolySynth muted" : ""} (Shift+I)`
                 : "External VST / MIDI Output & Audio Loopback Bridge (Shift+I)"
             }
-            className={`h-9 px-1.5 xl:px-2 shrink-0 whitespace-nowrap rounded-lg border text-xs font-medium flex items-center gap-1 xl:gap-1.5 transition cursor-pointer ${
+            className={`h-9 px-1.5 2xl:px-2 shrink-0 whitespace-nowrap rounded-lg border text-xs font-medium flex items-center gap-1 2xl:gap-1.5 transition cursor-pointer ${
               bridgeActive
                 ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
                 : "border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300"
@@ -952,7 +953,7 @@ export function TransportBar({
                 if (e.code === "Space") e.stopPropagation();
               }}
               title="Export or import a portable .jamsync project backup (Shift+B)"
-              className="h-9 px-1.5 xl:px-2 shrink-0 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium flex items-center gap-1 xl:gap-1.5 transition cursor-pointer"
+              className="h-9 px-1.5 2xl:px-2 shrink-0 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium flex items-center gap-1 2xl:gap-1.5 transition cursor-pointer"
             >
               <FileArchive className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Project</span>
@@ -968,7 +969,7 @@ export function TransportBar({
                 if (e.code === "Space") e.stopPropagation();
               }}
               title="Export Master Mix or all Track & Subtrack Stems as WAV or MP3 (Shift+E)"
-              className="h-9 px-1.5 xl:px-2 shrink-0 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium flex items-center gap-1 xl:gap-1.5 transition cursor-pointer"
+              className="h-9 px-1.5 2xl:px-2 shrink-0 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 text-xs font-medium flex items-center gap-1 2xl:gap-1.5 transition cursor-pointer"
             >
               <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Export</span>
