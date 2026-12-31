@@ -1457,11 +1457,43 @@ function formatAppendedSectionClipName(
   return `${prefix}${base}`.slice(0, 48);
 }
 
+function hashDeterministicKey(input: string): string {
+  // Dual 32-bit hashes (FNV-1a + DJB2) for compact, deterministic CRDT clip keys.
+  let h1 = 0x811c9dc5;
+  let h2 = 5381;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 = Math.imul(h2, 33) ^ ch;
+  }
+  return `${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
+}
+
+/**
+ * Deterministic CRDT-safe clip ID for a `SyncLoop -> FreeJam` chained copy.
+ * Two peers concurrently appending the same SyncLoop section to the same target
+ * beat derive identical `clipsMap` keys, so Yjs merges them idempotently into
+ * one copy instead of overlapping duplicates.
+ */
+export function createChainedSyncLoopClipId(
+  subtrackId: string,
+  sourceClipId: string,
+  targetStartBeat: number
+): string {
+  const beatMillis = Math.round(Math.max(0, targetStartBeat) * 1000);
+  return `clip_chain_${hashDeterministicKey(`${subtrackId}:${sourceClipId}`)}_b${beatMillis}`;
+}
+
 /**
  * Build zero-copy cloned clips for a `SyncLoop -> FreeJam` section snapshot.
  * Preserves each clip's original `ownerId`, `subtrackId`, `audioHash`/`audioUrl`,
  * and non-destructive source bounds while clamping each copy cleanly inside
  * the `loopBars` boundary and stripping transient FreeJam live-stream tags.
+ *
+ * Uses deterministic per-slot clip IDs by default (`createChainedSyncLoopClipId`)
+ * so concurrent appends from multiple peers converge idempotently in Yjs
+ * `clipsMap` without overlapping duplicate copies.
  */
 export function buildAppendedSyncLoopClips(params: {
   clips: readonly Clip[];
@@ -1470,7 +1502,11 @@ export function buildAppendedSyncLoopClips(params: {
   repeats: AppendLoopRepeats;
   placement?: AppendLoopPlacement;
   sectionLabel?: string;
-  createClipId: () => string;
+  createClipId?: (
+    sourceClip: Clip,
+    targetStartBeat: number,
+    copyIndex: number
+  ) => string;
   nowMs?: number;
 }): { plan: AppendLoopPlan; createdClips: Clip[] } {
   const plan = planAppendSyncLoopToFreeJam(params);
@@ -1503,12 +1539,16 @@ export function buildAppendedSyncLoopClips(params: {
         src.type,
         params.sectionLabel
       );
+      const targetStartBeat = Number((copyOffset + safeStartInLoop).toFixed(4));
+      const clipId = params.createClipId
+        ? params.createClipId(src, targetStartBeat, copyIdx)
+        : createChainedSyncLoopClipId(src.subtrackId, src.id, targetStartBeat);
 
       createdClips.push({
         ...cleanSrc,
-        id: params.createClipId(),
+        id: clipId,
         ...(nextName !== undefined ? { name: nextName } : {}),
-        startBeat: Number((copyOffset + safeStartInLoop).toFixed(4)),
+        startBeat: targetStartBeat,
         durationBeats: clampedDur,
         ...(clampedDur < sourceDur - 1e-4 || src.sourceDurationBeats !== undefined
           ? { sourceDurationBeats: sourceDur }

@@ -1121,7 +1121,6 @@ export function useSession({
           repeats: options.repeats,
           placement: options.placement,
           sectionLabel: options.sectionLabel,
-          createClipId: () => createId("clip"),
         });
 
         resultStartBar = plan.resultStartBar;

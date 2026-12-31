@@ -1639,7 +1639,33 @@ class AudioEngine {
           });
         } else {
           this.disposeScheduledClip(clip.id);
-          this.scheduleClipNow(clip);
+          const scheduled = this.scheduleClipNow(clip);
+          // If a brand-new remote clip arrives in FreeJam while playing (for
+          // example, when the local-recording guardrail suppresses shifted live
+          // auditions) and already canonically spans the live playhead without
+          // any active split/merge handoff guard, immediately resume its exact
+          // canonical audio offset or remaining MIDI sustain.
+          if (
+            playing &&
+            !existing &&
+            scheduled &&
+            Boolean(this.localUserId) &&
+            clip.ownerId !== this.localUserId &&
+            clip.startBeat < currentBeat - 0.005 &&
+            scheduled.soundingEndBeat > currentBeat + 0.02
+          ) {
+            const startWhen = Tone.now() + 0.005;
+            if (scheduled.type === "audio") {
+              this.startSpanningAudioClipEntry(scheduled, currentBeat, startWhen);
+            } else {
+              this.startSpanningMidiClipEntry(
+                scheduled,
+                currentBeat,
+                startWhen,
+                this.getEffectivelyMutedOwners()
+              );
+            }
+          }
         }
 
         if (willLiveAudition) {
