@@ -3,6 +3,7 @@ import {
   DEFAULT_BPM,
   DEFAULT_LOOP_BARS,
   DEFAULT_SESSION_MODE,
+  buildAppendedSyncLoopClips,
   clampBpm,
   clampQuantizeSwing,
   getClipLoopStartBeats,
@@ -12,6 +13,8 @@ import {
   parseSessionMode,
   quantizeMidiNotes,
   totalLoopBeats,
+  type AppendLoopPlacement,
+  type AppendLoopRepeats,
   type Clip,
   type ClipResizePatch,
   type ContributorTrack,
@@ -1070,6 +1073,93 @@ export function useSession({
     [userColor, userId, userName]
   );
 
+  /**
+   * Atomically snapshot the current SyncLoop section into a linear FreeJam
+   * arrangement (zero-copy reusing existing audio hashes and preserving every
+   * contributor's original track & subtrack ownership).
+   */
+  const appendSyncLoopToFreeJam = useCallback(
+    (options: {
+      repeats: AppendLoopRepeats;
+      placement: AppendLoopPlacement;
+      sectionLabel?: string;
+      switchToFreeJam: boolean;
+    }): {
+      applied: boolean;
+      createdClips: number;
+      resultStartBar: number;
+      resultEndBar: number;
+      switchedToFreeJam: boolean;
+      truncatedByCeiling: boolean;
+    } => {
+      const client = clientRef.current;
+      if (!client) {
+        return {
+          applied: false,
+          createdClips: 0,
+          resultStartBar: 1,
+          resultEndBar: 1,
+          switchedToFreeJam: false,
+          truncatedByCeiling: false,
+        };
+      }
+
+      let applied = false;
+      let createdCount = 0;
+      let resultStartBar = 1;
+      let resultEndBar = 1;
+      let switchedToFreeJam = false;
+      let truncatedByCeiling = false;
+
+      client.doc.transact(() => {
+        const liveMeta = client.getMeta();
+        const liveClips = client.getClips();
+        const { plan, createdClips } = buildAppendedSyncLoopClips({
+          clips: liveClips,
+          loopBars: liveMeta.loopBars,
+          bpm: liveMeta.bpm,
+          repeats: options.repeats,
+          placement: options.placement,
+          sectionLabel: options.sectionLabel,
+        });
+
+        resultStartBar = plan.resultStartBar;
+        resultEndBar = plan.resultEndBar;
+        truncatedByCeiling = plan.truncatedByCeiling;
+        if (!plan.canApply) return;
+
+        for (const clip of createdClips) {
+          if (!client.subtracksMap.has(clip.subtrackId)) continue;
+          // Write only to clipsMap (keyed per clipId) rather than rewriting other
+          // contributors' subtracksMap entries; subtrack clipIds are derived from
+          // clipsMap so concurrent lane renames and appends merge CRDT-safely.
+          client.clipsMap.set(clip.id, clip);
+          createdCount += 1;
+        }
+
+        if (options.switchToFreeJam) {
+          client.metaMap.set("mode", "freejam");
+          switchedToFreeJam = true;
+        }
+        applied = createdCount > 0 || switchedToFreeJam;
+      });
+
+      if (switchedToFreeJam) {
+        audioEngine.setSessionMode("freejam");
+      }
+
+      return {
+        applied,
+        createdClips: createdCount,
+        resultStartBar,
+        resultEndBar,
+        switchedToFreeJam,
+        truncatedByCeiling,
+      };
+    },
+    []
+  );
+
   return {
     syncStatus,
     meta,
@@ -1096,6 +1186,7 @@ export function useSession({
     deleteClip,
     replaceClipsOnSubtrack,
     importProject,
+    appendSyncLoopToFreeJam,
     updateAwareness,
   };
 }

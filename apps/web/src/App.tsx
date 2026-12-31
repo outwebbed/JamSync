@@ -15,6 +15,8 @@ import {
   secondsToBeats,
   splitClipAtBeat,
   totalLoopBeats,
+  type AppendLoopPlacement,
+  type AppendLoopRepeats,
   type Clip,
   type LiveRecordingAwareness,
   type SessionMode,
@@ -34,6 +36,7 @@ import { audioRecorder, uploadAudioBlob } from "./audio/recorder";
 import { synthManager } from "./audio/synth";
 import { encodeWavChannels, measurePcmPeak } from "./audio/wav";
 import { decodeAudioBlob, extractWaveformPeaks } from "./audio/waveform";
+import { AppendLoopDialog } from "./components/AppendLoopDialog";
 import { AudioExportDialog } from "./components/AudioExportDialog";
 import type { RemoteDragInfo } from "./components/ClipBlock";
 import { JoinModal } from "./components/JoinModal";
@@ -112,6 +115,7 @@ export default function App() {
     deleteClip,
     replaceClipsOnSubtrack,
     importProject,
+    appendSyncLoopToFreeJam,
     updateAwareness,
   } = useSession({
     roomId,
@@ -131,7 +135,9 @@ export default function App() {
   const countInBeat = useLocalStore((s) => s.countInBeat);
   const setCountInBeat = useLocalStore((s) => s.setCountInBeat);
   const recordMode = useLocalStore((s) => s.recordMode);
+  const armedStartBeat = useLocalStore((s) => s.armedStartBeat);
   const setArmedStartBeat = useLocalStore((s) => s.setArmedStartBeat);
+  const recordStarting = useLocalStore((s) => s.recordStarting);
   const setRecordStarting = useLocalStore((s) => s.setRecordStarting);
   const liveRecordingSegment = useLocalStore((s) => s.liveRecordingSegment);
   const setLiveRecordingSegment = useLocalStore(
@@ -171,6 +177,7 @@ export default function App() {
   const autoArmedRef = useRef(false);
   const audioExportDialogRef = useRef<HTMLDialogElement | null>(null);
   const projectDialogRef = useRef<HTMLDialogElement | null>(null);
+  const appendLoopDialogRef = useRef<HTMLDialogElement | null>(null);
   const opfsGcRanRef = useRef(false);
   const pendingSavesBySubtrackRef = useRef<Record<string, number>>({});
   const clipsRef = useRef(clips);
@@ -410,6 +417,21 @@ export default function App() {
   useEffect(() => {
     audioEngine.setLocalUserId(joined ? userId : null);
   }, [joined, userId]);
+
+  // FreeJam linear-recording guardrail: suppress time-shifted past-bar remote
+  // live auditions while this musician is armed or recording linearly so takes
+  // never land out-of-phase against shifted bars.
+  const localRecordingBusy =
+    isRecording ||
+    armedStartBeat !== null ||
+    countInBeat !== null ||
+    recordStarting;
+  useEffect(() => {
+    audioEngine.setLocalRecordingActive(joined && localRecordingBusy);
+    return () => {
+      audioEngine.setLocalRecordingActive(false);
+    };
+  }, [joined, localRecordingBusy]);
 
   // Attach computer keyboard, Web MIDI, and live level broadcasts once joined
   useEffect(() => {
@@ -1559,6 +1581,44 @@ export default function App() {
     return computeFreeJamTimelineBars(meta.bpm, clips, furthestPlayhead);
   }, [clips, freeJamPlayheadBar, isFreeJam, maxRemoteLiveBeat, meta.bpm, meta.loopBars]);
 
+  const handleAppendLoopToFreeJam = useCallback(
+    (options: {
+      repeats: AppendLoopRepeats;
+      placement: AppendLoopPlacement;
+      sectionLabel?: string;
+      switchToFreeJam: boolean;
+    }) => {
+      const res = appendSyncLoopToFreeJam(options);
+      if (!res.applied) {
+        setStatusMessage(
+          "No active clips found inside the current loop to append."
+        );
+        return;
+      }
+      const label = options.sectionLabel?.trim()
+        ? `"${options.sectionLabel.trim()}" `
+        : "";
+      const barSpan = `Bars ${res.resultStartBar}–${res.resultEndBar}`;
+      const suffix = res.truncatedByCeiling
+        ? " (clamped to the 5:00 FreeJam ceiling)"
+        : "";
+      if (res.createdClips === 0 && res.switchedToFreeJam) {
+        setStatusMessage(
+          `Switched to FreeJam with your loop ready at ${barSpan}.`
+        );
+      } else if (res.switchedToFreeJam) {
+        setStatusMessage(
+          `Appended ${label}(${barSpan} · ${res.createdClips} clip${res.createdClips === 1 ? "" : "s"}) and switched to FreeJam${suffix}.`
+        );
+      } else {
+        setStatusMessage(
+          `Appended ${label}(${barSpan} · ${res.createdClips} clip${res.createdClips === 1 ? "" : "s"}) to the arrangement${suffix}.`
+        );
+      }
+    },
+    [appendSyncLoopToFreeJam, setStatusMessage]
+  );
+
   const armedSubtrack = subtracks.find(
     (s) => s.id === armedSubtrackId && s.parentId === userId
   );
@@ -1592,8 +1652,21 @@ export default function App() {
         onToggleRecord={handleToggleRecord}
         onSplitAtPlayhead={handleSplitAtPlayhead}
         canRecord={Boolean(armedSubtrack)}
+        onOpenAppendLoop={() => {
+          if (appendLoopDialogRef.current && !appendLoopDialogRef.current.open) {
+            appendLoopDialogRef.current.showModal();
+          }
+        }}
         onOpenProjectTransfer={() => projectDialogRef.current?.showModal()}
         onOpenAudioExport={() => audioExportDialogRef.current?.showModal()}
+      />
+
+      <AppendLoopDialog
+        dialogRef={appendLoopDialogRef}
+        clips={clips}
+        loopBars={meta.loopBars}
+        bpm={meta.bpm}
+        onConfirmAppend={handleAppendLoopToFreeJam}
       />
 
       <ProjectTransferDialog

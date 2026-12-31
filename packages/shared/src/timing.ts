@@ -1311,6 +1311,256 @@ export function findMergeNextClip(
   return candidates[0] ?? null;
 }
 
+export type AppendLoopPlacement = "start-at-bar-1" | "append-after-end";
+export type AppendLoopRepeats = 1 | 2 | 4;
+
+export interface AppendLoopPlan {
+  loopBars: number;
+  loopBeats: number;
+  maxFreeJamBars: number;
+  maxFreeJamBeats: number;
+  sourceClips: Clip[];
+  contributorCount: number;
+  furthestActiveEndBeat: number;
+  defaultPlacement: AppendLoopPlacement;
+  placement: AppendLoopPlacement;
+  requestedRepeats: AppendLoopRepeats;
+  copiesToCreate: number;
+  fittingCopies: number;
+  firstCopyStartBeat: number;
+  resultStartBar: number;
+  resultEndBar: number;
+  truncatedByCeiling: boolean;
+  canApply: boolean;
+}
+
+/**
+ * Plan a zero-copy `SyncLoop -> FreeJam` section arrangement snapshot:
+ * - Collects active (unmuted) clips inside `[0, loopBars * 4)`.
+ * - `"start-at-bar-1"` keeps the existing Bar 1..`loopBars` clips untouched as
+ *   Pass 1 and appends `repeats - 1` back-to-back copies immediately after them.
+ * - `"append-after-end"` appends `repeats` back-to-back copies starting on the
+ *   next bar boundary at or after the furthest active clip in the session.
+ * - Clamps to the 5-minute FreeJam ceiling (`maxFreeJamBars(bpm)`).
+ */
+export function planAppendSyncLoopToFreeJam(params: {
+  clips: readonly Clip[];
+  loopBars: number;
+  bpm: number;
+  repeats: AppendLoopRepeats;
+  placement?: AppendLoopPlacement;
+}): AppendLoopPlan {
+  const safeLoopBars = Math.max(1, Math.round(params.loopBars));
+  const loopBeats = totalLoopBeats(safeLoopBars);
+  const maxBars = maxFreeJamBars(params.bpm);
+  const maxBeats = totalLoopBeats(maxBars);
+
+  const sourceClips: Clip[] = [];
+  const ownerIds = new Set<string>();
+  let furthestActiveEndBeat = 0;
+
+  for (const clip of params.clips) {
+    if (clip.muted) continue;
+    const endBeat = clip.startBeat + clip.durationBeats;
+    if (Number.isFinite(endBeat) && endBeat > furthestActiveEndBeat) {
+      furthestActiveEndBeat = endBeat;
+    }
+    if (clip.startBeat >= -1e-4 && clip.startBeat < loopBeats - 1e-4) {
+      sourceClips.push(clip);
+      ownerIds.add(clip.ownerId);
+    }
+  }
+
+  sourceClips.sort((a, b) =>
+    a.startBeat !== b.startBeat ? a.startBeat - b.startBeat : a.id.localeCompare(b.id)
+  );
+
+  const defaultPlacement: AppendLoopPlacement =
+    furthestActiveEndBeat > loopBeats + 1e-4
+      ? "append-after-end"
+      : "start-at-bar-1";
+  const placement = params.placement ?? defaultPlacement;
+
+  let firstCopyStartBeat: number;
+  let copiesToCreate: number;
+  if (placement === "start-at-bar-1") {
+    firstCopyStartBeat = loopBeats;
+    copiesToCreate = Math.max(0, params.repeats - 1);
+  } else {
+    firstCopyStartBeat =
+      Math.ceil(Math.max(0, furthestActiveEndBeat) / BEATS_PER_BAR) *
+      BEATS_PER_BAR;
+    copiesToCreate = params.repeats;
+  }
+
+  const availableBeats = Math.max(0, maxBeats - firstCopyStartBeat);
+  const maxFitting = Math.floor(availableBeats / loopBeats);
+  const fittingCopies = Math.min(copiesToCreate, maxFitting);
+  const truncatedByCeiling = fittingCopies < copiesToCreate;
+
+  let resultStartBar: number;
+  let resultEndBar: number;
+  if (placement === "start-at-bar-1") {
+    resultStartBar = 1;
+    resultEndBar = Math.min(maxBars, safeLoopBars * (1 + fittingCopies));
+  } else if (fittingCopies > 0) {
+    resultStartBar = Math.floor(firstCopyStartBeat / BEATS_PER_BAR) + 1;
+    resultEndBar = Math.min(
+      maxBars,
+      Math.floor((firstCopyStartBeat + fittingCopies * loopBeats) / BEATS_PER_BAR)
+    );
+  } else {
+    resultStartBar = Math.min(
+      maxBars,
+      Math.floor(firstCopyStartBeat / BEATS_PER_BAR) + 1
+    );
+    resultEndBar = resultStartBar;
+  }
+
+  const canApply =
+    sourceClips.length > 0 &&
+    (placement === "start-at-bar-1" || fittingCopies > 0);
+
+  return {
+    loopBars: safeLoopBars,
+    loopBeats,
+    maxFreeJamBars: maxBars,
+    maxFreeJamBeats: maxBeats,
+    sourceClips,
+    contributorCount: ownerIds.size,
+    furthestActiveEndBeat,
+    defaultPlacement,
+    placement,
+    requestedRepeats: params.repeats,
+    copiesToCreate,
+    fittingCopies,
+    firstCopyStartBeat,
+    resultStartBar,
+    resultEndBar,
+    truncatedByCeiling,
+    canApply,
+  };
+}
+
+function formatAppendedSectionClipName(
+  originalName: string | undefined,
+  clipType: Clip["type"],
+  sectionLabel: string | undefined
+): string | undefined {
+  const cleanLabel = sectionLabel?.trim() ?? "";
+  if (!cleanLabel) return originalName;
+  const base = originalName?.trim() || (clipType === "midi" ? "Synth" : "Audio");
+  const prefix = `${cleanLabel} · `;
+  if (base.toLowerCase().startsWith(prefix.toLowerCase())) {
+    return base.slice(0, 48);
+  }
+  return `${prefix}${base}`.slice(0, 48);
+}
+
+function hashDeterministicKey(input: string): string {
+  // Dual 32-bit hashes (FNV-1a + DJB2) for compact, deterministic CRDT clip keys.
+  let h1 = 0x811c9dc5;
+  let h2 = 5381;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 = Math.imul(h2, 33) ^ ch;
+  }
+  return `${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
+}
+
+/**
+ * Deterministic CRDT-safe clip ID for a `SyncLoop -> FreeJam` chained copy.
+ * Two peers concurrently appending the same SyncLoop section to the same target
+ * beat derive identical `clipsMap` keys, so Yjs merges them idempotently into
+ * one copy instead of overlapping duplicates.
+ */
+export function createChainedSyncLoopClipId(
+  subtrackId: string,
+  sourceClipId: string,
+  targetStartBeat: number
+): string {
+  const beatMillis = Math.round(Math.max(0, targetStartBeat) * 1000);
+  return `clip_chain_${hashDeterministicKey(`${subtrackId}:${sourceClipId}`)}_b${beatMillis}`;
+}
+
+/**
+ * Build zero-copy cloned clips for a `SyncLoop -> FreeJam` section snapshot.
+ * Preserves each clip's original `ownerId`, `subtrackId`, `audioHash`/`audioUrl`,
+ * and non-destructive source bounds while clamping each copy cleanly inside
+ * the `loopBars` boundary and stripping transient FreeJam live-stream tags.
+ *
+ * Uses deterministic per-slot clip IDs by default (`createChainedSyncLoopClipId`)
+ * so concurrent appends from multiple peers converge idempotently in Yjs
+ * `clipsMap` without overlapping duplicate copies.
+ */
+export function buildAppendedSyncLoopClips(params: {
+  clips: readonly Clip[];
+  loopBars: number;
+  bpm: number;
+  repeats: AppendLoopRepeats;
+  placement?: AppendLoopPlacement;
+  sectionLabel?: string;
+  createClipId?: (
+    sourceClip: Clip,
+    targetStartBeat: number,
+    copyIndex: number
+  ) => string;
+  nowMs?: number;
+}): { plan: AppendLoopPlan; createdClips: Clip[] } {
+  const plan = planAppendSyncLoopToFreeJam(params);
+  if (!plan.canApply || plan.fittingCopies === 0) {
+    return { plan, createdClips: [] };
+  }
+
+  const now = params.nowMs ?? Date.now();
+  const createdClips: Clip[] = [];
+
+  for (let copyIdx = 0; copyIdx < plan.fittingCopies; copyIdx++) {
+    const copyOffset = plan.firstCopyStartBeat + copyIdx * plan.loopBeats;
+    for (const src of plan.sourceClips) {
+      const safeStartInLoop = Math.max(0, src.startBeat);
+      const maxDurInLoop = plan.loopBeats - safeStartInLoop;
+      if (maxDurInLoop <= 0.01) continue;
+      const clampedDur = Number(
+        Math.min(src.durationBeats, maxDurInLoop).toFixed(4)
+      );
+      if (clampedDur <= 0.01) continue;
+
+      const sourceDur = getClipSourceDurationBeats(src);
+      const {
+        freeJamStreamId: _dropStreamId,
+        freeJamStreamSeq: _dropStreamSeq,
+        ...cleanSrc
+      } = src;
+      const nextName = formatAppendedSectionClipName(
+        src.name,
+        src.type,
+        params.sectionLabel
+      );
+      const targetStartBeat = Number((copyOffset + safeStartInLoop).toFixed(4));
+      const clipId = params.createClipId
+        ? params.createClipId(src, targetStartBeat, copyIdx)
+        : createChainedSyncLoopClipId(src.subtrackId, src.id, targetStartBeat);
+
+      createdClips.push({
+        ...cleanSrc,
+        id: clipId,
+        ...(nextName !== undefined ? { name: nextName } : {}),
+        startBeat: targetStartBeat,
+        durationBeats: clampedDur,
+        ...(clampedDur < sourceDur - 1e-4 || src.sourceDurationBeats !== undefined
+          ? { sourceDurationBeats: sourceDur }
+          : {}),
+        createdAt: now,
+      });
+    }
+  }
+
+  return { plan, createdClips };
+}
+
 /**
  * Format a 0-based beat index as 1-based "Bar.Beat" (e.g., beat 0 -> "1.1", beat 4 -> "2.1").
  */

@@ -70,9 +70,9 @@ export const COLLABORATION_MODE_GUIDES: readonly ModeGuideSpec[] = [
           "As each musician finishes a pass, their audio or MIDI enters cleanly on the next Beat 1 with zero mid-pass glitches.",
       },
       {
-        title: "Sculpt, mute & mix locally",
+        title: "Sculpt, chain to FreeJam, & mix locally",
         detail:
-          "Use Grid (1/4, 1/8, 1/16) to trim, stretch-loop, or split (Shift+S) clips, and use M / S / Partners mute freely without affecting peers.",
+          "Use Grid (1/4, 1/8, 1/16) to trim, stretch-loop, or split (Shift+S) clips, click To FreeJam to chain this loop (1×, 2×, or 4×) into a linear song arrangement, and use M / S / Partners mute freely.",
       },
     ],
     watchOutTitle: "How SyncLoop handles new takes",
@@ -119,7 +119,7 @@ export const COLLABORATION_MODE_GUIDES: readonly ModeGuideSpec[] = [
     ],
     watchOutTitle: "Linear timeline vs. two-way live call-and-response",
     watchOutBody:
-      "Because linear tracks do not loop, a musician who starts recording first won't hear collaborators' reactions until past measures arrive (1+ segment behind). For full songs, let the anchor lay down the foundation or rewind to Bar 1 between overdub passes — or use SyncLoop (and upcoming IntervalJam) for simultaneous two-way call-and-response.",
+      "Because linear tracks do not loop, time-shifted live-feed auditions automatically pause while you are actively recording linearly so your takes stay locked to the canonical timeline. For full songs, let the anchor lay down the foundation (or chain sections from SyncLoop via To FreeJam) and rewind to Bar 1 between overdub passes — or use SyncLoop (and upcoming IntervalJam) for simultaneous two-way call-and-response.",
   },
   {
     id: "intervaljam",
